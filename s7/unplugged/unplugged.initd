@@ -1,0 +1,6 @@
+#!/sbin/openrc-run
+description="Big warning on screen while the charger is unplugged"
+supervisor=supervise-daemon
+command=/usr/local/bin/unplugged
+output_log=/var/log/unplugged.log
+error_log=/var/log/unplugged.log

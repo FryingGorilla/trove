@@ -1,0 +1,24 @@
+[package]
+name = "trove"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+if-addrs = "0.16.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rust-embed = { version = "8.14.0", features = ["mime-guess"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "net", "signal", "time"] }
+
+[profile.release]
+# Full LTO made a rebuild 21 s instead of 5, to save a tenth of the size.
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,134 @@
+diff --git a/device/archived/device-samsung-hero2lte/APKBUILD b/device/archived/device-samsung-hero2lte/APKBUILD
+index 663c153ae..6cec2d60b 100644
+--- a/device/archived/device-samsung-hero2lte/APKBUILD
++++ b/device/archived/device-samsung-hero2lte/APKBUILD
+@@ -4,7 +4,7 @@ maintainer=""
+ pkgname=device-samsung-hero2lte
+ pkgdesc="Samsung Galaxy S7 edge"
+ pkgver=4
+-pkgrel=0
++pkgrel=2
+ url="https://postmarketos.org"
+ license="MIT"
+ arch="aarch64"
+@@ -34,7 +34,7 @@ nonfree_firmware() {
+ }
+ 
+ sha512sums="
+-b52b696762d84b5b6e86102e850cfa387df8e1fb91a489681a7357e2c911998696d33201666c7a2c9ffa036ad721691f96e171ee1982e77b3a161de4fe4f1bde  deviceinfo
++af0f13323c0ab3f1441ede9025bfe189b6360a36f05ea7fda702295e8056cf33cfc11d6b2069b433903202fe5bc92d31d7d162716a48c7ba8b8f43f450544a73  deviceinfo
+ cb0731b5e71b427024bb47cd70aa48d3be409a89aa476f3fd4dea8e5b42ef87371a65bbe836bca7da04c0384178ad293b44da8a88557ad04fc57857bef502050  kernel-cmdline.conf
+ 5a7be3cb8835ffb3783fcd4539de04f7f006c726ac9aea35cdca9e90b2877dc36cf4e314851bf9078f4b2dac061b7265866792d92a79f5232c56a0e17f7910b1  initfs-hook.sh
+ "
+diff --git a/device/archived/device-samsung-hero2lte/deviceinfo b/device/archived/device-samsung-hero2lte/deviceinfo
+index cba06b5ad..99ec28a36 100644
+--- a/device/archived/device-samsung-hero2lte/deviceinfo
++++ b/device/archived/device-samsung-hero2lte/deviceinfo
+@@ -27,3 +27,9 @@ deviceinfo_flash_pagesize="2048"
+ deviceinfo_flash_heimdall_partition_kernel="BOOT"
+ deviceinfo_flash_sparse="true"
+ 
++
++# The 3.18 kernel can only unpack gzip
++deviceinfo_initfs_compression="gzip"
++
++# UFS storage: the partition table must use 4096-byte sectors to be found
++deviceinfo_rootfs_image_sector_size="4096"
+diff --git a/device/archived/firmware-samsung-hero/APKBUILD b/device/archived/firmware-samsung-hero/APKBUILD
+index 09a3ceedc..fdc118d0c 100644
+--- a/device/archived/firmware-samsung-hero/APKBUILD
++++ b/device/archived/firmware-samsung-hero/APKBUILD
+@@ -2,7 +2,7 @@
+ maintainer=""
+ pkgname=firmware-samsung-hero
+ pkgver=1
+-pkgrel=2
++pkgrel=3
+ pkgdesc="Firmware for the Samsung hero devices (herolte, hero2lte)"
+ url="https://github.com/TheMuppets/proprietary_vendor_samsung"
+ arch="aarch64"
+@@ -55,6 +55,10 @@ package() {
+ 		install -Dm644 "$srcdir/$pkgname-$_commit-$_i" \
+ 			"$pkgdir"/lib/firmware/postmarketos/$_i
+ 	done
++
++	# The driver in the 3.18 kernel looks under Android's /vendor
++	mkdir -p "$pkgdir"/vendor/lib/firmware
++	ln -s /lib/firmware/postmarketos "$pkgdir"/vendor/lib/firmware/postmarketos
+ }
+ 
+ sha512sums="
+diff --git a/device/archived/linux-samsung-hero2lte/02-gas-section-syntax.patch b/device/archived/linux-samsung-hero2lte/02-gas-section-syntax.patch
+new file mode 100644
+index 000000000..d2e61319b
+--- /dev/null
++++ b/device/archived/linux-samsung-hero2lte/02-gas-section-syntax.patch
+@@ -0,0 +1,11 @@
++--- a/arch/arm64/mm/proc.S
+++++ b/arch/arm64/mm/proc.S
++@@ -145,7 +145,7 @@
++ 	b	post_ttbr_update_workaround	// Back to C code...
++ ENDPROC(cpu_do_switch_mm)
++ 
++-	.section ".text.init", #alloc, #execinstr
+++	.section ".text.init", "ax"
++ 
++ /*
++  *	__cpu_setup
+diff --git a/device/archived/linux-samsung-hero2lte/APKBUILD b/device/archived/linux-samsung-hero2lte/APKBUILD
+index 38ac77570..97a95b642 100644
+--- a/device/archived/linux-samsung-hero2lte/APKBUILD
++++ b/device/archived/linux-samsung-hero2lte/APKBUILD
+@@ -1,11 +1,11 @@
+-# Archived: Kernel does not build anymore
++# Archived upstream; builds again with GCC 6 (local fix, boot not yet verified)
+ # Reference: <https://postmarketos.org/vendorkernel>
+ # Kernel config based on: arch/arm64/configs/exynos8890-hero2lte_defconfig
+ 
+ maintainer=""
+ pkgname=linux-samsung-hero2lte
+ pkgver=3.18.140
+-pkgrel=3
++pkgrel=4
+ pkgdesc="Samsung Galaxy S7 edge kernel fork"
+ arch="aarch64"
+ _carch="arm64"
+@@ -13,7 +13,14 @@ _flavor="samsung-hero2lte"
+ url="https://kernel.org"
+ license="GPL-2.0-only"
+ options="!strip !check !tracedeps pmb:cross-native"
+-makedepends="perl sed installkernel bash gmp-dev bc linux-headers elfutils-dev devicepkg-dev dtbtool-exynos"
++makedepends="perl sed installkernel bash gmp-dev bc linux-headers elfutils-dev devicepkg-dev dtbtool-exynos gcc6 openssl"
++
++# This 3.18 kernel does not build with current GCC
++if [ "${CC:0:5}" != "gcc6-" ]; then
++	CC="gcc6-$CC"
++	HOSTCC="gcc6-gcc"
++	CROSS_COMPILE="gcc6-$CROSS_COMPILE"
++fi
+ 
+ # Source - use Ivan Meler's 3.18 upstream kernel
+ _repository="android_kernel_samsung_herolte"
+@@ -23,6 +30,7 @@ source="
+ 	$pkgname-$_commit.tar.gz::https://github.com/ivanmeler/$_repository/archive/$_commit.tar.gz
+ 	$_config
+ 	01-remove-android-defines.patch
++	02-gas-section-syntax.patch
+ 	gcc10-extern_YYLOC_global_declaration.patch
+ "
+ builddir="$srcdir/$_repository-$_commit"
+@@ -34,7 +42,7 @@ prepare() {
+ 
+ build() {
+ 	unset LDFLAGS
+-	make ARCH="$_carch" CC="${CC:-gcc}" \
++	make ARCH="$_carch" CC="${CC:-gcc}" HOSTCC="${HOSTCC:-gcc}" \
+ 		KBUILD_BUILD_VERSION="$((pkgrel + 1 ))-postmarketOS"
+ 
+ 	# Build dt image with exynos dtbtool
+@@ -56,4 +64,5 @@ package() {
+ sha512sums="28a447fca84c3c1bc95b505362a989964e652ff0c11a8f99e151225c4a29971c7698c846c7826552fcdc4acff799b3150e577892df88697776ce13cd0e76ac5f  linux-samsung-hero2lte-4f50ed696fc6ec36d277ba1af73e98d34e7bc0d6.tar.gz
+ 11cf3a6d9bf4f41ee8c7c9999bccf2d8d20469fd91d6cd6dca9c25f0ced6dfd6cb53aafac1896267004f52f186a67b5950e582928c1174a145b01b60bd800c65  config-samsung-hero2lte.aarch64
+ 66e27a174e12d56f5b77932985f0001b551c834d68b2a1bcc1d0b7d04e555757fc9137c182bd4cf5ffd57bf2cb0918d758dfe153a6140b77f02e7b9f33ecfb2c  01-remove-android-defines.patch
++7bf95710fda6a290cc783c67af861500cff718c1825e276489c4e0949f16b33b8a2edc004de36eb4beff913e4dc2767f2a3f0071a6834cf1717f2cfb1872d1d7  02-gas-section-syntax.patch
+ 2b48f1bf0e3f70703d2cdafc47d5e615cc7c56c70bec56b2e3297d3fa4a7a1321d649a8679614553dde8fe52ff1051dae38d5990e3744c9ca986d92187dcdbeb  gcc10-extern_YYLOC_global_declaration.patch"
