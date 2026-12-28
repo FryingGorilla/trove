@@ -54,6 +54,11 @@ async fn today(weather: Weather, google: Google, db: Db) -> Result<Json<Value>> 
             .filter(|e| e.day == day)
             .map(|e| json!({ "kind": "google", "title": e.title, "start": e.start, "end": e.end })),
     );
+    agenda.extend(
+        school::happenings(&conn, &day, &day)
+            .into_iter()
+            .map(|h| json!({ "kind": "lesson", "title": h.title, "start": h.start, "end": h.end })),
+    );
     let lessons: school::Settings = get_section(&conn);
     if lessons.in_calendar {
         agenda.extend(school::days(&conn, date, date).into_iter().map(|(_, l)| {

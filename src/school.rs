@@ -18,8 +18,9 @@ use rusqlite::Connection;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::ai::download;
+use crate::ai::{Choice, download};
 use crate::error::{Error, Result};
 use crate::prefs::{Section, get_section, keep_secret, secret};
 use crate::store::{Db, Module};
@@ -36,9 +37,13 @@ const SIGNED_OUT: &str = "Stuudium signed Trove out. Paste the cookies again, ha
 pub const MODULE: Module = Module {
     name: "school",
     // What was fetched can be fetched again: not exported.
-    migrations: &["CREATE TABLE school_cache (
-        key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched INTEGER NOT NULL)"],
-    tables: &[],
+    migrations: &[
+        "CREATE TABLE school_cache (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched INTEGER NOT NULL)",
+        // Your own word on what concerns you: this one cannot be fetched again.
+        "CREATE TABLE school_choices (mark TEXT PRIMARY KEY, shown INTEGER NOT NULL)",
+    ],
+    tables: &["school_choices"],
     routes,
 };
 
@@ -63,6 +68,11 @@ pub struct Settings {
     pub in_calendar: bool,
     /// Your school's Stuudium, like "htg.ope.ee".
     pub stuudium: String,
+    /// Who picks what concerns you from the calendar and infoleht; empty shows
+    /// the whole calendar and takes nothing from the infoleht.
+    pub model: Choice,
+    /// Choirs, teams, courses: what you are in beside your class.
+    pub mine: String,
 }
 
 impl Default for Settings {
@@ -86,6 +96,8 @@ impl Default for Settings {
             ],
             in_calendar: true,
             stuudium: String::new(),
+            model: Choice::default(),
+            mine: String::new(),
         }
     }
 }
@@ -108,6 +120,10 @@ impl Section for Settings {
         }
         if self.hidden.len() > 200 || self.hidden.iter().any(|h| h.len() > 200) {
             return Err("too many hidden groups".into());
+        }
+        self.model.check()?;
+        if self.mine.len() > 500 {
+            return Err("say what you take part in more shortly".into());
         }
         if self.off.len() > 100 {
             return Err("too many days off".into());
@@ -724,6 +740,24 @@ async fn stuudium(db: &Db, host: &str) -> std::result::Result<(), String> {
             .unwrap_or(chrono_tz::Europe::Tallinn);
         let new = messages(&mut session, zone).await?;
         inbox::add(db, new).map_err(|_| "cannot keep the messages".to_string())?;
+        // As the web calendar asks for it. Much over two months, it answers null.
+        let today = calendar::now(&db.lock()).date();
+        let from = today.checked_sub_days(Days::new(7)).unwrap_or(today);
+        let to = today.checked_add_days(Days::new(63)).unwrap_or(today);
+        let body = session
+            .get(
+                &format!(
+                    "/suhtlus/api/calendars/events?v=2020&date-start={from}&date-end={to}\
+                     &expand_dates=1"
+                ),
+                true,
+            )
+            .await?;
+        let body: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        if !body["posts"].is_array() {
+            return Err("Stuudium's calendar has changed".into());
+        }
+        keep(db, "calendar", &calendar_entries(&body))?;
         Ok(())
     }
     .await;
@@ -809,12 +843,227 @@ pub fn days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate
     out
 }
 
-/// What a model or the front page is told about school.
 /// What went wrong the last time, by source.
 pub fn errors(conn: &Connection) -> BTreeMap<String, String> {
     cached(conn, "errors").0
 }
 
+/// An entry of your Stuudium calendar, on one day.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Happening {
+    pub id: String,
+    pub title: String,
+    pub day: String,
+    /// Both empty for one that takes the whole day.
+    pub start: String,
+    pub end: String,
+    /// "Stuudium" or "Infoleht".
+    pub source: String,
+    /// Whether it is yours depends on something only you know: it is shown, but
+    /// takes no time until you say so.
+    pub maybe: bool,
+}
+
+/// An hour after "HH:MM", within the day.
+pub fn an_hour_after(start: &str) -> String {
+    match start.split_once(':') {
+        Some((h, m)) => match h.parse::<u8>() {
+            Ok(h) if h < 23 => format!("{:02}:{m}", h + 1),
+            _ => "23:59".into(),
+        },
+        None => String::new(),
+    }
+}
+
+/// Stuudium's own calendar answer. One that lasts for days comes once for each.
+fn calendar_entries(body: &Value) -> Vec<Happening> {
+    let clock = |v: &Value| {
+        v.as_str()
+            .and_then(|t| t.get(..5))
+            .filter(|t| !t.is_empty() && crate::todos::time(t))
+            .map(String::from)
+    };
+    let entries = body["posts"].as_array().into_iter().flatten();
+    entries
+        .filter(|p| p["is_draft"] != true && p["is_active"] != false)
+        .filter_map(|p| {
+            let date = p["event_date"].as_str().filter(|d| day(d).is_some())?;
+            let title = p["title"].as_str().unwrap_or_default();
+            let title = words(Html::parse_fragment(title).root_element());
+            let (from, to) = (clock(&p["event_time"]), clock(&p["event_time_end"]));
+            // The first, a middle or the last day of a longer one.
+            let longer = p["_event_is_expanded"] == true;
+            let first = !longer || p["_event_is_expanded_is_start"] == true;
+            let last = !longer || p["_event_is_expanded_is_end"] == true;
+            let start = match (first, last) {
+                (true, _) => from,
+                (false, true) => to.as_ref().map(|_| "00:00".into()),
+                (false, false) => None,
+            };
+            let end = match &start {
+                None => String::new(),
+                Some(start) if !last => "23:59".max(start).to_string(),
+                Some(start) => to
+                    .filter(|to| to > start)
+                    .unwrap_or_else(|| an_hour_after(start)),
+            };
+            let post = p["post_id"]
+                .as_str()
+                .map_or_else(|| p["post_id"].to_string(), String::from);
+            Some(Happening {
+                id: format!("stuudium:{post}:{date}"),
+                title,
+                day: date.into(),
+                start: start.unwrap_or_default(),
+                end,
+                source: "Stuudium".into(),
+                maybe: false,
+            })
+        })
+        .take(1000)
+        .collect()
+}
+
+/// What was made of things for one person; changed class or interests, it is
+/// all asked again.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Judged<T: Default> {
+    who: String,
+    found: BTreeMap<String, T>,
+}
+
+fn judged<T: Default + serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> Judged<T> {
+    let settings: Settings = get_section(conn);
+    let who = format!("{}|{}", settings.class, settings.mine);
+    let (mut kept, _): (Judged<T>, _) = cached(conn, key);
+    if kept.who != who {
+        kept = Judged {
+            who,
+            found: BTreeMap::new(),
+        };
+    }
+    kept
+}
+
+/// What an entry's title is remembered by.
+fn mark(title: &str) -> String {
+    Sha256::digest(title.trim().to_lowercase().as_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The calendar and what the infoleht added to it between two days, each with
+/// whether it concerns you: your own word first, then the model's, else yes.
+pub fn dated(conn: &Connection, from: &str, to: &str) -> Vec<(Happening, bool)> {
+    let (mut found, _): (Vec<Happening>, _) = cached(conn, "calendar");
+    for h in judged::<Vec<Happening>>(conn, "sheet_events")
+        .found
+        .into_values()
+        .flatten()
+    {
+        if !found
+            .iter()
+            .any(|f| f.day == h.day && mark(&f.title) == mark(&h.title))
+        {
+            found.push(h);
+        }
+    }
+    found.retain(|h| h.day.as_str() >= from && h.day.as_str() <= to);
+    found.sort_by(|a, b| (&a.day, &a.start).cmp(&(&b.day, &b.start)));
+    let verdicts = judged::<bool>(conn, "judged").found;
+    let chosen: BTreeMap<String, bool> = conn
+        .prepare("SELECT mark, shown FROM school_choices")
+        .and_then(|mut q| q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .unwrap_or_default();
+    found
+        .into_iter()
+        .map(|mut h| {
+            let key = mark(&h.title);
+            h.maybe &= chosen.get(&key) != Some(&true);
+            let shown = chosen.get(&key).or(verdicts.get(&key)).copied();
+            (h, shown.unwrap_or(true))
+        })
+        .collect()
+}
+
+/// Only what concerns you.
+pub fn happenings(conn: &Connection, from: &str, to: &str) -> Vec<Happening> {
+    dated(conn, from, to)
+        .into_iter()
+        .filter_map(|(h, shown)| shown.then_some(h))
+        .collect()
+}
+
+/// Calendar titles from a day on that no model has looked at.
+pub fn unjudged(conn: &Connection, from: &str) -> Vec<Happening> {
+    let (mut found, _): (Vec<Happening>, _) = cached(conn, "calendar");
+    let known = judged::<bool>(conn, "judged").found;
+    let mut seen = Vec::new();
+    found.retain(|h| {
+        let key = mark(&h.title);
+        let new = h.day.as_str() >= from && !known.contains_key(&key) && !seen.contains(&key);
+        seen.push(key);
+        new
+    });
+    found.truncate(80);
+    found
+}
+
+pub fn judge(db: &Db, verdicts: &[(String, bool)]) -> std::result::Result<(), String> {
+    let mut kept = judged::<bool>(&db.lock(), "judged");
+    for (title, concerns) in verdicts {
+        kept.found.insert(mark(title), *concerns);
+    }
+    keep(db, "judged", &kept)
+}
+
+/// The infolehts no model has taken dates from yet.
+pub fn unread_sheets(conn: &Connection) -> Vec<Sheet> {
+    let (mut sheets, _): (Vec<Sheet>, _) = cached(conn, "infoleht");
+    let done = judged::<Vec<Happening>>(conn, "sheet_events").found;
+    sheets.retain(|s| !s.text.is_empty() && !done.contains_key(&s.url));
+    sheets
+}
+
+pub fn found_in(db: &Db, url: &str, events: Vec<Happening>) -> std::result::Result<(), String> {
+    let mut kept = judged::<Vec<Happening>>(&db.lock(), "sheet_events");
+    // A sheet no longer listed is kept only while something in it is ahead.
+    // A listed one stays, or it would be read again and again.
+    let today = calendar::now(&db.lock()).date().to_string();
+    let (sheets, _): (Vec<Sheet>, _) = cached(&db.lock(), "infoleht");
+    kept.found.retain(|url, events| {
+        sheets.iter().any(|s| s.url == *url) || events.iter().any(|e| e.day >= today)
+    });
+    kept.found.insert(url.into(), events);
+    keep(db, "sheet_events", &kept)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choose {
+    title: String,
+    show: bool,
+}
+
+fn remember(conn: &Connection, title: &str, shown: bool) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO school_choices (mark, shown) VALUES (?1, ?2)
+         ON CONFLICT (mark) DO UPDATE SET shown = excluded.shown",
+        (mark(title), shown),
+    )
+}
+
+/// Your word on whether an entry, and others of its name, concern you.
+async fn choose(State(db): State<Db>, Json(c): Json<Choose>) -> Result<StatusCode> {
+    remember(&db.lock(), &c.title, c.show)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What a model or the front page is told about school.
 pub fn summary(conn: &Connection) -> Value {
     let settings: Settings = get_section(conn);
     let today = calendar::now(conn).date();
@@ -838,7 +1087,10 @@ pub fn summary(conn: &Connection) -> Value {
         .iter()
         .find(|o| o.to >= today.to_string())
         .map(|o| json!(o));
+    let later = today.checked_add_days(Days::new(21)).unwrap_or(today);
+    let events = happenings(conn, &today.to_string(), &later.to_string());
     json!({ "class": settings.class, "lessons_next_two_weeks": lessons,
+        "calendar_next_three_weeks": events,
         "next_days_off": off, "latest_infoleht": sheets.first(),
         "homework": homework, "recent_grades": stuudium.grades.iter().take(10).collect::<Vec<_>>() })
 }
@@ -850,12 +1102,22 @@ fn show_all(conn: &Connection) -> Value {
     let (stuudium, stuudium_at): (Stuudium, _) = cached(conn, "stuudium");
     let (errors, _): (BTreeMap<String, String>, _) = cached(conn, "errors");
     let current = table.class == settings.class;
-    let today = calendar::now(conn).date().to_string();
+    let now = calendar::now(conn).date();
+    let today = now.to_string();
+    let later = now.checked_add_days(Days::new(120)).unwrap_or(now);
+    let events: Vec<Value> = dated(conn, &today, &later.to_string())
+        .into_iter()
+        .map(|(h, shown)| {
+            json!({ "title": h.title, "day": h.day, "start": h.start, "end": h.end,
+                "source": h.source, "maybe": h.maybe, "shown": shown })
+        })
+        .collect();
     json!({
         "settings": settings,
         "timetable": if current { json!(table) } else { Value::Null },
         "fetched": at,
         "infoleht": sheets,
+        "events": events,
         "stuudium": { "fetched": stuudium_at, "grades": stuudium.grades,
             "homework": stuudium.homework.iter().filter(|h| h.due >= today).collect::<Vec<_>>() },
         "cookie_set": !secret(conn, "stuudium.cookie").is_empty(),
@@ -888,23 +1150,30 @@ async fn events(State(db): State<Db>, Query(range): Query<Range>) -> Result<Json
     }
     let conn = db.lock();
     let settings: Settings = get_section(&conn);
-    if !settings.in_calendar {
-        return Ok(Json(Vec::new()));
+    let lessons = match settings.in_calendar {
+        true => days(&conn, from, to),
+        false => Vec::new(),
+    };
+    let mut found: Vec<Value> = lessons
+        .into_iter()
+        .map(|(date, l)| {
+            let title = match l.room.is_empty() {
+                true => l.name.clone(),
+                false => format!("{} · {}", l.name, l.room),
+            };
+            json!({ "id": format!("{date}-{}-{}", l.period, l.key()), "title": title,
+                "day": date.to_string(), "start": l.start, "end": l.end,
+                "teacher": l.teacher })
+        })
+        .collect();
+    for h in happenings(&conn, &from.to_string(), &to.to_string()) {
+        found.push(
+            json!({ "id": h.id, "title": h.title, "day": h.day, "start": h.start,
+            "end": h.end, "teacher": h.source,
+            "source": h.source, "maybe": h.maybe }),
+        );
     }
-    Ok(Json(
-        days(&conn, from, to)
-            .into_iter()
-            .map(|(date, l)| {
-                let title = match l.room.is_empty() {
-                    true => l.name.clone(),
-                    false => format!("{} · {}", l.name, l.room),
-                };
-                json!({ "id": format!("{date}-{}-{}", l.period, l.key()), "title": title,
-                    "day": date.to_string(), "start": l.start, "end": l.end,
-                    "teacher": l.teacher })
-            })
-            .collect(),
-    ))
+    Ok(Json(found))
 }
 
 #[derive(Deserialize)]
@@ -940,6 +1209,7 @@ fn routes() -> Router<Db> {
         .route("/api/school", get(show))
         .route("/api/school/refresh", post(now))
         .route("/api/school/events", get(events))
+        .route("/api/school/choose", post(choose))
         .route("/api/school/stuudium", put(sign_in))
 }
 
@@ -1002,6 +1272,87 @@ mod tests {
             ("Jaan", "stuudium:7:3")
         );
         assert_eq!((c.thread.as_str(), c.seen), ("stuudium:7", false));
+    }
+
+    #[test]
+    fn your_word_beats_the_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let entry = |title: &str, day: &str| Happening {
+            title: title.into(),
+            day: day.into(),
+            ..Happening::default()
+        };
+        let calendar = [
+            entry("Choir camp", "2099-01-02"),
+            entry("Ball", "2099-01-03"),
+        ];
+        keep(&db, "calendar", &calendar.as_slice()).unwrap();
+        let sheet = vec![entry("ball", "2099-01-03"), entry("Exam", "2099-01-04")];
+        found_in(&db, "sheet", sheet).unwrap();
+        let shown = || {
+            happenings(&db.lock(), "2099-01-01", "2099-02-01")
+                .into_iter()
+                .map(|h| h.title)
+                .collect::<Vec<_>>()
+        };
+        // The sheet's copy of a calendar entry is not listed twice.
+        assert_eq!(shown(), ["Choir camp", "Ball", "Exam"]);
+        judge(&db, &[("Choir camp".into(), false), ("Ball".into(), true)]).unwrap();
+        assert_eq!(shown(), ["Ball", "Exam"]);
+        assert!(unjudged(&db.lock(), "2099-01-01").is_empty());
+        remember(&db.lock(), "Choir camp", true).unwrap();
+        assert_eq!(shown(), ["Choir camp", "Ball", "Exam"]);
+
+        // What may not be yours is so until you say it is.
+        let resit = Happening {
+            maybe: true,
+            ..entry("Resit", "2099-01-05")
+        };
+        found_in(&db, "other sheet", vec![resit]).unwrap();
+        let maybe = || {
+            happenings(&db.lock(), "2099-01-05", "2099-01-05")
+                .into_iter()
+                .map(|h| h.maybe)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(maybe(), [true]);
+        remember(&db.lock(), "Resit", true).unwrap();
+        assert_eq!(maybe(), [false]);
+    }
+
+    #[test]
+    fn calendar_days() {
+        let entry = |from: Value, to: Value, start: bool, end: bool, longer: bool| {
+            let body = serde_json::json!({ "posts": [{ "post_id": "5", "title": "Exam",
+                "event_date": "2027-01-04", "event_time": from, "event_time_end": to,
+                "_event_is_expanded": longer, "_event_is_expanded_is_start": start,
+                "_event_is_expanded_is_end": end }] });
+            let h = calendar_entries(&body).remove(0);
+            (h.start, h.end)
+        };
+        let is = |a: &str, b: &str| (a.to_string(), b.to_string());
+        let (ten, two) = (Value::from("10:00:00"), Value::from("14:30:00"));
+        let none = Value::Null;
+        assert_eq!(
+            entry(ten.clone(), two.clone(), false, false, false),
+            is("10:00", "14:30")
+        );
+        assert_eq!(
+            entry(ten.clone(), none.clone(), false, false, false),
+            is("10:00", "11:00")
+        );
+        assert_eq!(entry(none.clone(), none, false, false, false), is("", ""));
+        // The first, a middle and the last day of a longer one.
+        assert_eq!(
+            entry(ten.clone(), two.clone(), true, false, true),
+            is("10:00", "23:59")
+        );
+        assert_eq!(
+            entry(ten.clone(), two.clone(), false, false, true),
+            is("", "")
+        );
+        assert_eq!(entry(ten, two, false, true, true), is("00:00", "14:30"));
     }
 
     #[test]

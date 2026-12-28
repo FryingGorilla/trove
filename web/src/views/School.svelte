@@ -1,10 +1,11 @@
 <script>
-  import { CalendarOff, Check, ExternalLink, EyeOff, KeyRound, ListPlus, RefreshCw, Trash2 } from '@lucide/svelte';
+  import { CalendarOff, Check, ExternalLink, Eye, EyeOff, KeyRound, ListPlus, RefreshCw, Sparkles, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { format } from '../lib/dates.js';
   import { ago } from '../lib/ago.js';
   import * as prefs from '../lib/prefs.js';
+  import ModelPicker from './ModelPicker.svelte';
 
   let { today, refresh } = $props();
 
@@ -77,6 +78,39 @@
   // A whole course's grade has no day.
   const overall = $derived(school?.stuudium?.grades?.filter((g) => !g.day) ?? []);
   const nextOff = $derived(settings?.off.find((o) => o.to >= today));
+
+  let sorting = $state(false);
+  let all = $state(false);
+  const upcoming = $derived(school?.events?.filter((e) => e.shown) ?? []);
+  // Each name once: your word about it covers all its days.
+  const others = $derived([...new Map((school?.events ?? []).filter((e) => !e.shown).reverse().map((e) => [e.title, e])).values()].reverse());
+
+  async function choose(event, show) {
+    problem = '';
+    try {
+      await api('POST', 'school/choose', { title: event.title, show });
+      await load();
+    } catch (error) {
+      problem = error.message;
+    }
+  }
+
+  async function sortNow() {
+    sorting = true;
+    problem = '';
+    try {
+      await api('POST', 'school/sort');
+      await load();
+    } catch (error) {
+      problem = error.message;
+    }
+    sorting = false;
+  }
+
+  async function personal(fields) {
+    await change(fields);
+    if (!problem && settings.model.model) await sortNow();
+  }
 
   function hide(lesson) {
     if (confirm(`Hide “${lesson.name}”${lesson.teacher ? ` with ${lesson.teacher}` : ''}? For groups you are not in.`)) change({ hidden: [...settings.hidden, key(lesson)] });
@@ -184,6 +218,50 @@
   <section class="card"><p class="muted">{busy ? 'Fetching the timetable…' : 'No timetable yet: press Refresh.'}</p></section>
 {:else if settings}
   <section class="card"><p class="muted">Choose your class to see the Treffner timetable, the infoleht and days off.</p></section>
+{/if}
+
+{#if school?.events?.length || school?.infoleht?.length}
+  <section class="card">
+    <h2>Coming up <span>· Stuudium and the infoleht</span></h2>
+    <ul>
+      {#each all ? upcoming : upcoming.slice(0, 8) as event, i (i)}
+        <li class="line soon">
+          <span class="date-col">{format(event.day, { weekday: 'short', day: 'numeric', month: 'short' })}{#if event.start}<span class="muted">{event.start}</span>{/if}</span>
+          <span class="text">{event.title}{#if event.source === 'Infoleht'}<span class="badge">infoleht</span>{/if}</span>
+          <span class="acts">
+            {#if event.maybe}<button class="ghost square" onclick={() => choose(event, true)} aria-label="It is mine: {event.title}" title="It is mine"><Check size={16} /></button>{/if}
+            <button class="ghost square" onclick={() => choose(event, false)} aria-label="Not for me: {event.title}" title="Not for me"><EyeOff size={16} /></button>
+          </span>
+        </li>
+      {:else}
+        <li class="muted">Nothing coming up.</li>
+      {/each}
+    </ul>
+    {#if upcoming.length > 8}<button class="small" onclick={() => (all = !all)}>{all ? 'Show fewer' : `Show all ${upcoming.length}`}</button>{/if}
+    {#if others.length}
+      <details>
+        <summary class="muted">{others.length} not for you</summary>
+        <ul>
+          {#each others as event, i (i)}
+            <li class="line soon">
+              <span class="date-col">{format(event.day, { day: 'numeric', month: 'short' })}</span>
+              <span class="text">{event.title}</span>
+              <button class="ghost square" onclick={() => choose(event, true)} aria-label="Show {event.title}" title="Show it"><Eye size={16} /></button>
+            </li>
+          {/each}
+        </ul>
+      </details>
+    {/if}
+    <details open={!settings.model.model}>
+      <summary class="icon"><Sparkles size={16} />What concerns you</summary>
+      <div class="sheet">
+        <p class="muted">A model reads the calendar titles and each new infoleht, hides what is for others and adds the infoleht's dates. It is told your class, what you write here and your planner memory.</p>
+        <ModelPicker value={settings.model} set={(model) => personal({ model })} none="Off: show the whole calendar" />
+        <label class="field">You also take part in<input value={settings.mine} onchange={(e) => personal({ mine: e.currentTarget.value })} placeholder="choir, folk dance, maths olympiad…" /></label>
+        {#if settings.model.model}<div class="row"><button onclick={sortNow} disabled={sorting}><RefreshCw size={16} />{sorting ? 'Reading…' : 'Read what is new'}</button></div>{/if}
+      </div>
+    </details>
+  </section>
 {/if}
 
 {#if school?.stuudium?.homework?.length || school?.stuudium?.grades?.length}
@@ -302,6 +380,58 @@
   }
   .own-line {
     display: block;
+  }
+  .date-col {
+    flex: none;
+    width: 6.2rem;
+    display: grid;
+    font-size: 0.8rem;
+    line-height: 1.5;
+  }
+  .soon .text {
+    min-height: 0;
+  }
+  .acts {
+    display: flex;
+    flex: none;
+  }
+  .text .badge {
+    margin-left: 0.5rem;
+  }
+  /* The date goes above the title where both cannot have room. */
+  @media (max-width: 34rem) {
+    .soon {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 0.15rem 0.75rem;
+    }
+    .soon .date-col {
+      grid-column: 1;
+      width: auto;
+      display: flex;
+      gap: 0.6rem;
+    }
+    .soon .text {
+      grid-column: 1;
+      padding-inline: 0;
+    }
+    .soon > button,
+    .soon .acts {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+    }
+  }
+  ul + .small {
+    margin-top: 0.5rem;
+  }
+  details {
+    margin-top: 0.75rem;
+  }
+  details.card {
+    margin-top: 0;
+  }
+  details .sheet {
+    margin-top: 0.75rem;
   }
   .week ol {
     list-style: none;

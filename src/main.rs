@@ -19,6 +19,7 @@ mod memory;
 mod monitor;
 mod news;
 mod notes;
+mod notices;
 mod notify;
 mod offsite;
 mod prefs;
@@ -89,6 +90,7 @@ struct Services {
     news: news::News,
     inbox: inbox::Inbox,
     brief: brief::Brief,
+    notices: notices::Notices,
     bridges: bridges::Bridges,
     offsite: offsite::Offsite,
 }
@@ -105,6 +107,7 @@ fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
         offsite: offsite::Offsite::new(dir),
         bridges: bridges::Bridges::new(db.clone(), dir),
         brief: brief::Brief::new(db.clone(), ai.clone(), google.clone(), weather.clone()),
+        notices: notices::Notices::new(db.clone(), ai.clone(), google.clone()),
         google: google.clone(),
     };
     let router = modules
@@ -122,6 +125,7 @@ fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
         .merge(news::routes(&services.news))
         .merge(inbox::routes(&services.inbox))
         .merge(brief::routes(&services.brief))
+        .merge(notices::routes(&services.notices))
         .merge(bridges::routes(&services.bridges))
         .merge(weather::routes(&weather))
         .merge(today::routes(&weather, &google))
@@ -193,6 +197,7 @@ async fn serve(args: Args) -> Result<(), String> {
     tokio::spawn(services.news.run());
     tokio::spawn(services.inbox.run());
     tokio::spawn(services.brief.run());
+    tokio::spawn(services.notices.run());
     tokio::spawn(services.bridges.run());
     tokio::spawn(services.offsite.run(db.clone()));
     let files = files::Files::new(&args.data);

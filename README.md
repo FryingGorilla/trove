@@ -196,8 +196,11 @@ root or services (see the top of the script for the other variables).
 ## School
 
 For Hugo Treffner Gymnasium: your class's timetable (also in the calendar and the
-planner, around days off), the infoleht, and from Stuudium your homework, grades
-and messages. Stuudium has no personal API, so Trove reads the pages with
+planner, around days off), the infoleht, and from Stuudium your homework, grades,
+messages and calendar. Pick a model under "What concerns you" and it hides the
+calendar entries meant for others and adds each new infoleht's dates; ones that
+may not be yours are shown but not counted as busy. Stuudium has no personal API,
+so Trove reads the pages with
 the cookie from your signed-in browser. Check that the school's terms allow it,
 and expect to paste a fresh cookie when it runs out.
 

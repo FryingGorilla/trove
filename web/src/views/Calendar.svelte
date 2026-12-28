@@ -65,13 +65,22 @@
   // Lessons for the weeks around what is shown; the server leaves out days off.
   let lessons = $state([]);
   const around = $derived(addDays(week[0], -14));
-  $effect(() => {
-    refresh;
+  const loadSchool = () =>
     api('GET', `school/events?from=${around}&to=${addDays(around, 56)}`).then(
       (found) => (lessons = found),
       () => {},
     );
+  $effect(() => {
+    refresh;
+    loadSchool();
   });
+
+  // Your word on whether a school entry is yours.
+  async function choose(entry, show) {
+    await api('POST', 'school/choose', { title: entry.title, show });
+    editing = null;
+    await loadSchool();
+  }
   // Lessons and followed calendars are looked at, not moved.
   const fixed = (kind) => kind === 'feed' || kind === 'school';
 
@@ -176,7 +185,7 @@
     const start = day === today ? Math.max(wake, now()) : wake;
     let until = start;
     let taken = 0;
-    for (const b of [...timed].sort((a, b) => a.from - b.from)) {
+    for (const b of timed.filter((b) => !b.maybe).sort((a, b) => a.from - b.from)) {
       const from = Math.max(b.from, until);
       const to = Math.min(b.to, sleep);
       if (to > from) {
@@ -347,7 +356,7 @@
 
   function ask(span, words) {
     const known = events
-      .filter((e) => fixed(e.kind) && e.day >= day && e.day <= addDays(day, span - 1))
+      .filter((e) => fixed(e.kind) && !e.maybe && e.day >= day && e.day <= addDays(day, span - 1))
       .map((e) => `- ${e.day} ${e.start ? `${e.start}-${e.end}` : 'all day'}: ${e.title}`);
     const task = words
       ? `Put this into my plan (the day I am looking at is ${day}): ${words}\n\n` +
@@ -463,7 +472,7 @@
         {#if day === today && now() >= first * 60 && now() <= last * 60}<div class="nowline" style:top="{((now() - first * 60) / 60) * HOUR}rem"></div>{/if}
         {#each blocks as block (block.key)}
           <div
-            class={['block', block.kind, { done: block.done, short: block.to - block.from < 45, dragged: block.dragged }]}
+            class={['block', block.kind, { done: block.done, maybe: block.maybe, short: block.to - block.from < 45, dragged: block.dragged }]}
             style:--habit={block.kind === 'habit' ? COLORS[block.color] : null}
             style:top="{((block.from - first * 60) / 60) * HOUR}rem"
             style:height="{(Math.max(block.to - block.from, SHORTEST) / 60) * HOUR}rem"
@@ -494,7 +503,12 @@
       {#if fixed(editing.kind)}
         <strong>{editing.title}</strong>
         <p class="muted">{editing.start}–{clock(editing.to)} · {editing.kind === 'school' ? editing.feed : `from ${editing.feed}, which is read only`}</p>
-        <div class="row"><button type="button" onclick={() => (editing = null)}>Close</button></div>
+        {#if editing.maybe}<p class="muted">It may not be yours, so it is not counted as busy.</p>{/if}
+        <div class="row">
+          {#if editing.maybe}<button type="button" class="primary" onclick={() => choose(editing, true)}>It is mine</button>{/if}
+          {#if editing.source}<button type="button" onclick={() => choose(editing, false)}>Not for me</button>{/if}
+          <button type="button" onclick={() => (editing = null)}>Close</button>
+        </div>
       {:else}
         <label>Title<input bind:value={editing.title} disabled={editing.kind === 'habit'} required /></label>
         <div class="when">

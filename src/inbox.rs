@@ -565,6 +565,12 @@ impl Inbox {
                     .collect()
                 })
                 .map_err(|e| e.to_string())?;
+            let mut events = events;
+            events.extend(
+                crate::school::happenings(&conn, &today.to_string(), &until.to_string())
+                    .into_iter()
+                    .map(|h| json!({ "title": h.title, "day": h.day, "start": h.start })),
+            );
             let tasks: Vec<Value> = conn
                 .prepare("SELECT title, due FROM todos WHERE done_at = '' LIMIT 100")
                 .and_then(|mut q| {

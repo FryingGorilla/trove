@@ -121,7 +121,7 @@
         <li class="line agenda">
           <span class="time">{item.from || 'all day'}</span>
           <span class={['bar', item.kind]}></span>
-          <span class="text">{item.title}{#if item.end}<span class="muted"> · until {item.end}</span>{:else if item.kind === 'task' && item.minutes}<span class="muted"> · {long(item.minutes)}</span>{/if}</span>
+          <span class="text">{item.title}{#if item.end}<span class="muted">&nbsp;· until {item.end}</span>{:else if item.kind === 'task' && item.minutes}<span class="muted">&nbsp;· {long(item.minutes)}</span>{/if}</span>
         </li>
       {:else}
         <li class="muted">Nothing with a time in the coming week.</li>

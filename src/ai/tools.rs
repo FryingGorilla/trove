@@ -757,6 +757,8 @@ fn read(db: &Db, section: &str) -> Result<String, String> {
             "\nSchool lessons, next two weeks (fixed, busy): {}",
             school["lessons_next_two_weeks"]
         ));
+        let events = &school["calendar_next_three_weeks"];
+        text.push_str(&format!("\nStuudium calendar, next three weeks: {events}"));
     }
     Ok(text.chars().take(100_000).collect())
 }

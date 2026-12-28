@@ -185,6 +185,16 @@ fn gather(conn: &Connection, forecast: Option<&Value>, outside: &[Found]) -> Res
         ));
     }
 
+    for h in school::happenings(conn, &day, &week).into_iter().take(40) {
+        // Under another name, one that may not be yours clashes with nothing.
+        let what = if h.maybe { "may_concern_you" } else { "event" };
+        found.push(source(
+            h.id,
+            "#calendar",
+            json!({ what: h.title, "day": h.day, "start": h.start, "end": h.end,
+                "from": "school" }),
+        ));
+    }
     // Worked out here: a model is apt to miss it.
     for (day, a, b) in overlaps(&found) {
         found.push(source(
@@ -641,15 +651,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, db, _) = crate::app(dir.path()).unwrap();
         let conn = db.lock();
+        // Today where you are, which after midnight is not yet today in UTC.
+        let today = calendar::now(&conn).date().to_string();
         conn.execute(
-            "INSERT INTO todos (title, due) VALUES ('Hand in essay', date('now'))",
-            [],
+            "INSERT INTO todos (title, due) VALUES ('Hand in essay', ?1)",
+            [&today],
         )
         .unwrap();
         for (title, start, end) in [("Dentist", "14:00", "14:45"), ("Band", "14:30", "16:00")] {
             conn.execute(
-                "INSERT INTO events (title, day, start, end) VALUES (?1, date('now'), ?2, ?3)",
-                (title, start, end),
+                "INSERT INTO events (title, day, start, end) VALUES (?1, ?2, ?3, ?4)",
+                (title, &today, start, end),
             )
             .unwrap();
         }
