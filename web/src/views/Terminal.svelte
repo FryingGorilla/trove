@@ -66,7 +66,7 @@
         <input bind:value={host.name} placeholder="Name" aria-label="Name" required />
         <input bind:value={host.user} placeholder="User" aria-label="User" autocapitalize="off" required />
         <input bind:value={host.address} placeholder="Address or Tailscale name" aria-label="Address" autocapitalize="off" required />
-        <label class="line"><input type="checkbox" bind:checked={host.wake} /> This is the paired PC: wake it first</label>
+        <label class="line"><input type="checkbox" bind:checked={host.wake} /> Wake this computer first (the one that runs your local models)</label>
         <button><Plus size={16} />Add</button>
       </form>
       {#if term.key}

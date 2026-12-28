@@ -236,7 +236,8 @@ The Terminal tab is a shell on the server, as the user `trove` (`sudo` still ask
 for its password), or on any machine you save there. Trove logs in over SSH with
 its own key: setup lets it into the server, and each other machine lets it in
 only after you run the command the tab shows. Anyone with your Trove password
-gets those shells. Mark the paired PC to have it woken first.
+gets those shells. Mark the PC that runs your local models to have it woken
+first.
 
 On NixOS, the key can also go into the configuration
 (`users.users.<name>.openssh.authorizedKeys.keys`).

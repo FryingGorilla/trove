@@ -65,8 +65,13 @@ if [ -f "$home/.ssh/trove_deploy" ] || [ -f /var/lib/trove-deploy/key ]; then
 	apk add -q git openssh-client-default
 	install -d -m 0700 /var/lib/trove-deploy
 	[ ! -f "$home/.ssh/trove_deploy" ] || install -m 600 "$home/.ssh/trove_deploy" /var/lib/trove-deploy/key
+	# postmarketOS has no /usr/local/sbin until something makes it.
+	install -d /usr/local/sbin
 	install -m 755 update.sh /usr/local/sbin/trove-update
 	install -m 755 trove-update.initd /etc/init.d/trove-update
+	# This run installed the program from here, which may be older than the newest
+	# build: have the updater look again.
+	rm -f /var/lib/trove-deploy/seen
 	rc-update add trove-update default || true
 	rc-service trove-update restart
 	echo "New versions pushed to GitHub install themselves (log: /var/log/trove-update.log)."
