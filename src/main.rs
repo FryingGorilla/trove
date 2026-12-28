@@ -1,14 +1,36 @@
-//! Trove is a personal server: todos, notes, habits and waking the PC.
+//! Trove is a personal server: todos, notes, habits, AI chat and waking the PC.
 //!
-//! It listens on localhost only and has no login of its own: publish it with
-//! `tailscale serve`, so that only your own devices can reach it.
+//! It listens on localhost only: publish it with `tailscale serve`, so that only
+//! your own devices can reach it. Signing in is required on top of that.
+mod agent;
+mod ai;
+mod auth;
 mod backup;
+mod bridges;
+mod brief;
+mod calendar;
 mod error;
+mod files;
+mod google;
 mod habits;
+mod inbox;
+mod log;
+mod memory;
+mod monitor;
+mod news;
 mod notes;
+mod notify;
+mod offsite;
+mod prefs;
+mod push;
+mod school;
 mod store;
+mod terminal;
+mod today;
 mod todos;
+mod vault;
 mod wake;
+mod weather;
 mod web;
 
 #[cfg(test)]
@@ -19,6 +41,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use axum::Router;
+use axum::middleware::from_fn_with_state;
 use chrono::NaiveDate;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -29,69 +52,209 @@ fn day(text: &str) -> Option<NaiveDate> {
     (date.to_string() == text).then_some(date)
 }
 
-/// Sets up the database in `dir` with every module, and the routes on top.
-fn app(dir: &Path) -> Result<(Router, store::Db), String> {
-    let backups = dir.join("backups");
+/// Opens the database in `dir` with every module.
+fn database(dir: &Path) -> Result<(store::Db, Vec<store::Module>), String> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&backups)
-        .map_err(|e| format!("{}: {e}", backups.display()))?;
-    let modules = [todos::MODULE, notes::MODULE, habits::MODULE, wake::MODULE];
+        .create(dir.join("backups"))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let modules = vec![
+        auth::MODULE,
+        todos::MODULE,
+        notes::MODULE,
+        habits::MODULE,
+        calendar::MODULE,
+        memory::MODULE,
+        google::MODULE,
+        notify::MODULE,
+        log::MODULE,
+        monitor::MODULE,
+        ai::MODULE,
+        terminal::MODULE,
+        prefs::MODULE,
+        school::MODULE,
+        news::MODULE,
+        inbox::MODULE,
+        bridges::MODULE,
+        brief::MODULE,
+    ];
     let db = store::open(&dir.join("trove.db"), &modules)?;
-    let router = modules
-        .iter()
-        .fold(backup::routes(&backups, &modules), |r, m| {
-            r.merge((m.routes)())
-        })
-        .with_state(db.clone());
-    Ok((web::wrap(router), db))
+    Ok((db, modules))
 }
 
+/// What runs on its own beside the server.
+struct Services {
+    google: google::Google,
+    news: news::News,
+    inbox: inbox::Inbox,
+    brief: brief::Brief,
+    bridges: bridges::Bridges,
+    offsite: offsite::Offsite,
+}
+
+/// The database in `dir` and all routes on top.
+fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
+    let (db, modules) = database(dir)?;
+    let google = google::Google::new(dir);
+    let ai = ai::engine(dir);
+    let weather = weather::Weather::default();
+    let services = Services {
+        news: news::News::new(db.clone(), ai.clone(), google.clone()),
+        inbox: inbox::Inbox::new(db.clone(), ai.clone(), google.clone()),
+        offsite: offsite::Offsite::new(dir),
+        bridges: bridges::Bridges::new(db.clone(), dir),
+        brief: brief::Brief::new(db.clone(), ai.clone(), google.clone(), weather.clone()),
+        google: google.clone(),
+    };
+    let router = modules
+        .iter()
+        .fold(backup::routes(&dir.join("backups"), &modules), |r, m| {
+            r.merge((m.routes)())
+        })
+        .merge(ai::routes(ai, google.clone()))
+        .merge(google::routes(&google))
+        .merge(notify::routes(&notify::Notify::new(dir, google.clone())))
+        .merge(terminal::routes(dir))
+        .merge(monitor::routes(dir))
+        .merge(files::routes(dir))
+        .merge(offsite::routes(&services.offsite))
+        .merge(news::routes(&services.news))
+        .merge(inbox::routes(&services.inbox))
+        .merge(brief::routes(&services.brief))
+        .merge(bridges::routes(&services.bridges))
+        .merge(weather::routes(&weather))
+        .merge(today::routes(&weather, &google))
+        .merge(vault::routes(dir))
+        .layer(from_fn_with_state(db.clone(), auth::require))
+        .with_state(db.clone());
+    Ok((web::wrap(router), db, services))
+}
+
+const USAGE: &str = "usage:
+  trove [--addr IP:PORT] [--data DIR]
+  trove passwd [--data DIR] [--name NAME]     reads the password from stdin
+  trove has-account [--data DIR]
+  trove agent --upstream URL [--addr IP:PORT] [--token-file FILE]";
+
 struct Args {
-    addr: SocketAddr,
+    command: String,
+    addr: Option<SocketAddr>,
     data: PathBuf,
+    name: String,
+    upstream: String,
+    token_file: Option<PathBuf>,
 }
 
 fn args() -> Result<Args, String> {
     let mut args = Args {
-        addr: ([127, 0, 0, 1], 8080).into(),
+        command: String::new(),
+        addr: None,
         data: "data".into(),
+        name: "me".into(),
+        upstream: String::new(),
+        token_file: None,
     };
-    let mut rest = std::env::args().skip(1);
+    let mut rest = std::env::args().skip(1).peekable();
+    if let Some(command) = rest.next_if(|a| !a.starts_with('-')) {
+        args.command = command;
+    }
     while let Some(flag) = rest.next() {
-        let value = rest.next().ok_or(format!("{flag} needs a value"))?;
+        let value = rest
+            .next()
+            .ok_or(format!("{flag} needs a value\n{USAGE}"))?;
         match flag.as_str() {
-            "--addr" => args.addr = value.parse().map_err(|e| format!("--addr: {e}"))?,
+            "--addr" => args.addr = Some(value.parse().map_err(|e| format!("--addr: {e}"))?),
             "--data" => args.data = value.into(),
-            _ => return Err(format!("unknown flag {flag} (--addr, --data)")),
+            "--name" => args.name = value,
+            "--upstream" => args.upstream = value,
+            "--token-file" => args.token_file = Some(value.into()),
+            _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
         }
     }
     Ok(args)
 }
 
-async fn serve() -> Result<(), String> {
-    let args = args()?;
-    let (router, db) = app(&args.data)?;
+async fn serve(args: Args) -> Result<(), String> {
+    let addr = args.addr.unwrap_or(([127, 0, 0, 1], 8080).into());
+    let (router, db, services) = app(&args.data)?;
+    log::keep_in(db.clone());
+    if !auth::has_users(&db) {
+        eprintln!(
+            "no account yet: run `trove passwd --data {}`",
+            args.data.display()
+        );
+    }
+    tokio::spawn(monitor::run(db.clone(), args.data.clone()));
+    let google = services.google;
+    tokio::spawn(notify::Notify::new(&args.data, google.clone()).run(db.clone()));
+    tokio::spawn(google.run(db.clone()));
+    tokio::spawn(school::run(db.clone()));
+    tokio::spawn(services.news.run());
+    tokio::spawn(services.inbox.run());
+    tokio::spawn(services.brief.run());
+    tokio::spawn(services.bridges.run());
+    tokio::spawn(services.offsite.run(db.clone()));
+    let files = files::Files::new(&args.data);
+    tokio::spawn(async move {
+        loop {
+            files.empty_old_trash();
+            tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
+        }
+    });
     tokio::spawn(backup::run(db, args.data.join("backups")));
-    let listener = tokio::net::TcpListener::bind(args.addr)
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .map_err(|e| format!("{}: {e}", args.addr))?;
+        .map_err(|e| format!("{addr}: {e}"))?;
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    eprintln!("listening on {}", args.addr);
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
-        })
-        .await
-        .map_err(|e| e.to_string())
+    eprintln!("listening on {addr}");
+    let stop = async move {
+        tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+    };
+    // Not a graceful shutdown: that would wait for a reply that is streaming.
+    tokio::select! {
+        served = axum::serve(listener, router) => served.map_err(|e| e.to_string()),
+        () = stop => Ok(()),
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let args = args()?;
+    match args.command.as_str() {
+        "" => serve(args).await,
+        "passwd" => {
+            let mut password = String::new();
+            std::io::stdin()
+                .read_line(&mut password)
+                .map_err(|e| e.to_string())?;
+            let (db, _) = database(&args.data)?;
+            auth::set_password(&db, &args.name, password.trim_end_matches(['\r', '\n']))
+        }
+        "has-account" => {
+            let (db, _) = database(&args.data)?;
+            auth::has_users(&db)
+                .then_some(())
+                .ok_or_else(|| "no account".into())
+        }
+        "agent" => {
+            if args.upstream.is_empty() {
+                return Err(format!("say where the model server is\n{USAGE}"));
+            }
+            let file = args
+                .token_file
+                .unwrap_or_else(|| args.data.join("agent-token"));
+            let addr = args.addr.unwrap_or(([0, 0, 0, 0], 10533).into());
+            agent::run(addr, args.upstream, file).await
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 // One thread is plenty for one person, and keeps memory low.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    match serve().await {
+    match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("{why}");

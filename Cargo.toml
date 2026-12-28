@@ -5,18 +5,46 @@ edition = "2024"
 publish = false
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+argon2 = { version = "0.5", features = ["std"] }
+base64 = "0.22"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "ws"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
 if-addrs = "0.16.0"
+libc = "0.2"
+pty-process = { version = "0.5", features = ["async"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rust-embed = { version = "8.14.0", features = ["mime-guess"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "net", "signal", "time"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "macros", "net", "signal", "time", "process", "io-util", "sync", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tokio-stream = "0.1"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+chrono-tz = "0.10"
+# Files over WebDAV, news feeds, school pages and read-only mail.
+dav-server = { version = "0.12", default-features = false, features = ["localfs"] }
+feed-rs = "3"
+scraper = "0.29"
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+mail-parser = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 
 [profile.release]
 # Full LTO made a rebuild 21 s instead of 5, to save a tenth of the size.
 lto = "thin"
+
+# What deploy/deploy.sh builds: under a second after an edit.
+[profile.deploy]
+inherits = "release"
+lto = "off"
+incremental = true
+codegen-units = 256
 strip = true
 
 [dev-dependencies]

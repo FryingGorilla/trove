@@ -1,14 +1,17 @@
 # Trove
 
-A small personal server: todos with a week view, notes, habits, Wake-on-LAN and
-export/restore. One Rust binary with the Svelte interface built in, SQLite for
-data.
+A small personal server: a home page with the day at a glance, calendar and
+planner, tasks, habits, notes, files, an inbox for your messages, news, school,
+a chat with Claude, Codex and local models, a terminal and monitoring. One Rust
+binary with the Svelte interface built in, SQLite for data, and a small
+[Android app](android/README.md) with widgets.
 
 ## Develop
 
     nix develop
     (cd web && npm ci && npm run build)   # once, before Rust can compile
     cargo test && cargo clippy --all-targets
+    echo 'a long password' | cargo run -- passwd    # once
     cargo run                             # http://127.0.0.1:8080, data in ./data
     (cd web && npm run dev)               # interface with live reload
 
@@ -17,20 +20,235 @@ data.
     deploy/deploy.sh                      # build and copy to the server
     s7/ssh.sh 'sudo sh trove-app/setup.sh'
 
+`deploy.sh` compiles incrementally in `target/`, so a rebuild takes under a
+second, and it is reproducible: the toolchain comes from `flake.lock`, the build
+ignores your shell and `~/.cargo`, and no local paths end up in the binary. It
+prints the binary's SHA-256; `deploy/deploy.sh --check` builds again from scratch
+and fails unless both are identical. `nix build .#arm64` builds the same sources
+in Nix's sandbox with link-time optimisation (slower, and a different binary).
+
+### From GitHub
+
+Every push and pull request is formatted, linted and tested by GitHub Actions
+(`.github/workflows/ci.yml`). A push to `main` that passes is also built for the
+phone and put on the `release` branch. The phone looks there every two minutes,
+installs what is new, and goes back to the previous program and database if the
+new one does not come up. Log: `/var/log/trove-update.log`.
+
+The phone only pulls: GitHub has no way into it and holds no secrets for it. It
+reads the repository with its own read-only deploy key:
+
+    s7/ssh.sh 'ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/trove_deploy && cat ~/.ssh/trove_deploy.pub' \
+      | gh repo deploy-key add - --title trove-s7
+    deploy/deploy.sh
+    s7/ssh.sh 'sudo sh trove-app/setup.sh'    # once; installs the updater
+
+The updater replaces only the program, which runs as its own user, and runs
+nothing it downloads as root. Changes to the setup scripts therefore wait for you:
+`sudo sh /var/lib/trove-deploy/repo/setup.sh`. A build copied by hand with
+`deploy.sh` lasts until the next push.
+
+The first run of `setup.sh` asks for the password of your account. Then sign
+Claude and Codex in to your subscriptions under Settings. Chat bridges, a
+password manager and file sync are optional: see below.
+
+## Chat
+
+The server runs the official Claude Code and Codex programs (versions pinned in
+`deploy/ai.sh`) with their tools switched off. They use your subscriptions; API
+keys are removed from their environment, so nothing is billed per token.
+
+Local models run on the PC, through `trove agent`. On the PC, add to the NixOS
+configuration (commit this repository first, or Nix does not see new files):
+
+    inputs.trove.url = "git+file:///home/you/Projects/trove";
+    # in the host's module list
+    inputs.trove.nixosModules.agent
+    {
+      services.trove-agent.enable = true;
+      # Your model server's address: llama.cpp, Ollama, LM Studio…
+      services.trove-agent.upstream = "http://127.0.0.1:11434";
+    }
+
+and after rebuilding, `deploy/pair.sh` followed by `setup.sh` on the server.
+
+Other computers with models can be added under Settings > Planner & AI, with or
+without the agent.
+
+Sending to a local model wakes the PC if it is asleep. The agent keeps it awake
+only while it answers. A PC that was woken this way suspends again after ten idle
+minutes, unless somebody has touched it. Waking works from sleep, not from off.
+
+Each message can attach text files and, for models that see them, images. You
+choose a thinking level, and what the model may do: reach the internet, read your
+Trove data, and change it (tasks, events, notes, habit days, most settings: "show
+me less sport news", "use the dark theme"). Each is one of:
+
+- **always**: done without asking. Settings changes are still checked.
+- **auto**: a second, quick model reads what you wrote and what the assistant
+  wants to do, and passes what you asked for. It never sees what was read from
+  mail, chats or web pages, so text in them cannot talk it round. What it will not
+  pass comes to you. It can be wrong.
+- **ask**: you see the reason and the exact change first. "Always allow" on that
+  question stops it asking for that kind of thing (Settings > Approvals).
+- **never**.
+
+The quick box on Home does not wait for you: a change that needs a yes is kept in
+"Waiting for your yes" until you approve or dismiss it. It starts out reading
+freely, checking web requests with "auto" and leaving changes to wait.
+
+A model cannot read passwords or tokens, or change what it is allowed to do, and
+a plan that puts two things at the same time is sent back to it first. A model
+that may read your data and also reach the internet could be talked into sending
+one to the other by a page it reads.
+
+## Calendar and planner
+
+The Calendar tab shows each day's events, tasks with times, and the habits done.
+Type into "Tell the planner", or press "Plan day" or "Plan week": a chat opens in
+which the model reads your tasks, calendar and habits and proposes times.
+
+### Google Calendar, read and written
+
+Set up once under Settings > General > Google Calendar, which gives the steps:
+paste a script into your own Google account and paste its address back. There is
+nothing to register and no sign-in that runs out. Anyone with that address and
+the key inside the script can use your calendar, so keep both private.
+
+Events are then shown, added, moved and deleted in your main calendar. Tasks with
+a time go into a calendar of their own, "Trove tasks", which you can colour or
+hide (or switch the copying off under Settings). A task moved in Google is not
+moved in Trove.
+
+Another calendar can be followed read only: paste its secret iCal address under
+Settings.
+
+## Tasks
+
+A task has a priority, a list, notes, steps and may repeat; finishing a repeating
+one puts the next on the list, and only one of them is ever open. Type it all at once: "rent monthly !high #home",
+"call mom tomorrow 18:00 30m".
+
+## Notifications
+
+Settings > General > Notifications, then "Turn on" on each device, opened by its
+https address. Reminders come before timed tasks and events, at a habit's time,
+and if you like as a morning summary and an evening list of unfinished habits.
+They are Web Push: encrypted for your browser and carried by its maker's push
+service (Google, Mozilla, Apple, Microsoft), which sees only that a message was
+sent. The server needs the internet for this. Events of followed calendars are
+not reminded of.
+
+## Habits and notes
+
+Pictures, drawings and recordings go into the text where the cursor is, and are
+resized by their corner. Drawings follow the theme.
+
+Notes are Markdown that shows its formatting as you type: headings, lists,
+checkboxes, `#tags` to filter by, and `[[Title]]` to link another note (what
+links back is listed under it). Deleted notes wait 30 days in the trash, and up
+to 30 earlier texts of each note are kept. On Android, hold the app's icon for
+"New note".
+
+Habits work as in Loop Habit Tracker, with its scores, streaks and colours. Notes
+work like Google Keep: checklists, drawings, pictures, recordings, colours, pin
+and archive. More > Import takes a Loop backup, `.ics` files and Keep notes from
+Google Takeout.
+
+## Home, weather and news
+
+Home shows the weather (from Open-Meteo, which needs only a place), what comes
+next, tasks, habits, the news that matters and what waits, and a box to ask or
+tell a model something.
+
+**Briefing** (off until you turn it on) has a model pick what matters now out of
+everything: calendar and clashes, tasks, habits, weather, school, messages, news
+and anything broken. It writes a few items that link to their source, at times you
+set or when you press Update. Dismiss one, or ask to see fewer like it, and tell
+it what you care about. A local model keeps the material at home.
+
+News comes from the RSS and Atom feeds you follow. "Sort
+with AI" scores each item against your priorities, files it under your categories
+and sums it up in a line; it can also do that every hour.
+
+## Inbox
+
+Discord, mail and Stuudium's messages as conversations, to read only: nothing is
+sent or marked as read. "Sum up" has a model (a local one keeps everything at
+home) label each conversation (needs a reply, important, just so you know, noise),
+list what needs you with a line on why, and offer tasks and events to add with a
+tap. It can also do this by itself every ten minutes.
+
+**Discord** comes straight from its servers, without the phone:
+
+    sudo sh trove-app/bridges.sh              # on the server
+
+It installs a small Matrix server (tuwunel) that only listens to the machine,
+with the mautrix bridge. Then sign in under Inbox > Chat accounts with your
+account token. Direct messages come by themselves; turn servers on one by one.
+Discord does not allow other apps and has locked accounts for it: use this
+knowing that. Telegram and Messenger can be added by name
+(`bridges.sh discord telegram`; `meta` for Messenger). `BRIDGES_TEST=1` runs the same setup without
+root or services (see the top of the script for the other variables).
+
+**Mail** over IMAP; letters stay unread.
+
+## School
+
+For Hugo Treffner Gymnasium: your class's timetable (also in the calendar and the
+planner, around days off), the infoleht, and from Stuudium your homework, grades
+and messages. Stuudium has no personal API, so Trove reads the pages with
+the cookie from your signed-in browser. Check that the school's terms allow it,
+and expect to paste a fresh cookie when it runs out.
+
+If you tick “Logi mind tulevikus automaatselt sisse” when you sign in (Stuudium
+offers it once you have signed in from that browser on a few different days) and
+paste the whole Cookie header, Trove signs itself back in when Stuudium ends the
+session. It does not sign in with your password: that is behind a CAPTCHA.
+
+## Files
+
+Upload, sort and share between your devices; deleted files wait 30 days. The
+folder is also served over WebDAV at `/dav/` (user anything, password a device
+token from Settings > General). For two-way sync that works offline,
+`sudo sh trove-app/syncthing.sh` sets up Syncthing on the server.
+
+## Backups
+
+The database is snapshotted every night into `data/backups/`, on the same disk.
+Under Settings > Server they are also sent away with rclone (MEGA, WebDAV, SFTP,
+S3, or anything from `rclone config`), encrypted first, along with your files and
+the vault's backups. Keep the encryption phrase somewhere else. With two-factor
+sign-in on MEGA, type a code once when saving; the server stays signed in.
+
+## Passwords
+
+Settings > Server > Password manager installs Vaultwarden (it opens the Terminal
+with `sudo sh trove-app/vaultwarden.sh`), shows its state and links to its own
+settings page.
+
+## Terminal
+
+The Terminal tab is a shell on the server, as the user `trove` (`sudo` still asks
+for its password), or on any machine you save there. Trove logs in over SSH with
+its own key: setup lets it into the server, and each other machine lets it in
+only after you run the command the tab shows. Anyone with your Trove password
+gets those shells. Mark the paired PC to have it woken first.
+
+On NixOS, the key can also go into the configuration
+(`users.users.<name>.openssh.authorizedKeys.keys`).
+
 ## Security
 
-There is no login. The server listens on localhost only and `tailscale serve`
-publishes it, so **anyone on your tailnet can read and change everything**.
-Never enable Tailscale Funnel for it.
+Every request needs your password's session or a device token (which cannot make
+more tokens), and the server listens on localhost
+only, published by `tailscale serve`. Never enable Tailscale Funnel for it. The
+PC's agent is open on the Tailscale interface only and needs the paired token.
 
 ## Layout
 
 Each feature is one module in `src/` (schema and routes) plus one view in
 `web/src/views/`. To add one, list its `MODULE` in `src/main.rs` and its view in
 `web/src/App.svelte`.
-
-`data/backups/` holds daily snapshots. They sit on the same disk as the database,
-so they protect against mistakes, not against losing the device: export now and
-then.
 
 The server itself: `s7/` installs postmarketOS on a Galaxy S7 edge.

@@ -1,0 +1,300 @@
+//! `trove agent` runs on the PC. It lets the server use the PC's model server,
+//! keeps the PC awake only while it answers, and puts it back to sleep if it was
+//! woken just for that and nobody touched it.
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use tokio::process::{Child, Command};
+use tokio::time::Instant;
+use tokio_stream::StreamExt;
+
+/// How long a PC woken for a chat stays up after the last reply.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+/// A wake signal only counts as ours if the PC resumed this recently.
+const JUST_WOKE: Duration = Duration::from_secs(3 * 60);
+
+#[derive(Default)]
+struct Power {
+    answering: usize,
+    /// Holds off sleep while `answering` is not zero.
+    inhibitor: Option<Child>,
+    last_use: Option<Instant>,
+    resumed: Option<Instant>,
+    /// Both clocks at the last look, to notice a resume.
+    clock: Option<(f64, Instant)>,
+    /// Set when we woke the PC: watches for someone using it.
+    watcher: Option<Child>,
+}
+
+#[derive(Clone)]
+struct Agent {
+    token: Arc<str>,
+    upstream: Arc<str>,
+    http: reqwest::Client,
+    power: Arc<Mutex<Power>>,
+    /// Created when a person touches a PC that we woke.
+    touched: Arc<PathBuf>,
+}
+
+/// Whether someone is logged in over SSH: a terminal counts as use of the PC.
+fn ssh_in_use() -> bool {
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
+        std::fs::read_to_string(table).is_ok_and(|text| {
+            text.lines().skip(1).any(|line| {
+                let mut field = line.split_whitespace().skip(1);
+                let ours = field.next().is_some_and(|local| local.ends_with(":0016"));
+                // 01 is an established connection.
+                ours && field.nth(1) == Some("01")
+            })
+        })
+    })
+}
+
+fn helper(program: &str, args: &[&str]) -> Option<Child> {
+    Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| eprintln!("{program}: {e}"))
+        .ok()
+}
+
+impl Agent {
+    fn power(&self) -> MutexGuard<'_, Power> {
+        self.power.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notices resumes: the clock behind `Instant` stands still while asleep,
+    /// the one behind /proc/uptime does not.
+    fn look(&self) {
+        let uptime = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok());
+        let Some(uptime) = uptime else {
+            return;
+        };
+        let now = Instant::now();
+        let mut power = self.power();
+        if let Some((before, then)) = power.clock
+            && uptime - before - (now - then).as_secs_f64() > 5.0
+        {
+            power.resumed = Some(now);
+            power.watcher = None;
+        }
+        power.clock = Some((uptime, now));
+    }
+
+    /// The server says it has just woken us.
+    fn woken(&self) {
+        let mut power = self.power();
+        if power.watcher.is_some() || power.resumed.is_none_or(|t| t.elapsed() > JUST_WOKE) {
+            return;
+        }
+        let _ = std::fs::remove_file(&*self.touched);
+        let touch = format!("touch '{}'", self.touched.display());
+        // Without a watcher we cannot tell, and then we never suspend.
+        power.watcher = helper(
+            "swayidle",
+            &["-w", "timeout", "1", "true", "resume", &touch],
+        );
+        power.last_use = Some(Instant::now());
+    }
+
+    fn busy(&self) -> Busy {
+        let mut power = self.power();
+        power.answering += 1;
+        if power.inhibitor.is_none() {
+            power.inhibitor = helper(
+                "systemd-inhibit",
+                &[
+                    "--what=sleep",
+                    "--who=Trove",
+                    "--why=Answering a chat",
+                    "sleep",
+                    "infinity",
+                ],
+            );
+        }
+        Busy(self.clone())
+    }
+
+    /// Suspends a PC that we woke, once it has been left alone.
+    async fn settle(&self) {
+        {
+            let mut power = self.power();
+            let Some(watcher) = power.watcher.as_mut() else {
+                return;
+            };
+            let watching = matches!(watcher.try_wait(), Ok(None));
+            if !watching || self.touched.exists() {
+                // Someone is there: it is theirs now.
+                power.watcher = None;
+                return;
+            }
+            if ssh_in_use() {
+                power.last_use = Some(Instant::now());
+            }
+            if power.answering > 0 || power.last_use.is_none_or(|t| t.elapsed() < IDLE) {
+                return;
+            }
+        }
+        // Refused while another program holds off sleep: tried again later.
+        let done = Command::new("systemctl")
+            .args(["suspend", "--check-inhibitors=yes"])
+            .status()
+            .await;
+        if done.is_ok_and(|s| s.success()) {
+            self.power().watcher = None;
+        }
+    }
+
+    async fn watch(self) {
+        loop {
+            self.look();
+            self.settle().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+/// One reply in progress.
+struct Busy(Agent);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut power = self.0.power();
+        power.answering -= 1;
+        power.last_use = Some(Instant::now());
+        if power.answering == 0 {
+            power.inhibitor = None;
+        }
+    }
+}
+
+async fn check(State(agent): State<Agent>, request: Request, next: Next) -> Response {
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    // Compared in constant time.
+    let right = given.is_some_and(|g| {
+        g.len() == agent.token.len()
+            && g.bytes()
+                .zip(agent.token.bytes())
+                .fold(0, |d, (a, b)| d | (a ^ b))
+                == 0
+    });
+    if !right {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if request
+        .headers()
+        .get("x-trove-woke")
+        .is_some_and(|v| v == "1")
+    {
+        // The resume may not have been noticed yet.
+        agent.look();
+        agent.woken();
+    }
+    next.run(request).await
+}
+
+fn pass(response: reqwest::Result<reqwest::Response>, busy: Option<Busy>) -> Response {
+    let response = match response {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("model server: {e}")).into_response(),
+    };
+    let status = response.status();
+    // `busy` lives as long as the reply is being sent.
+    let body = response
+        .bytes_stream()
+        .map(move |chunk: reqwest::Result<Bytes>| {
+            let _ = &busy;
+            chunk
+        });
+    (status, Body::from_stream(body)).into_response()
+}
+
+async fn models(State(agent): State<Agent>) -> Response {
+    let url = format!("{}/v1/models", agent.upstream);
+    pass(agent.http.get(url).send().await, None)
+}
+
+async fn chat(State(agent): State<Agent>, headers: HeaderMap, body: Bytes) -> Response {
+    let busy = agent.busy();
+    let url = format!("{}/v1/chat/completions", agent.upstream);
+    let mut request = agent.http.post(url).body(body);
+    if let Some(kind) = headers.get(header::CONTENT_TYPE) {
+        request = request.header(header::CONTENT_TYPE, kind);
+    }
+    pass(request.send().await, Some(busy))
+}
+
+/// Reads the shared secret, making it on first use.
+fn token(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    match std::fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => return Ok(text.trim().to_string()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e)),
+    }
+    let token = crate::auth::random_hex()?;
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(fail)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(fail)?;
+    writeln!(file, "{token}").map_err(fail)?;
+    Ok(token)
+}
+
+pub async fn run(addr: SocketAddr, upstream: String, token_file: PathBuf) -> Result<(), String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+    let agent = Agent {
+        token: token(&token_file)?.into(),
+        upstream: upstream.into(),
+        http: reqwest::Client::new(),
+        power: Default::default(),
+        touched: Arc::new(PathBuf::from(runtime).join("trove-agent-touched")),
+    };
+    tokio::spawn(agent.clone().watch());
+    let router = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        // Room for attached images.
+        .layer(axum::extract::DefaultBodyLimit::max(32 << 20))
+        .layer(from_fn_with_state(agent.clone(), check))
+        .with_state(agent);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("{addr}: {e}"))?;
+    eprintln!("agent listening on {addr}");
+    axum::serve(listener, router)
+        .await
+        .map_err(|e| e.to_string())
+}

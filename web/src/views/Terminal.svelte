@@ -1,0 +1,91 @@
+<script>
+  import { onMount } from 'svelte';
+  import { Copy, Monitor, Plus, RotateCcw, Trash2 } from '@lucide/svelte';
+  import { api } from '../lib/api.svelte.js';
+  import { choose, connect, keys, loadHosts, show, term } from '../lib/terminal.svelte.js';
+
+  let box;
+
+  onMount(() => {
+    loadHosts().catch(() => {});
+    return show(box);
+  });
+
+  let managing = $state(false);
+  let host = $state({ name: '', user: '', address: '', wake: false });
+  let copied = $state(false);
+
+  async function add(event) {
+    event.preventDefault();
+    await api('POST', 'hosts', host);
+    host = { name: '', user: '', address: '', wake: false };
+    await loadHosts();
+  }
+
+  async function remove(item) {
+    if (!confirm(`Remove ${item.name}?`)) return;
+    await api('DELETE', `hosts/${item.id}`);
+    if (term.host === item.id) choose(0);
+    await loadHosts();
+  }
+
+  // Run on the other machine to let Trove in.
+  const command = $derived(`mkdir -p ~/.ssh && echo '${term.key}' >> ~/.ssh/authorized_keys`);
+
+  async function copy() {
+    await navigator.clipboard.writeText(command);
+    copied = true;
+    setTimeout(() => (copied = false), 1500);
+  }
+
+  // Keys that a phone keyboard does not have.
+  const extra = [
+    ['Esc', '\x1b'], ['Tab', '\t'], ['←', '\x1b[D'], ['↓', '\x1b[B'],
+    ['↑', '\x1b[A'], ['→', '\x1b[C'], ['|', '|'], ['/', '/'], ['-', '-'], ['~', '~'],
+  ];
+</script>
+
+<div class="term-page">
+  <div class="hosts">
+    <select aria-label="Machine" value={term.host} onchange={(e) => choose(Number(e.currentTarget.value))}>
+      {#each term.hosts as item (item.id)}<option value={item.id}>{item.name}</option>{/each}
+    </select>
+    <button aria-pressed={managing} onclick={() => (managing = !managing)}><Monitor size={16} />Machines</button>
+  </div>
+  {#if managing}
+    <div class="manage">
+      <ul>
+        {#each term.hosts.slice(1) as item (item.id)}
+          <li class="line">
+            <span class="text">{item.name} <span class="muted">{item.user}@{item.address}</span></span>
+            <button onclick={() => remove(item)} aria-label="Remove {item.name}"><Trash2 size={16} /></button>
+          </li>
+        {/each}
+      </ul>
+      <form onsubmit={add} class="row">
+        <input bind:value={host.name} placeholder="Name" aria-label="Name" required />
+        <input bind:value={host.user} placeholder="User" aria-label="User" autocapitalize="off" required />
+        <input bind:value={host.address} placeholder="Address or Tailscale name" aria-label="Address" autocapitalize="off" required />
+        <label class="line"><input type="checkbox" bind:checked={host.wake} /> This is the paired PC: wake it first</label>
+        <button><Plus size={16} />Add</button>
+      </form>
+      {#if term.key}
+        <p class="muted">Run this once on the machine, to let Trove in:</p>
+        <pre>{command}</pre>
+        <button onclick={copy}><Copy size={16} />{copied ? 'Copied' : 'Copy'}</button>
+      {:else}
+        <p class="muted">Trove has no key yet: run setup on the server.</p>
+      {/if}
+    </div>
+  {/if}
+  <div class="screen" bind:this={box} hidden={managing}></div>
+  {#if term.closed}
+    <button class="primary" onclick={connect}><RotateCcw size={16} />Reconnect</button>
+  {/if}
+  <div class="keys">
+    <button aria-pressed={term.ctrl} onpointerdown={(e) => e.preventDefault()} onclick={() => (term.ctrl = !term.ctrl)}>Ctrl</button>
+    {#each extra as [label, code] (label)}
+      <button onpointerdown={(e) => e.preventDefault()} onclick={() => keys(code)}>{label}</button>
+    {/each}
+  </div>
+</div>

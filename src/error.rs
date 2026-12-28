@@ -2,6 +2,7 @@
 use axum::{Json, http::StatusCode, response::IntoResponse, response::Response};
 use serde_json::{Value, json};
 
+#[derive(Debug)]
 pub enum Error {
     Bad(String),
     NotFound,
@@ -17,7 +18,7 @@ impl IntoResponse for Error {
             Error::Bad(why) => (StatusCode::BAD_REQUEST, why).into_response(),
             Error::NotFound => (StatusCode::NOT_FOUND, "not found").into_response(),
             Error::Internal(why) => {
-                eprintln!("{why}");
+                crate::log::error("server", &why);
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
             }
         }

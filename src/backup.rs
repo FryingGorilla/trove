@@ -23,12 +23,12 @@ const VERSION: u32 = 1;
 const KEEP: usize = 14;
 
 #[derive(Serialize, Deserialize)]
-struct Dump {
+pub(crate) struct Dump {
     version: u32,
     tables: BTreeMap<String, Vec<Map<String, Value>>>,
 }
 
-fn export(conn: &mut Connection, tables: &[&str]) -> Result<Dump> {
+pub(crate) fn export(conn: &mut Connection, tables: &[&str]) -> Result<Dump> {
     // One transaction, so the tables agree with each other.
     let tx = conn.transaction()?;
     let mut dump = Dump {
@@ -149,7 +149,7 @@ fn daily(db: &Db, dir: &Path) -> Result<()> {
 pub async fn run(db: Db, dir: PathBuf) {
     loop {
         if let Err(Error::Internal(why) | Error::Bad(why)) = daily(&db, &dir) {
-            eprintln!("backup: {why}");
+            crate::log::error("backup", &why);
         }
         tokio::time::sleep(Duration::from_secs(3600)).await;
     }
@@ -186,6 +186,6 @@ pub fn routes(dir: &Path, modules: &[Module]) -> Router<Db> {
                     Ok::<_, Error>(StatusCode::NO_CONTENT)
                 },
             )
-            .layer(DefaultBodyLimit::max(32 << 20)),
+            .layer(DefaultBodyLimit::max(256 << 20)),
         )
 }

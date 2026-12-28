@@ -1,22 +1,54 @@
 // The one place that talks to the server, and the error shown when that fails.
 export const status = $state({ error: '' });
+// Starts from what was true last time, so the page does not blink while the
+// server is asked. null means never signed in here and not yet asked.
+export const session = $state({ signedIn: localStorage.getItem('signed-in') ? true : null });
 
-export async function api(method, path, body) {
+export function setSignedIn(value) {
+  session.signedIn = value;
+  if (value) localStorage.setItem('signed-in', '1');
+  else localStorage.removeItem('signed-in');
+}
+
+// Errors in the page go to the server's log, a few per visit at most.
+let reports = 0;
+export function report(message) {
+  if (reports++ >= 10) return;
+  fetch('/api/errors', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: String(message).slice(0, 1000) }),
+  }).catch(() => {});
+}
+
+export async function request(method, path, body, signal) {
   let res;
   try {
     res = await fetch(`/api/${path}`, {
       method,
+      signal,
       headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-  } catch {
+  } catch (error) {
+    if (error.name === 'AbortError') throw error;
     status.error = "Can't reach the server. Is Tailscale on?";
     throw new Error(status.error);
+  }
+  if (res.status === 401) {
+    setSignedIn(false);
+    status.error = '';
+    throw new Error('signed out');
   }
   if (!res.ok) {
     status.error = (await res.text()).trim() || res.statusText;
     throw new Error(status.error);
   }
   status.error = '';
+  return res;
+}
+
+export async function api(method, path, body) {
+  const res = await request(method, path, body);
   return res.status === 204 ? null : res.json();
 }

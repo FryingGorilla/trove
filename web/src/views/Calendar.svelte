@@ -1,0 +1,514 @@
+<script>
+  import { CalendarCheck, ChevronLeft, ChevronRight, Flame, Plus, Sparkles, Trash2, X } from '@lucide/svelte';
+  import { api, request } from '../lib/api.svelte.js';
+  import { cache } from '../lib/cache.svelte.js';
+  import { plan } from '../lib/chat.svelte.js';
+  import { addDays, format } from '../lib/dates.js';
+  import { events as parse } from '../lib/ics.js';
+  import { COLORS, succeeded, timeline } from '../lib/loop.js';
+  import { quick } from '../lib/quick.js';
+  import { clock, long, minute, now } from '../lib/time.js';
+  import HabitMark from './HabitMark.svelte';
+
+  let { today, refresh } = $props();
+
+  let picked = $state(null);
+  const day = $derived(picked ?? today);
+  let month = $state(null);
+  const shownMonth = $derived(month ?? day.slice(0, 7));
+  let width = $state(400);
+  const wide = $derived(width >= 700);
+
+  const data = $derived(cache.calendar ?? { todos: [], events: [], habits: [], feeds: [], google: [], connected: false, planner: null });
+  let followed = $state([]);
+  let problem = $state('');
+  let said = $state('');
+  // The block or task being edited.
+  let editing = $state(null);
+
+  async function load() {
+    const from = addDays(today, -90);
+    const to = addDays(today, 180);
+    const [todos, events, habits, feeds, planner] = await Promise.all(['todos', 'events', 'habits', 'feeds', 'planner'].map((p) => api('GET', p)));
+    // The server writes to Google in your time zone.
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (planner.zone !== zone) await api('PUT', 'planner', Object.assign(planner, { zone }));
+    // Google takes seconds to answer: show the rest, with what it said last.
+    const before = cache.calendar ?? { google: [], connected: false };
+    cache.calendar = { ...before, todos, events, habits, planner, feeds };
+    problem = '';
+    try {
+      const google = await api('GET', `google/events?from=${from}&to=${to}`);
+      cache.calendar = { ...cache.calendar, google: google.events, connected: google.connected };
+    } catch (error) {
+      problem = error.message;
+    }
+    const all = await Promise.all(
+      feeds.map(async (feed) => {
+        try {
+          const text = await (await request('GET', `feeds/${feed.id}/ics`)).text();
+          return parse(text, from, to).map((e) => ({ ...e, feed: feed.name }));
+        } catch (error) {
+          problem = `${feed.name}: ${error.message}`;
+          return [];
+        }
+      }),
+    );
+    followed = all.flat();
+  }
+
+  $effect(() => {
+    refresh;
+    load();
+  });
+
+  // Lessons for the weeks around what is shown; the server leaves out days off.
+  let lessons = $state([]);
+  const around = $derived(addDays(week[0], -14));
+  $effect(() => {
+    refresh;
+    api('GET', `school/events?from=${around}&to=${addDays(around, 56)}`).then(
+      (found) => (lessons = found),
+      () => {},
+    );
+  });
+  // Lessons and followed calendars are looked at, not moved.
+  const fixed = (kind) => kind === 'feed' || kind === 'school';
+
+  // Tasks with a time are copied to Google, at once rather than in a minute.
+  async function saved() {
+    await load();
+    if (data.connected) api('POST', 'google/sync').catch((e) => (problem = e.message));
+  }
+
+  const events = $derived([
+    ...data.events.map((e) => ({ ...e, kind: 'event' })),
+    ...data.google.map((e) => ({ ...e, kind: 'google' })),
+    ...followed.map((e) => ({ ...e, kind: 'feed' })),
+    ...lessons.map((e) => ({ ...e, kind: 'school', feed: e.teacher || 'school' })),
+  ]);
+
+  const weeks = $derived.by(() => {
+    const first = `${shownMonth}-01`;
+    const offset = (new Date(`${first}T12:00`).getDay() + 6) % 7;
+    return Array.from({ length: 42 }, (_, i) => addDays(first, i - offset)).filter((d, i) => i < 35 || d.startsWith(shownMonth));
+  });
+  const week = $derived(Array.from({ length: 7 }, (_, i) => addDays(day, i - ((new Date(`${day}T12:00`).getDay() + 6) % 7))));
+  const busy = $derived(new Set([...events.map((e) => e.day), ...data.todos.filter((t) => !t.done && t.due).map((t) => t.due)]));
+
+  const LENGTH = $derived(data.planner?.length ?? 30);
+
+  // What is on the day's timeline.
+  const timed = $derived([
+    ...events
+      .filter((e) => e.day === day && e.start)
+      .map((e, i) => ({ ...e, key: `${e.kind}${e.id ?? i}`, from: minute(e.start), to: minute(e.end) })),
+    ...data.todos
+      .filter((t) => t.due === day && t.start)
+      .map((t) => ({ ...t, kind: 'task', key: `task${t.id}`, from: minute(t.start), to: minute(t.start) + (t.minutes || LENGTH) })),
+    ...data.habits
+      .filter((h) => !h.archived && h.slots[day])
+      .map((h) => {
+        const from = minute(h.slots[day].start);
+        return { ...h, kind: 'habit', key: `habit${h.id}`, title: h.name, done: succeeded(h, h.days[day]), from, to: from + (h.slots[day].minutes || LENGTH) };
+      }),
+  ]);
+
+  // Dragging a block moves it; its lower edge changes how long it is.
+  let drag = $state(null);
+  let grid = $state();
+  const SHORTEST = 24;
+
+  // Side by side where they overlap, counting the height a short block really takes.
+  const blocks = $derived.by(() => {
+    // The block in hand lies over the rest, which keep still until it is let go.
+    const held = drag?.active && drag.moved ? timed.find((b) => b.key === drag.key) : null;
+    const list = timed
+      .filter((b) => b !== held)
+      .map((b) => ({ ...b }))
+      .sort((a, b) => a.from - b.from || b.to - a.to);
+    let group = [];
+    let end = 0;
+    const place = () => {
+      const columns = [];
+      for (const b of group) {
+        let c = columns.findIndex((until) => until <= b.from);
+        if (c < 0) c = columns.push(0) - 1;
+        columns[c] = Math.max(b.to, b.from + SHORTEST);
+        b.column = c;
+      }
+      for (const b of group) b.columns = columns.length;
+      group = [];
+    };
+    for (const b of list) {
+      if (b.from >= end) place();
+      group.push(b);
+      end = Math.max(end, b.to, b.from + SHORTEST);
+    }
+    place();
+    if (held) list.push({ ...held, ...shifted(drag), dragged: true, column: 0, columns: 1 });
+    return list;
+  });
+
+  const wake = $derived(data.planner ? minute(data.planner.wake) : 7 * 60);
+  const sleep = $derived.by(() => {
+    const at = data.planner ? minute(data.planner.sleep) : 23 * 60;
+    return at <= wake ? 24 * 60 : at;
+  });
+  const first = $derived(Math.floor(Math.min(wake, ...timed.map((b) => b.from)) / 60));
+  const last = $derived(Math.min(24, Math.ceil(Math.max(sleep, ...timed.map((b) => b.to)) / 60)));
+  const HOUR = 3.75;
+
+  const allDay = $derived(events.filter((e) => e.day === day && !e.start));
+  const untimed = $derived(data.todos.filter((t) => t.due === day && !t.start));
+  const overdue = $derived(data.todos.filter((t) => !t.done && t.due && t.due < today));
+  const habits = $derived(
+    day > today
+      ? []
+      : data.habits
+          .filter((h) => !h.archived)
+          .map((h) => ({ ...h, done: succeeded(h, h.days[day]) || timeline(h, today).some((d) => d.day === day && d.auto) })),
+  );
+
+  // Waking time that nothing has claimed; for today, only what is left of it.
+  const free = $derived.by(() => {
+    if (day < today) return null;
+    const start = day === today ? Math.max(wake, now()) : wake;
+    let until = start;
+    let taken = 0;
+    for (const b of [...timed].sort((a, b) => a.from - b.from)) {
+      const from = Math.max(b.from, until);
+      const to = Math.min(b.to, sleep);
+      if (to > from) {
+        taken += to - from;
+        until = to;
+      }
+    }
+    const whole = Math.max(0, sleep - start);
+    const waiting = untimed.filter((t) => !t.done).reduce((sum, t) => sum + (t.minutes || LENGTH), 0);
+    return { whole, taken, left: whole - taken, waiting, asleep: 24 * 60 - (sleep - wake) };
+  });
+
+  function shifted({ mode, from, to, by }) {
+    if (mode === 'size') return { from, to: Math.min(24 * 60 - 1, Math.max(from + 15, to + by)) };
+    const start = Math.min(24 * 60 - (to - from), Math.max(0, from + by));
+    return { from: start, to: start + (to - from) };
+  }
+
+  function press(event, block, mode) {
+    if (event.button > 0 || event.target.closest('input, button.act')) return;
+    event.stopPropagation();
+    drag = { key: block.key, block, mode, from: block.from, to: block.to, by: 0, x: event.clientX, y: event.clientY, active: false, moved: false };
+    if (fixed(block.kind)) return;
+    // A mouse drags at once; a finger must rest first, or it is scrolling.
+    if (event.pointerType === 'mouse') drag.active = true;
+    else
+      drag.timer = setTimeout(() => {
+        drag.active = true;
+        navigator.vibrate?.(15);
+      }, 300);
+  }
+
+  function moved(event) {
+    if (!drag) return;
+    const dy = event.clientY - drag.y;
+    if (Math.abs(dy) > 6 || Math.abs(event.clientX - drag.x) > 6) drag.moved = true;
+    if (!drag.active) {
+      if (drag.moved) cancel();
+      return;
+    }
+    const perMinute = grid.offsetHeight / ((last - first) * 60);
+    // Onto the quarter hour.
+    const target = Math.round((drag.from + dy / perMinute) / 15) * 15;
+    const end = Math.round((drag.to + dy / perMinute) / 15) * 15;
+    drag.by = drag.mode === 'size' ? end - drag.to : target - drag.from;
+  }
+
+  async function release() {
+    if (!drag) return;
+    const was = drag;
+    cancel();
+    if (!was.moved) editing = { ...was.block, start: clock(was.from), length: was.to - was.from, date: day };
+    else if (was.active && was.by) {
+      const { from, to } = shifted(was);
+      await put(was.block, { title: was.block.title, date: day, start: clock(from), length: to - from });
+    }
+  }
+
+  function cancel() {
+    clearTimeout(drag?.timer);
+    drag = null;
+  }
+
+  // While a finger drags a block the page must hold still.
+  $effect(() => {
+    const hold = (e) => drag?.active && e.preventDefault();
+    window.addEventListener('touchmove', hold, { passive: false });
+    return () => window.removeEventListener('touchmove', hold);
+  });
+
+  // Shows a change at once, so nothing jumps back while it is being saved.
+  function show(item, { title, date, start, length }, end) {
+    const change = (list, values) => Object.assign(list.find((x) => x.id === item.id) ?? {}, values);
+    const kept = cache.calendar;
+    if (item.kind === 'task') change(kept.todos, { title, due: date, start, minutes: +length });
+    else if (item.kind === 'event') change(kept.events, { title, day: date, start, end });
+    else if (item.kind === 'google') change(kept.google, { title, day: date, start, end });
+    else if (item.kind === 'habit') {
+      const habit = kept.habits.find((h) => h.id === item.id);
+      if (start) habit.slots[date] = { start, minutes: +length };
+      else delete habit.slots[date];
+    }
+  }
+
+  // Writes a block's title, day, time and length wherever it lives.
+  async function put(item, values) {
+    const { title, date, start, length } = values;
+    const end = start ? clock(Math.min(minute(start) + (+length || 60), 23 * 60 + 59)) : '';
+    show(item, values, end);
+    try {
+      if (item.kind === 'task') await api('PATCH', `todos/${item.id}`, { title, due: date, start, minutes: +length });
+      else if (item.kind === 'event') await api('PATCH', `events/${item.id}`, { title, day: date, start, end });
+      else if (item.kind === 'google') await api('PATCH', `google/events/${item.id}`, { title, day: date, start, end });
+      else if (item.kind === 'habit') await api('PUT', `habits/${item.id}/slots/${date}`, { start, minutes: +length });
+    } finally {
+      await saved();
+    }
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    const item = editing;
+    editing = null;
+    await put(item, item);
+  }
+
+  async function remove(item) {
+    editing = null;
+    if (item.kind === 'habit') await api('PUT', `habits/${item.id}/slots/${day}`, { start: '', minutes: 0 });
+    else if (item.kind === 'task') await api('DELETE', `todos/${item.id}`);
+    else if (item.kind === 'event') await api('DELETE', `events/${item.id}`);
+    else if (item.kind === 'google') await api('DELETE', `google/events/${item.id}`);
+    await saved();
+  }
+
+  // A task given a time or a length is work to do; "at noon" alone is an event.
+  let typed = $state('');
+  let asEvent = $state(false);
+  const reading = $derived(quick(typed, today, day));
+
+  async function add(event) {
+    event.preventDefault();
+    const { title, day: date, start, minutes, priority, list, repeat } = reading;
+    if (!title) return;
+    if (asEvent) {
+      const end = start ? clock(Math.min(minute(start) + (minutes || 60), 23 * 60 + 59)) : '';
+      await api('POST', data.connected ? 'google/events' : 'events', { title, day: date, start, end });
+    } else await api('POST', 'todos', { title, due: date, start, minutes, priority, list, repeat });
+    said = `Added ${asEvent ? 'event' : 'task'}: ${title}, ${format(date, { weekday: 'short', day: 'numeric', month: 'short' })} ${start}`;
+    typed = '';
+    await saved();
+  }
+
+  // Dropping a task from the list onto the timeline gives it that time.
+  async function dropped(event) {
+    event.preventDefault();
+    const todo = data.todos.find((t) => String(t.id) === event.dataTransfer.getData('text/plain'));
+    if (!todo) return;
+    const at = first * 60 + ((event.clientY - grid.getBoundingClientRect().top) / grid.offsetHeight) * (last - first) * 60;
+    const start = clock(Math.max(0, Math.round(at / 15) * 15));
+    await put({ ...todo, kind: 'task' }, { title: todo.title, date: day, start, length: todo.minutes || LENGTH });
+  }
+
+  async function mark(habit, value) {
+    await api('PUT', `habits/${habit.id}/days/${day}`, { value });
+    await load();
+  }
+
+  async function tick(todo) {
+    await api('PATCH', `todos/${todo.id}`, { done: !todo.done });
+    await load();
+  }
+
+  async function rollOver() {
+    for (const t of overdue) await api('PATCH', `todos/${t.id}`, { due: today, start: '' });
+    await saved();
+  }
+
+  function step(n) {
+    if (!wide) {
+      picked = addDays(day, n * 7);
+      month = null;
+      return;
+    }
+    const d = new Date(+shownMonth.slice(0, 4), +shownMonth.slice(5) - 1 + n, 1, 12);
+    month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  function ask(span, words) {
+    const known = events
+      .filter((e) => fixed(e.kind) && e.day >= day && e.day <= addDays(day, span - 1))
+      .map((e) => `- ${e.day} ${e.start ? `${e.start}-${e.end}` : 'all day'}: ${e.title}`);
+    const task = words
+      ? `Put this into my plan (the day I am looking at is ${day}): ${words}\n\n` +
+        'Read my tasks and calendar first. Fixed times become events; work to be done becomes tasks, split over days if it is long or has a deadline.'
+      : `Plan my ${span === 1 ? `day, ${day}` : `week, ${day} to ${addDays(day, span - 1)}`}. ` +
+        'Read my tasks, calendar and habits, then give the open tasks, and habits due, that are marked for planning start times and lengths around what is fixed. ' +
+        'Ask me first if something important is unclear.';
+    plan(task + (known.length ? `\n\nAlso fixed (school lessons and followed calendars):\n${known.join('\n')}` : ''), !!words);
+  }
+</script>
+
+<svelte:window onpointermove={moved} onpointerup={release} onpointercancel={cancel} />
+
+<div class="calendar" bind:clientWidth={width}>
+  <form class="card quickadd" onsubmit={add}>
+    <input bind:value={typed} oninput={() => (said = '')} placeholder="Add: “report tomorrow 9:00 1h”" aria-label="Add to the calendar" />
+    <div class="row">
+      <div class="segment" role="group" aria-label="Kind">
+        <button type="button" aria-pressed={!asEvent} onclick={() => (asEvent = false)}>Task</button>
+        <button type="button" aria-pressed={asEvent} onclick={() => (asEvent = true)}>Event</button>
+      </div>
+      <span class="spacer"></span>
+      <button type="button" class="square" disabled={!typed.trim()} onclick={() => ask(1, typed.trim())} aria-label="Ask AI" title="Ask AI to put this into your plan"><Sparkles size={16} /></button>
+      <button class="primary" disabled={!reading.title}><Plus size={16} />Add</button>
+    </div>
+    {#if typed && reading.title}
+      <p class="muted">{reading.title} · {format(reading.day, { weekday: 'short', day: 'numeric', month: 'short' })}{reading.start ? ` · ${reading.start}` : ''}{reading.minutes ? ` · ${long(reading.minutes)}` : ''}</p>
+    {:else if said}<p class="muted" role="status">{said}</p>{/if}
+  </form>
+
+  <div class="side">
+    <div class="card">
+      <div class="monthbar">
+        <button class="ghost square" onclick={() => step(-1)} aria-label="Back"><ChevronLeft size={18} /></button>
+        <strong>{format(wide ? `${shownMonth}-01` : day, { month: 'long', year: 'numeric' })}</strong>
+        <button class="ghost" onclick={() => ((picked = null), (month = null))}>Today</button>
+        <button class="ghost square" onclick={() => step(1)} aria-label="Forward"><ChevronRight size={18} /></button>
+      </div>
+      <div class="month">
+        {#each week as d (d)}<small class="muted">{format(d, { weekday: 'narrow' })}</small>{/each}
+        {#each wide ? weeks : week as d (d)}
+          <button
+            class={{ other: wide && !d.startsWith(shownMonth), today: d === today, picked: d === day, busy: busy.has(d) }}
+            aria-pressed={d === day}
+            aria-label={d}
+            onclick={() => ((picked = d), (month = null))}>{+d.slice(8)}</button
+          >
+        {/each}
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>{format(day, { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
+      {#each allDay as event, i (i)}
+        <p class="allday">
+          <button class="name" disabled={fixed(event.kind)} onclick={() => (editing = { ...event, date: day, start: '', length: 60 })}>{event.title}</button>
+          {#if !fixed(event.kind)}<button class="ghost square" onclick={() => remove(event)} aria-label="Delete {event.title}"><X size={14} /></button>{/if}
+        </p>
+      {/each}
+      {#if free}
+        <p class="big">{long(free.left)} <span class="muted">free</span></p>
+        <div class="meter" aria-hidden="true">
+          <i style:width="{(free.taken / (free.whole || 1)) * 100}%"></i>
+          <i class="waiting" style:width="{(Math.min(free.waiting, free.left) / (free.whole || 1)) * 100}%"></i>
+        </div>
+        <p class="muted">{long(free.taken)} planned{free.waiting ? ` · ${long(free.waiting)} still without a time` : ''} · {long(free.asleep)} for sleep</p>
+        {#if free.waiting > free.left}<p class="error">More to do than there is time for. Move something to another day.</p>{/if}
+      {/if}
+      <div class="row">
+        <button onclick={() => ask(1)}><Sparkles size={16} />Plan day</button>
+        <button onclick={() => ask(7)}><Sparkles size={16} />Plan week</button>
+      </div>
+      {#if overdue.length && day === today}
+        <button class="wide" onclick={rollOver}><CalendarCheck size={16} />Move {overdue.length} unfinished to today</button>
+      {/if}
+    </div>
+
+    {#if untimed.length}
+      <div class="card">
+        <h2>Any time <span>· drag onto the day</span></h2>
+        <ul>
+          {#each untimed as todo (todo.id)}
+            <li class="line" draggable="true" ondragstart={(e) => e.dataTransfer.setData('text/plain', String(todo.id))}>
+              <input type="checkbox" class="pri{todo.priority}" checked={todo.done} onchange={() => tick(todo)} aria-label="Done: {todo.title}" />
+              <button class={['text', { done: todo.done }]} onclick={() => (editing = { ...todo, kind: 'task', date: day, start: '', length: todo.minutes })}>{todo.title}</button>
+              {#if todo.minutes}<span class="muted">{long(todo.minutes)}</span>{/if}
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+
+    {#if habits.length}
+      <div class="card">
+        <h2>Habits</h2>
+        <div class="chips">
+          {#each habits as habit (habit.id)}
+            <span class={['chip', 'habitchip', { on: habit.done }]} style:--habit={COLORS[habit.color]}><Flame size={13} />{habit.name}{habit.done ? ' ✓' : ''}</span>
+          {/each}
+        </div>
+      </div>
+    {/if}
+  </div>
+
+  <div class="card main">
+    {#if problem}<p class="error" role="alert">{problem}</p>{/if}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="timeline" bind:this={grid} style:height="{(last - first) * HOUR}rem" ondragover={(e) => e.preventDefault()} ondrop={dropped}>
+      {#each Array.from({ length: last - first }, (_, i) => first + i) as hour (hour)}
+        <div class={['hour', { night: hour * 60 < wake || hour * 60 >= sleep }]} style:top="{(hour - first) * HOUR}rem" style:height="{HOUR}rem"><span class="muted">{clock(hour * 60)}</span></div>
+      {/each}
+      <div class="blocks">
+        {#if day === today && now() >= first * 60 && now() <= last * 60}<div class="nowline" style:top="{((now() - first * 60) / 60) * HOUR}rem"></div>{/if}
+        {#each blocks as block (block.key)}
+          <div
+            class={['block', block.kind, { done: block.done, short: block.to - block.from < 45, dragged: block.dragged }]}
+            style:--habit={block.kind === 'habit' ? COLORS[block.color] : null}
+            style:top="{((block.from - first * 60) / 60) * HOUR}rem"
+            style:height="{(Math.max(block.to - block.from, SHORTEST) / 60) * HOUR}rem"
+            style:left="{(block.column / block.columns) * 100}%"
+            style:width="{100 / block.columns}%"
+            role="button"
+            tabindex="0"
+            aria-label="{block.title}, {clock(block.from)} to {clock(block.to)}"
+            title="{block.title} · {clock(block.from)}–{clock(block.to)}"
+            onpointerdown={(e) => press(e, block, 'move')}
+            onkeydown={(e) => e.key === 'Enter' && (editing = { ...block, start: clock(block.from), length: block.to - block.from, date: day })}
+          >
+            {#if block.kind === 'habit'}<HabitMark habit={block} {day} set={(value) => mark(block, value)} />{/if}
+            {#if block.kind === 'task'}<input type="checkbox" class="pri{block.priority}" checked={block.done} onchange={() => tick(block)} aria-label="Done: {block.title}" />{/if}
+            <span>{block.title}<small>{clock(block.from)}–{clock(block.to)}{block.feed ? ` · ${block.feed}` : ''}</small></span>
+            {#if !fixed(block.kind)}<i class="resize" onpointerdown={(e) => press(e, block, 'size')}></i>{/if}
+          </div>
+        {/each}
+      </div>
+    </div>
+    <p class="muted">Drag to move, pull the lower edge to resize (on a phone, hold first). Tap to edit.{data.connected ? ' Changes go to Google Calendar.' : ''}</p>
+  </div>
+</div>
+
+{#if editing}
+  <div class="modal" role="presentation" onclick={(e) => e.target === e.currentTarget && (editing = null)}>
+    <form class="card sheet" onsubmit={save}>
+      {#if fixed(editing.kind)}
+        <strong>{editing.title}</strong>
+        <p class="muted">{editing.start}–{clock(editing.to)} · {editing.kind === 'school' ? editing.feed : `from ${editing.feed}, which is read only`}</p>
+        <div class="row"><button type="button" onclick={() => (editing = null)}>Close</button></div>
+      {:else}
+        <label>Title<input bind:value={editing.title} disabled={editing.kind === 'habit'} required /></label>
+        <div class="when">
+          <label class="day">Day<input type="date" bind:value={editing.date} disabled={editing.kind === 'habit'} required /></label>
+          <label>Start<input type="time" bind:value={editing.start} /></label>
+          <label>Minutes<input type="number" min="0" max="1440" bind:value={editing.length} /></label>
+        </div>
+        <div class="row">
+          <button class="primary">Save</button>
+          <button type="button" onclick={() => (editing = null)}>Cancel</button>
+          <span class="spacer"></span>
+          <button type="button" class="danger" onclick={() => remove(editing)}><Trash2 size={16} />{editing.kind === 'habit' ? 'Remove time' : 'Delete'}</button>
+        </div>
+      {/if}
+    </form>
+  </div>
+{/if}

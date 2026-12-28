@@ -48,6 +48,11 @@ fn same_origin(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 async fn guard(request: Request, next: Next) -> Response {
+    // Your files may be anything: nothing in them runs as part of this site.
+    let path = request.uri().path();
+    // A picture from a chat never changes, so the browser may keep it.
+    let picture = path.starts_with("/api/inbox/media/");
+    let file = picture || path.starts_with("/dav") || path == "/api/files/raw";
     let mut response = if same_origin(request.method(), request.headers()) {
         next.run(request).await
     } else {
@@ -56,10 +61,22 @@ async fn guard(request: Request, next: Next) -> Response {
     for (name, value) in [
         (
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; frame-ancestors 'none'",
+            // The terminal styles its own cells; scripts stay ours alone.
+            if file {
+                "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"
+            } else {
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+            },
         ),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::CACHE_CONTROL, "no-cache"),
+        (
+            header::CACHE_CONTROL,
+            if picture && response.status().is_success() {
+                "private, max-age=86400"
+            } else {
+                "no-cache"
+            },
+        ),
     ] {
         response
             .headers_mut()

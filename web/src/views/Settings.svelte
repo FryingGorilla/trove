@@ -1,0 +1,98 @@
+<script>
+  import { Download, LogOut, Monitor, Moon, Smartphone, Sun, Upload } from '@lucide/svelte';
+  import { api, setSignedIn } from '../lib/api.svelte.js';
+  import { setTheme, theme } from '../lib/theme.svelte.js';
+  import Accounts from './Accounts.svelte';
+  import Backup from './Backup.svelte';
+  import Devices from './Devices.svelte';
+  import Hosts from './Hosts.svelte';
+  import Vault from './Vault.svelte';
+  import Errors from './Errors.svelte';
+  import Feeds from './Feeds.svelte';
+  import Google from './Google.svelte';
+  import Memory from './Memory.svelte';
+  import Notify from './Notify.svelte';
+  import Planner from './Planner.svelte';
+  import Approvals from './Approvals.svelte';
+  import Status from './Status.svelte';
+
+  let { refresh } = $props();
+  let message = $state('');
+  let part = $state(localStorage.getItem('settings-part') || 'general');
+
+  function show(value) {
+    part = value;
+    localStorage.setItem('settings-part', value);
+  }
+
+  async function signOut() {
+    await api('POST', 'logout');
+    setSignedIn(false);
+  }
+
+  async function restore(event) {
+    const input = event.currentTarget;
+    const file = input.files[0];
+    input.value = '';
+    message = '';
+    if (!file || !confirm(`Replace everything in Trove with ${file.name}?`)) return;
+    let data;
+    try {
+      data = JSON.parse(await file.text());
+    } catch {
+      message = 'That file is not a Trove export.';
+      return;
+    }
+    await api('POST', 'restore', data);
+    message = 'Restored.';
+  }
+</script>
+
+<div class="segment wide" role="group" aria-label="Settings part">
+  {#each [['general', 'General'], ['planner', 'Planner & AI'], ['server', 'Server']] as [value, label] (value)}
+    <button aria-pressed={part === value} onclick={() => show(value)}>{label}</button>
+  {/each}
+</div>
+
+{#if part === 'general'}
+  {#if window.TroveApp}
+    <section class="card">
+      <h2>This phone</h2>
+      <p class="muted">The server it connects to, and which apps’ notifications go to the inbox.</p>
+      <button onclick={() => window.TroveApp.openSettings()}><Smartphone size={16} />Phone settings</button>
+    </section>
+  {/if}
+  <section class="card">
+    <h2>Theme</h2>
+    <div class="segment">
+      {#each [['auto', 'System', Monitor], ['light', 'Light', Sun], ['dark', 'Dark', Moon]] as [value, label, Icon] (value)}
+        <button aria-pressed={theme.value === value} onclick={() => setTheme(value)}><Icon size={16} />{label}</button>
+      {/each}
+    </div>
+  </section>
+  <section class="card"><Accounts {refresh} /></section>
+  <section class="card"><Feeds {refresh} /></section>
+  <Notify />
+  <Google />
+  <section class="card"><Devices {refresh} /></section>
+  <section class="card">
+    <h2>Your data</h2>
+    <div class="row">
+      <a class="button" href="/api/export" download><Download size={16} />Export</a>
+      <label class="button"><Upload size={16} />Restore…<input type="file" accept="application/json" onchange={restore} hidden /></label>
+      <span class="spacer"></span>
+      <button onclick={signOut}><LogOut size={16} />Sign out</button>
+    </div>
+    {#if message}<p role="status">{message}</p>{/if}
+  </section>
+{:else if part === 'planner'}
+  <section class="card"><Hosts {refresh} /></section>
+  <section class="card"><Approvals {refresh} /></section>
+  <section class="card"><Planner {refresh} /></section>
+  <section class="card"><Memory {refresh} /></section>
+{:else}
+  <section class="card"><Vault {refresh} /></section>
+  <section class="card"><Backup {refresh} /></section>
+  <section class="card"><Status {refresh} /></section>
+  <section class="card"><Errors {refresh} /></section>
+{/if}

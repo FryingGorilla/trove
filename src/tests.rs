@@ -7,13 +7,24 @@ use tower::ServiceExt;
 
 struct Server {
     router: Router,
+    cookie: String,
+    db: crate::store::Db,
     _dir: tempfile::TempDir,
 }
 
 fn server() -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let (router, _) = crate::app(dir.path()).unwrap();
-    Server { router, _dir: dir }
+    let (router, db, _) = crate::app(dir.path()).unwrap();
+    crate::auth::set_password(&db, "me", "correct horse").unwrap();
+    let Ok(token) = crate::auth::start_session(&db, 1) else {
+        panic!("no session");
+    };
+    Server {
+        router,
+        cookie: format!("trove_session={token}"),
+        db,
+        _dir: dir,
+    }
 }
 
 impl Server {
@@ -26,6 +37,9 @@ impl Server {
         headers: &[(&str, &str)],
     ) -> String {
         let mut request = Request::builder().method(method).uri(url);
+        if !headers.iter().any(|(name, _)| *name == "cookie") {
+            request = request.header("cookie", &self.cookie);
+        }
         if !body.is_empty() {
             request = request.header("content-type", "application/json");
         }
@@ -54,99 +68,211 @@ impl Server {
 async fn todos() {
     let s = server();
     let u = "/api/todos";
-    s.call("POST", u, r#"{"title":"  ","due":""}"#, 400).await;
-    s.call("POST", u, r#"{"title":"x","due":"tomorrow"}"#, 400)
-        .await;
+    s.call("POST", u, r#"{"title":"  "}"#, 400).await;
     s.call("POST", u, r#"{"title":"x","due":"2026-1-5"}"#, 400)
         .await;
-    s.call("POST", u, r#"{"title":"someday"}"#, 201).await;
-    s.call("POST", u, r#"{"title":"soon","due":"2026-12-29"}"#, 201)
+    s.call("POST", u, r#"{"title":"x","start":"9:00"}"#, 400)
         .await;
-    assert_eq!(
-        s.get(u).await,
-        json!([
-            {"id": 2, "title": "soon", "due": "2026-12-29", "done": false},
-            {"id": 1, "title": "someday", "due": "", "done": false},
-        ])
-    );
+    s.call("POST", u, r#"{"title":"someday"}"#, 201).await;
+    s.call(
+        "POST",
+        u,
+        r#"{"title":"soon","due":"2026-12-29","start":"09:00","minutes":30}"#,
+        201,
+    )
+    .await;
     s.call("PATCH", "/api/todos/2", r#"{"done":true}"#, 204)
         .await;
     s.call("PATCH", "/api/todos/2", r#"{"title":"sooner"}"#, 204)
         .await;
     assert_eq!(
         s.get(u).await[1],
-        json!({"id": 2, "title": "sooner", "due": "2026-12-29", "done": true}),
+        json!({"id": 2, "title": "sooner", "due": "2026-12-29", "start": "09:00",
+            "minutes": 30, "done": true, "plan": true, "priority": 0, "repeat": "",
+            "list": "", "notes": "", "steps": []}),
         "an edit must keep the other fields"
     );
     s.call("PATCH", "/api/todos/9", r#"{"done":true}"#, 404)
         .await;
     s.call("DELETE", "/api/todos/1", "", 204).await;
     s.call("DELETE", "/api/todos/1", "", 404).await;
+    // Finishing a repeating task puts the next one on the list, once.
+    s.call(
+        "POST",
+        u,
+        r#"{"title":"water","due":"2099-01-01","repeat":"weekly","priority":2,
+            "steps":[{"text":"fill the can","done":true}]}"#,
+        201,
+    )
+    .await;
+    s.call("PATCH", "/api/todos/3", r#"{"done":true}"#, 204)
+        .await;
+    s.call("PATCH", "/api/todos/3", r#"{"done":true}"#, 204)
+        .await;
+    let all = s.get(u).await;
+    let next: Vec<&serde_json::Value> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["title"] == "water" && t["done"] == false)
+        .collect();
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        (
+            &next[0]["due"],
+            &next[0]["priority"],
+            &next[0]["steps"][0]["done"]
+        ),
+        (&json!("2099-01-08"), &json!(2), &json!(false))
+    );
+    s.call("POST", u, r#"{"title":"x","priority":9}"#, 400)
+        .await;
 }
 
 #[tokio::test]
 async fn notes() {
     let s = server();
-    s.call("POST", "/api/notes", r#"{"body":""}"#, 400).await;
-    s.call("POST", "/api/notes", r#"{"body":"first"}"#, 201)
-        .await;
-    s.call("PUT", "/api/notes/1", r#"{"body":"changed"}"#, 204)
-        .await;
-    assert_eq!(s.get("/api/notes").await[0]["body"], "changed");
-    s.call("DELETE", "/api/notes/1", "", 204).await;
-}
-
-#[tokio::test]
-async fn habit_streak() {
-    let s = server();
-    s.call("POST", "/api/habits", r#"{"name":"read"}"#, 201)
-        .await;
-    for day in ["2026-12-25", "2026-12-26", "2026-12-27", "2026-12-20"] {
-        s.call(
-            "PUT",
-            &format!("/api/habits/1/days/{day}"),
-            r#"{"done":true}"#,
-            204,
-        )
-        .await;
-    }
-    // Today not ticked yet: the streak still stands.
-    assert_eq!(
-        s.get("/api/habits?today=2026-12-28").await,
-        json!([{"id": 1, "name": "read", "streak": 3,
-            "week": [false, false, false, true, true, true, false]}])
-    );
-    // A whole day missed: it is over.
-    assert_eq!(s.get("/api/habits?today=2026-12-29").await[0]["streak"], 0);
-    s.call(
-        "PUT",
-        "/api/habits/9/days/2026-12-25",
-        r#"{"done":true}"#,
-        404,
-    )
-    .await;
-    s.call("GET", "/api/habits", "", 400).await;
-}
-
-#[tokio::test]
-async fn machines() {
-    let s = server();
     s.call(
         "POST",
-        "/api/machines",
-        r#"{"name":"pc","mac":"nonsense"}"#,
+        "/api/notes",
+        r#"{"title":"list","body":"- [ ] milk","color":3}"#,
+        201,
+    )
+    .await;
+    s.call(
+        "POST",
+        "/api/notes/1/files",
+        r#"{"mime":"text/html","data":"eA=="}"#,
         400,
     )
     .await;
     s.call(
         "POST",
-        "/api/machines",
-        r#"{"name":"pc","mac":"AA-BB-CC-DD-EE-FF"}"#,
+        "/api/notes/1/files",
+        r#"{"mime":"image/png","data":"eA=="}"#,
         201,
     )
     .await;
-    assert_eq!(s.get("/api/machines").await[0]["mac"], "aa:bb:cc:dd:ee:ff");
-    s.call("POST", "/api/machines/9/wake", "", 404).await;
+    s.call(
+        "POST",
+        "/api/notes/9/files",
+        r#"{"mime":"image/png","data":"eA=="}"#,
+        404,
+    )
+    .await;
+    assert_eq!(s.call("GET", "/api/note-files/1", "", 200).await, "x");
+    let note = s.get("/api/notes").await[0].clone();
+    assert_eq!(
+        (&note["body"], &note["files"][0]["id"]),
+        (&json!("- [ ] milk"), &json!(1))
+    );
+    s.call(
+        "PUT",
+        "/api/notes/1",
+        r#"{"body":"changed","pinned":true}"#,
+        204,
+    )
+    .await;
+    // The earlier text is kept, and can be brought back.
+    let old = s.get("/api/notes/1/versions").await;
+    assert_eq!(old[0]["body"], "- [ ] milk");
+    let back = format!("/api/notes/1/versions/{}", old[0]["id"]);
+    s.call("POST", &back, "", 204).await;
+    assert_eq!(s.get("/api/notes").await[0]["body"], "- [ ] milk");
+    // First to the trash, then for good.
+    s.call("DELETE", "/api/notes/1", "", 204).await;
+    assert_eq!(s.get("/api/notes").await[0]["deleted"], true);
+    s.call("POST", "/api/notes/1/restore", "", 204).await;
+    s.call("DELETE", "/api/notes/1", "", 204).await;
+    s.call("DELETE", "/api/notes/1", "", 204).await;
+    s.call("GET", "/api/note-files/1", "", 404).await;
+}
+
+#[tokio::test]
+async fn habits() {
+    let s = server();
+    s.call(
+        "POST",
+        "/api/habits",
+        r#"{"name":"run","times":3,"period":2}"#,
+        400,
+    )
+    .await;
+    s.call(
+        "POST",
+        "/api/habits",
+        r#"{"name":"read","times":3,"period":7}"#,
+        201,
+    )
+    .await;
+    let day = "/api/habits/1/days/2026-12-25";
+    s.call("PUT", day, r#"{"value":1}"#, 204).await;
+    s.call("PUT", day, r#"{"value":-1}"#, 204).await;
+    assert_eq!(
+        s.get("/api/habits").await[0]["days"],
+        json!({"2026-12-25": -1})
+    );
+    s.call("PUT", day, r#"{"value":null}"#, 204).await;
+    assert_eq!(s.get("/api/habits").await[0]["days"], json!({}));
+    s.call(
+        "PUT",
+        "/api/habits/9/days/2026-12-25",
+        r#"{"value":1}"#,
+        404,
+    )
+    .await;
+    s.call("POST", "/api/import/loop", "not a database", 400)
+        .await;
+}
+
+#[tokio::test]
+async fn calendar() {
+    let s = server();
+    let u = "/api/events";
+    s.call(
+        "POST",
+        u,
+        r#"{"title":"x","day":"2026-12-29","start":"10:00","end":"09:00"}"#,
+        400,
+    )
+    .await;
+    s.call(
+        "POST",
+        u,
+        r#"{"title":"dentist","day":"2026-12-29","start":"10:00","end":"11:00"}"#,
+        201,
+    )
+    .await;
+    assert_eq!(s.get(u).await[0]["title"], "dentist");
+    s.call(
+        "POST",
+        "/api/feeds",
+        r#"{"name":"g","url":"http://x"}"#,
+        400,
+    )
+    .await;
+    s.call(
+        "POST",
+        "/api/feeds",
+        r#"{"name":"g","url":"https://127.0.0.1/x.ics"}"#,
+        201,
+    )
+    .await;
+    // The address is a secret, and a private one is never fetched.
+    assert_eq!(s.get("/api/feeds").await, json!([{"id": 1, "name": "g"}]));
+    s.call("GET", "/api/feeds/1/ics", "", 400).await;
+}
+
+#[tokio::test]
+async fn error_log() {
+    let s = server();
+    s.call("POST", "/api/errors", r#"{"message":"boom"}"#, 204)
+        .await;
+    assert_eq!(s.get("/api/errors").await[0]["message"], "boom");
+    s.call("DELETE", "/api/errors", "", 204).await;
+    assert_eq!(s.get("/api/errors").await, json!([]));
+    s.call("POST", "/api/ai/approve", r#"{"id":"x","allow":true}"#, 404)
+        .await;
 }
 
 #[tokio::test]
@@ -159,7 +285,7 @@ async fn export_and_restore() {
     s.call(
         "PUT",
         "/api/habits/1/days/2026-12-28",
-        r#"{"done":true}"#,
+        r#"{"value":1}"#,
         204,
     )
     .await;
@@ -219,4 +345,222 @@ async fn serves_the_interface() {
     );
     s.call("GET", "/api/nothing", "", 404).await;
     s.call("GET", "/../Cargo.toml", "", 404).await;
+}
+
+#[tokio::test]
+async fn needs_signing_in() {
+    let s = server();
+    let none = [("cookie", "")];
+    s.send("GET", "/api/todos", "", 401, &none).await;
+    s.send("GET", "/api/export", "", 401, &none).await;
+    s.send("POST", "/api/ai/chat", "{}", 401, &none).await;
+    s.send("GET", "/", "", 200, &none).await;
+    s.send("POST", "/api/login", r#"{"password":"wrong"}"#, 403, &none)
+        .await;
+    s.send(
+        "POST",
+        "/api/login",
+        r#"{"password":"correct horse"}"#,
+        204,
+        &none,
+    )
+    .await;
+    s.call("POST", "/api/logout", "", 204).await;
+    s.call("GET", "/api/me", "", 401).await;
+}
+
+#[tokio::test]
+async fn saved_chats() {
+    let s = server();
+    let chat = r#"{"model":"claude:sonnet","messages":[{"role":"user","content":"Hi\nthere"}]}"#;
+    s.call("POST", "/api/chats", chat, 201).await;
+    assert_eq!(s.get("/api/chats").await, json!([{"id": 1, "title": "Hi"}]));
+    assert_eq!(s.get("/api/chats/1").await["model"], "claude:sonnet");
+    s.call("DELETE", "/api/chats/1", "", 204).await;
+    s.call("GET", "/api/chats/1", "", 404).await;
+    let flag =
+        r#"{"provider":"claude","model":"--help","messages":[{"role":"user","content":"x"}]}"#;
+    s.call("POST", "/api/ai/chat", flag, 400).await;
+}
+
+#[tokio::test]
+async fn terminal_needs_our_page_and_a_session() {
+    let s = server();
+    s.send("GET", "/api/terminal", "", 401, &[("cookie", "")])
+        .await;
+    let other = [("origin", "https://evil.example"), ("host", "trove")];
+    let upgrade = [
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+    ];
+    // Without a real connection the upgrade itself cannot happen here.
+    let answer = s
+        .send(
+            "GET",
+            "/api/terminal",
+            "",
+            426,
+            &[&other[..], &upgrade].concat(),
+        )
+        .await;
+    assert!(!answer.is_empty());
+}
+
+#[tokio::test]
+async fn saved_hosts() {
+    let s = server();
+    let u = "/api/hosts";
+    for bad in [("-oProxyCommand=x", "pc"), ("me", "-v"), ("me", "a b")] {
+        let body = json!({"name": "x", "user": bad.0, "address": bad.1, "wake": false});
+        s.call("POST", u, &body.to_string(), 400).await;
+    }
+    let pc = r#"{"name":"pc","user":"karl","address":"100.1.2.3","wake":true}"#;
+    s.call("POST", u, pc, 201).await;
+    let list = s.get("/api/terminal/hosts").await;
+    assert_eq!(list["hosts"][0]["id"], 0);
+    assert_eq!(list["hosts"][1]["name"], "pc");
+    s.call("DELETE", "/api/hosts/1", "", 204).await;
+}
+
+#[tokio::test]
+async fn status() {
+    let s = server();
+    assert!(
+        s.get("/api/status").await["now"]["memory"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+}
+
+#[tokio::test]
+async fn loop_backup() {
+    let s = server();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.db");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE Habits (Id INTEGER PRIMARY KEY, name TEXT, question TEXT, color INTEGER,
+             type INTEGER, unit TEXT, target_value REAL, freq_num INTEGER, freq_den INTEGER,
+             archived INTEGER, position INTEGER);
+         CREATE TABLE Repetitions (habit INTEGER, timestamp INTEGER, value INTEGER);
+         INSERT INTO Habits VALUES (7, 'Run', 'Did you?', 3, 0, '', 0, 3, 7, 0, 0);
+         INSERT INTO Repetitions VALUES (7, 1798416000000, 2), (7, 1798329600000, 3);",
+    )
+    .unwrap();
+    drop(old);
+    let count = crate::habits::import_loop(&mut s.db.lock(), &path).ok();
+    assert_eq!(count, Some(1));
+    let habit = s.get("/api/habits").await[0].clone();
+    assert_eq!(habit["days"], json!({"2026-12-27": -1, "2026-12-28": 1}));
+    assert_eq!((&habit["times"], &habit["period"]), (&json!(3), &json!(7)));
+}
+
+#[tokio::test]
+async fn memory() {
+    let s = server();
+    s.call("POST", "/api/memory/entries", r#"{"text":"  "}"#, 400)
+        .await;
+    s.call(
+        "POST",
+        "/api/memory/entries",
+        r#"{"text":"mornings\nfor writing"}"#,
+        201,
+    )
+    .await;
+    assert_eq!(
+        s.get("/api/memory").await,
+        json!({"enabled": true, "change": "ask",
+            "entries": [{"id": 1, "kind": "fact", "text": "mornings for writing",
+                "updated": chrono::Utc::now().date_naive().to_string()}]})
+    );
+    s.call(
+        "PUT",
+        "/api/memory",
+        r#"{"enabled":false,"change":"deny"}"#,
+        204,
+    )
+    .await;
+    assert_eq!(s.get("/api/memory").await["change"], "deny");
+    s.call("DELETE", "/api/memory/entries/1", "", 204).await;
+}
+
+#[tokio::test]
+async fn habit_times() {
+    let s = server();
+    s.call(
+        "POST",
+        "/api/habits",
+        r#"{"name":"run","minutes":30,"plan":true}"#,
+        201,
+    )
+    .await;
+    let url = "/api/habits/1/slots/2026-12-29";
+    s.call("PUT", url, r#"{"start":"07:00","minutes":30}"#, 204)
+        .await;
+    assert_eq!(
+        s.get("/api/habits").await[0]["slots"]["2026-12-29"]["start"],
+        "07:00"
+    );
+    s.call("PUT", url, r#"{"start":"","minutes":0}"#, 204).await;
+    assert_eq!(s.get("/api/habits").await[0]["slots"], json!({}));
+}
+
+#[tokio::test]
+async fn planner_settings_and_google_off() {
+    let s = server();
+    let mut settings = s.get("/api/planner").await;
+    assert_eq!(settings["wake"], "07:00");
+    settings["zone"] = "Europe/Tallinn".into();
+    s.call("PUT", "/api/planner", &settings.to_string(), 204)
+        .await;
+    settings["wake"] = "7".into();
+    s.call("PUT", "/api/planner", &settings.to_string(), 400)
+        .await;
+    assert_eq!(
+        s.get("/api/google/events?from=2026-12-28&to=2026-12-29")
+            .await["connected"],
+        false
+    );
+    s.call("POST", "/api/google/sync", "", 204).await;
+}
+
+#[tokio::test]
+async fn today_gathers_the_day() {
+    let s = server();
+    let day = s.get("/api/today").await["day"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task = format!(r#"{{"title":"now","due":"{day}","start":"09:00"}}"#);
+    s.call("POST", "/api/todos", &task, 201).await;
+    s.call(
+        "POST",
+        "/api/todos",
+        r#"{"title":"late","due":"2020-01-01"}"#,
+        201,
+    )
+    .await;
+    s.call(
+        "POST",
+        "/api/habits",
+        r#"{"name":"read","times":1,"period":1}"#,
+        201,
+    )
+    .await;
+    s.call(
+        "PUT",
+        &format!("/api/habits/1/days/{day}"),
+        r#"{"value":1}"#,
+        204,
+    )
+    .await;
+    let got = s.get("/api/today").await;
+    assert_eq!(got["tasks"][0]["title"], "late");
+    assert_eq!(got["tasks"][0]["overdue"], true);
+    assert_eq!(got["tasks"][1]["overdue"], false);
+    assert_eq!(got["habits"][0]["done"], true);
+    assert_eq!(got["weather"], Value::Null);
 }

@@ -1,0 +1,11 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/card"
+    android:orientation="vertical"
+    android:padding="14dp"
+    android:gravity="center_vertical">
+    <TextView style="@style/Head" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="\u2601  4\u00B0   Next: 09:00 Maths" />
+    <TextView style="@style/Small" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Cloudy \u00B7 3 tasks due" android:layout_marginTop="10dp" />
+</LinearLayout>

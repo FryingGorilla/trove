@@ -1,0 +1,79 @@
+name: CI
+
+# Every push and pull request is tested. A push to main is then built for the
+# phone and put on the "release" branch, which the phone watches.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target
+            ~/.cargo/registry
+            web/node_modules
+          key: test-${{ hashFiles('flake.lock', 'Cargo.lock', 'web/package-lock.json') }}
+          restore-keys: test-
+      - name: Format, lint and test
+        run: |
+          nix develop -c bash -euc '
+            (cd web && npm ci --no-audit --no-fund && npm run build)
+            cargo fmt --check
+            cargo clippy --all-targets --locked -- -D warnings
+            cargo test --locked'
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/aarch64-unknown-linux-musl
+            ~/.cache/trove/cargo
+          key: deploy-${{ hashFiles('flake.lock', 'Cargo.lock') }}
+          restore-keys: deploy-
+      - name: Build for the phone
+        run: bash deploy/deploy.sh --out out
+      - name: Publish for the phone
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          echo "${GITHUB_SHA:0:12}" >VERSION
+          sha256sum * >../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+          git init -q -b release
+          git add .
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -qm "Build of $GITHUB_SHA"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" push -qf "https://github.com/$GITHUB_REPOSITORY" release

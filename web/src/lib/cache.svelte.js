@@ -1,0 +1,82 @@
+import { api, request } from './api.svelte.js';
+import { addDays, iso } from './dates.js';
+import { events as parse } from './ics.js';
+import { follow } from './theme.svelte.js';
+
+// What was last loaded, so that changing tabs shows it at once instead of an
+// empty page. null means not loaded yet, which is not the same as empty.
+export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, brief: null });
+
+export async function loadGoogle() {
+  await api('GET', 'google').then((g) => (cache.google = g), () => {});
+}
+
+// What the front page lists by time. Google and followed calendars take longer,
+// so what they said last stays until they answer again.
+export async function loadAgenda(today) {
+  const until = addDays(today, 7);
+  const [lessons, events, feeds] = await Promise.all([api('GET', `school/events?from=${today}&to=${until}`), api('GET', 'events'), api('GET', 'feeds')]);
+  const own = events.filter((e) => e.day >= today && e.day <= until).map((e) => ({ ...e, kind: 'event' }));
+  const before = cache.agenda?.far ?? [];
+  cache.agenda = { lessons, own, far: before };
+  const google = api('GET', `google/events?from=${today}&to=${until}`).then(
+    (g) => g.events.map((e) => ({ ...e, kind: 'google' })),
+    () => before.filter((e) => e.kind === 'google'),
+  );
+  const followed = feeds.map((feed) =>
+    request('GET', `feeds/${feed.id}/ics`)
+      .then((r) => r.text())
+      .then((text) => parse(text, today, until).map((e) => ({ ...e, kind: 'feed' })))
+      .catch(() => []),
+  );
+  const far = (await Promise.all([google, ...followed])).flat();
+  cache.agenda = { ...cache.agenda, far };
+}
+
+export const loadBrief = () =>
+  api('GET', 'brief').then(
+    (found) => (cache.brief = found),
+    () => {},
+  );
+
+export const loadPending = () =>
+  api('GET', 'ai/pending').then(
+    (found) => (cache.pending = found),
+    () => {},
+  );
+
+// Every page's first contents are fetched before it is opened, so that it does
+// not fill in while you look at it.
+export function prefetch() {
+  // Inside the Android app: its widgets can sign in now.
+  window.TroveApp?.signedIn?.();
+  const get = (key, path) => api('GET', path).then((v) => (cache[key] = v), () => {});
+  Promise.all(['todos', 'events', 'habits', 'feeds', 'planner'].map((p) => api('GET', p))).then(
+    ([todos, events, habits, feeds, planner]) => {
+      cache.calendar ??= { google: [], connected: false, todos, events, habits, planner, feeds };
+      cache.todos ??= todos;
+      cache.habits ??= habits;
+    },
+    () => {},
+  );
+  loadAgenda(iso(new Date())).catch(() => {});
+  loadPending();
+  loadBrief();
+  get('notes', 'notes');
+  get('news', 'news');
+  get('inbox', 'inbox');
+  get('school', 'school');
+  get('chats', 'bridges');
+  api('GET', 'files?path=').then(
+    (found) => (cache.files[''] ??= found.sort((a, b) => b.folder - a.folder || a.name.localeCompare(b.name, undefined, { numeric: true }))),
+    () => {},
+  );
+  get('planner', 'planner');
+  get('notify', 'notify');
+  get('memory', 'memory');
+  get('feeds', 'feeds');
+  get('accounts', 'ai/accounts');
+  get('errors', 'errors');
+  loadGoogle();
+  api('GET', 'prefs/appearance').then((a) => follow(a.theme), () => {});
+}

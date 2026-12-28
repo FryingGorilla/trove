@@ -18,9 +18,21 @@
         extensions = [ "clippy" "rustfmt" ];
         targets = [ arm ];
       };
+      # The C compiler and linker for a static ARM binary, from any machine.
+      armEnv = pkgs:
+        let
+          cc = pkgs.pkgsCross.aarch64-multiplatform.pkgsStatic.stdenv.cc;
+          tool = name: "${cc}/bin/${cc.targetPrefix}${name}";
+        in {
+          CC_aarch64_unknown_linux_musl = tool "cc";
+          AR_aarch64_unknown_linux_musl = tool "ar";
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = tool "cc";
+        };
     in {
+      nixosModules.agent = import ./deploy/agent.nix self;
+
       devShells = forAll (pkgs: {
-        default = pkgs.mkShell { packages = [ (toolchain pkgs) pkgs.nodejs ]; };
+        default = pkgs.mkShell ({ packages = [ (toolchain pkgs) pkgs.nodejs ]; } // armEnv pkgs);
       });
 
       packages = forAll (pkgs:
@@ -36,7 +48,7 @@
                 ./web/vite.config.js ./web/svelte.config.js ./web/src ./web/public
               ];
             };
-            npmDepsHash = "sha256-YZork5svZL7am0ZBwuufYDHq/Nd/PncdvYwbZ9qLpqc=";
+            npmDepsHash = "sha256-MmiI5JEbKvSlCGxIsGSNvTN6OhJsW/BRaZHqUCnMq0Q=";
             installPhase = "cp -r dist $out";
           };
 
@@ -59,17 +71,10 @@
               postPatch = "mkdir web && cp -r ${web} web/dist";
             });
 
-          # A static binary for an ARM server, from any machine.
-          cc = pkgs.pkgsCross.aarch64-multiplatform.pkgsStatic.stdenv.cc;
-          linker = "${cc}/bin/${cc.targetPrefix}cc";
         in {
           default = trove pkgs.stdenv.hostPlatform.rust.rustcTarget { };
-          arm64 = trove arm {
-            doCheck = false;
-            CC_aarch64_unknown_linux_musl = linker;
-            AR_aarch64_unknown_linux_musl = "${cc}/bin/${cc.targetPrefix}ar";
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER = linker;
-          };
+          # A static binary for an ARM server, from any machine.
+          arm64 = trove arm (armEnv pkgs // { doCheck = false; });
         });
     };
 }

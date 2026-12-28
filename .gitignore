@@ -5,3 +5,4 @@ target/
 result
 *.local.*
 __pycache__/
+.vscode/

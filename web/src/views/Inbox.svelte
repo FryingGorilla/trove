@@ -1,0 +1,460 @@
+<script>
+  import { CalendarPlus, Check, CheckCheck, ListPlus, Mail, RefreshCw, Sparkles, X } from '@lucide/svelte';
+  import { api } from '../lib/api.svelte.js';
+  import { cache } from '../lib/cache.svelte.js';
+  import { format } from '../lib/dates.js';
+  import { LABELS } from '../lib/labels.js';
+  import { render } from '../lib/markdown.js';
+  import * as prefs from '../lib/prefs.js';
+  import { ago } from '../lib/ago.js';
+  import Bridges from './Bridges.svelte';
+  import ModelPicker from './ModelPicker.svelte';
+  import Thread from './Thread.svelte';
+
+  let { refresh } = $props();
+
+  // "#inbox/t/…" is one conversation.
+  const fromHash = () => {
+    const [, kind, id] = location.hash.slice(1).split('/');
+    return kind === 't' && id ? decodeURIComponent(id) : '';
+  };
+  let openId = $state(fromHash());
+
+  const inbox = $derived(cache.inbox);
+  const chats = $derived(cache.chats);
+  let app = $state('');
+  let busy = $state('');
+  let problem = $state('');
+  let added = $state('');
+  let shown = $state(40);
+  let mail = $state({ host: '', port: 993, user: '', password: '' });
+  let testing = $state('');
+
+  async function load() {
+    cache.inbox = await api('GET', 'inbox');
+    const m = cache.inbox.mail;
+    if (m && !mail.host) mail = { ...mail, host: m.host, port: m.port, user: m.user };
+  }
+  const loadChats = () =>
+    api('GET', 'bridges').then(
+      (found) => (cache.chats = found),
+      // A device token may read messages but not manage accounts.
+      () => (cache.chats = null),
+    );
+  $effect(() => {
+    refresh;
+    load().catch(() => {});
+    loadChats();
+    // New messages show up by themselves while you look.
+    const timer = setInterval(() => document.visibilityState === 'visible' && load().catch(() => {}), 10_000);
+    return () => clearInterval(timer);
+  });
+
+  const threads = $derived((inbox?.threads ?? []).filter((t) => !app || t.app === app));
+  const current = $derived((inbox?.threads ?? []).find((t) => t.id === openId));
+  const unseen = $derived((inbox?.threads ?? []).reduce((n, t) => n + t.unseen, 0));
+  const muted = $derived(inbox?.settings?.muted ?? []);
+  const digest = $derived(inbox?.digest);
+  const needs = (t) => t.label === 'reply' || t.label === 'important';
+  const waiting = $derived((inbox?.threads ?? []).filter((t) => needs(t) && !muted.includes(t.app)));
+
+  async function run(name, work) {
+    busy = name;
+    problem = '';
+    try {
+      await work();
+      await load();
+    } catch (error) {
+      problem = error.message;
+    }
+    busy = '';
+  }
+
+  const fetchMail = () => run('mail', () => api('POST', 'inbox/refresh'));
+  const sumUp = () => run('digest', () => api('POST', 'inbox/digest'));
+  const markRead = () => run('seen', () => api('POST', 'inbox/seen', { upto: inbox.newest }));
+  const setSettings = (fields) => run('settings', () => prefs.set('inbox', fields));
+  const mute = (name, on) => setSettings({ muted: on ? [...muted, name] : muted.filter((a) => a !== name) });
+  const handle = (t) => run('handled', () => api('POST', 'inbox/handled', { thread: t.id }));
+  const drop = (p) => api('DELETE', `inbox/proposal?title=${encodeURIComponent(p.title)}&day=${p.day}`);
+  const dismiss = (p) => run('proposal', () => drop(p));
+
+  async function accept(proposal) {
+    const { kind, title, day, start, end } = proposal;
+    if (kind === 'event') await api('POST', cache.calendar?.connected ? 'google/events' : 'events', { title, day, start, end });
+    else {
+      const minutes = start && end ? (+end.slice(0, 2) - +start.slice(0, 2)) * 60 + +end.slice(3) - +start.slice(3) : 0;
+      await api('POST', 'todos', { title, due: day, start, minutes });
+    }
+    added = `Added “${title}” to your ${kind === 'event' ? 'calendar' : 'tasks'}.`;
+    await dismiss(proposal);
+  }
+
+  async function saveMail(event) {
+    event.preventDefault();
+    testing = 'Checking…';
+    try {
+      await api('PUT', 'inbox/mail', { ...mail, port: +mail.port || 993 });
+      mail.password = '';
+      testing = 'Connected.';
+      await load();
+    } catch (error) {
+      testing = error.message;
+    }
+  }
+
+  async function forgetMail() {
+    if (!confirm('Disconnect the mail account and remove its letters from Trove?')) return;
+    await api('DELETE', 'inbox/mail');
+    mail = { host: '', port: 993, user: '', password: '' };
+    testing = '';
+    await load();
+  }
+
+  const HUES = { Telegram: 200, Messenger: 268, Discord: 232, Mail: 28, Stuudium: 145 };
+  const hue = (name) => HUES[name] ?? [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+  const initial = (name) => [...name.replace(/^[^\p{L}\p{N}]+/u, '')][0]?.toUpperCase() ?? '#';
+
+  // Who said the last thing, when the name above does not tell.
+  function snippet(t) {
+    if (t.mine) return `You: ${t.text}`;
+    if (t.sender && t.name !== t.sender) return `${t.sender.split(' ')[0]}: ${t.text}`;
+    if (t.title && t.title !== t.name) return `${t.title}: ${t.text}`;
+    return t.text;
+  }
+</script>
+
+<svelte:window onhashchange={() => location.hash.startsWith('#inbox') && (openId = fromHash())} />
+
+<div class={['inbox', { reading: !!current }]}>
+  <div class="column">
+    <div class="row actions">
+      <button class="primary" onclick={sumUp} disabled={!!busy || !inbox?.threads?.length}><Sparkles size={16} />{busy === 'digest' ? 'Reading…' : 'Sum up'}</button>
+      {#if inbox?.mail}<button onclick={fetchMail} disabled={!!busy}><RefreshCw size={16} />{busy === 'mail' ? 'Checking…' : 'Check mail'}</button>{/if}
+      {#if unseen}<button class="quiet" onclick={markRead}><CheckCheck size={16} />Mark {unseen} read</button>{/if}
+    </div>
+
+    {#if problem}<p class="error" role="alert">{problem}</p>{/if}
+    {#if inbox?.mail_error}<p class="error" role="alert">Mail: {inbox.mail_error}</p>{/if}
+
+    {#if waiting.length}
+      <section class="card needs">
+        <h2>Needs you <span>· {waiting.length}</span></h2>
+        <ul>
+          {#each waiting as t (t.id)}
+            <li class="line">
+              <a href="#inbox/t/{encodeURIComponent(t.id)}">
+                <strong>{t.name}</strong>
+                {#if t.why}<span>{t.why}</span>{/if}
+                <span class="muted small-print">{LABELS[t.label]} · {t.app} · {ago(t.at)}</span>
+              </a>
+              <button class="small quiet" onclick={() => handle(t)} aria-label="Done with {t.name}"><Check size={15} />Done</button>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+
+    {#if digest?.summary || digest?.proposals?.length}
+      <details class="card digest" open={Date.now() / 1000 - digest.at < 600 || !!digest.proposals.length}>
+        <summary class="icon"><Sparkles size={16} />Summary <span class="muted">· {ago(digest.at)}</span></summary>
+        <div class="md">{@html render(digest.summary)}</div>
+        {#if digest.proposals?.length}
+          <h3>Put in your plan?</h3>
+          <ul>
+            {#each digest.proposals as p (`${p.title}:${p.day}`)}
+              <li class="proposal">
+                <span>{p.title}</span>
+                <span class="muted small-print">{p.kind}{p.day ? ` · ${format(p.day, { weekday: 'short', day: 'numeric', month: 'short' })}` : ''}{p.start ? ` ${p.start}` : ''}{p.reason ? ` · ${p.reason}` : ''}</span>
+                <span class="row">
+                  <button class="small" onclick={() => accept(p)}>{#if p.kind === 'event'}<CalendarPlus size={15} />{:else}<ListPlus size={15} />{/if}Add</button>
+                  <button class="small quiet" onclick={() => dismiss(p)}><X size={15} />No</button>
+                </span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </details>
+    {/if}
+    {#if added}<p class="muted" role="status">{added}</p>{/if}
+
+    {#if inbox?.apps?.length > 1}
+      <div class="filters" role="group" aria-label="Show">
+        <button class="chip" aria-pressed={!app} onclick={() => (app = '')}>All</button>
+        {#each inbox.apps.filter((a) => !muted.includes(a.app)) as a (a.app)}
+          <button class="chip" aria-pressed={app === a.app} onclick={() => (app = a.app)}>{a.app}{a.unseen ? ` ${a.unseen}` : ''}</button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if !inbox || inbox.threads.length}
+      <section class="card list">
+        <ul>
+          {#each threads.slice(0, shown) as t (t.id)}
+            <li class={{ unseen: t.unseen, current: t.id === openId, noise: t.label === 'noise' }}>
+              <a href="#inbox/t/{encodeURIComponent(t.id)}" aria-current={t.id === openId ? 'true' : undefined}>
+                <span class="avatar" style:--h={hue(t.app)} aria-hidden="true">{initial(t.name)}</span>
+                <span class="head">
+                  <strong>{t.name}</strong>
+                  <span class="muted when">{ago(t.at)}</span>
+                </span>
+                <span class="foot">
+                  <span class="app" style:--h={hue(t.app)}>{t.app}</span>
+                  {#if needs(t)}<span class="tag">{t.label === 'reply' ? 'reply' : 'important'}</span>{/if}
+                  <span class="snippet">{snippet(t)}</span>
+                  {#if t.unseen}<span class="count">{t.unseen > 99 ? '99+' : t.unseen}</span>{/if}
+                </span>
+              </a>
+            </li>
+          {:else}
+            <li class="muted none">{inbox ? 'Nothing from there.' : 'Loading…'}</li>
+          {/each}
+        </ul>
+        {#if threads.length > shown}<button class="wide quiet" onclick={() => (shown += 40)}>Show more</button>{/if}
+      </section>
+    {/if}
+
+    <Bridges {chats} reload={async () => (await loadChats(), await load())} />
+
+    <details class="card">
+      <summary class="icon"><Mail size={16} />Mail {#if inbox?.mail}<span class="badge good">{inbox.mail.user}</span>{/if}</summary>
+      <form class="sheet" onsubmit={saveMail}>
+        <p class="muted">Read over IMAP; letters stay unread. For Gmail use an app password (Google account → Security → App passwords), with server imap.gmail.com.</p>
+        <div class="mail-fields">
+          <label class="field">Server<input bind:value={mail.host} placeholder="imap.gmail.com" autocapitalize="off" required /></label>
+          <label class="field">Port<input type="number" bind:value={mail.port} min="1" max="65535" /></label>
+        </div>
+        <label class="field">Address<input bind:value={mail.user} autocomplete="off" autocapitalize="off" required /></label>
+        <label class="field">{inbox?.mail ? 'New password (empty keeps it)' : 'Password'}<input type="password" bind:value={mail.password} autocomplete="new-password" required={!inbox?.mail} /></label>
+        <div class="row">
+          <button class="primary">Connect</button>
+          {#if inbox?.mail}<button type="button" class="danger" onclick={forgetMail}>Disconnect</button>{/if}
+          <span class="muted" role="status">{testing}</span>
+        </div>
+      </form>
+    </details>
+
+    <details class="card">
+      <summary class="icon"><Sparkles size={16} />Summaries and sources</summary>
+      <div class="sheet">
+        <p class="muted">“Sum up” has a model read what is new, say what needs you, and suggest what to plan. A local model keeps your messages at home.</p>
+        <ModelPicker value={inbox?.settings?.model} set={(model) => setSettings({ model })} />
+        <label class="inline"><input type="checkbox" checked={!!inbox?.settings?.auto} onchange={(e) => setSettings({ auto: e.currentTarget.checked })} />Sort new messages by itself, every ten minutes</label>
+        <label class="field">Keep messages for
+          <select value={String(inbox?.settings?.keep_days ?? 30)} onchange={(e) => setSettings({ keep_days: +e.currentTarget.value })}>
+            {#each [7, 30, 90, 365] as days (days)}<option value={String(days)}>{days} days</option>{/each}
+          </select>
+        </label>
+        {#if inbox?.apps?.length}
+          <div>
+            <h3>Shown</h3>
+            {#each inbox.apps as a (a.app)}
+              <label class="inline"><input type="checkbox" checked={!muted.includes(a.app)} onchange={(e) => mute(a.app, !e.currentTarget.checked)} />{a.app} <span class="muted">({a.count})</span></label>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    </details>
+  </div>
+
+  <div class="pane">
+    {#if current}
+      {#key current.id}
+        <Thread thread={current} {hue} onread={() => load()} onremoved={(left) => (left ? load() : (location.hash = 'inbox'))} />
+      {/key}
+    {:else}
+      <p class="muted pick">Pick a conversation to read it.</p>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .actions {
+    margin-top: 0;
+  }
+  summary {
+    cursor: pointer;
+  }
+  details.digest[open] summary {
+    margin-bottom: 0.75rem;
+  }
+  .needs {
+    border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+  }
+  .needs a {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    gap: 0.1rem;
+    color: inherit;
+    text-decoration: none;
+    overflow-wrap: anywhere;
+  }
+  .needs button {
+    flex: none;
+  }
+  .small-print {
+    font-size: 0.78rem;
+  }
+  .proposal {
+    display: grid;
+    gap: 0.25rem;
+    overflow-wrap: anywhere;
+  }
+  .noise {
+    opacity: 0.55;
+  }
+  .tag {
+    flex: none;
+    font-size: 0.68rem;
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .filters {
+    display: flex;
+    gap: 0.4rem;
+    overflow-x: auto;
+    padding-bottom: 0.25rem;
+    margin-bottom: var(--gap);
+  }
+  .filters .chip {
+    flex: none;
+    height: 2.1rem;
+  }
+  .list li {
+    padding: 0;
+  }
+  .list a {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    column-gap: 0.75rem;
+    row-gap: 0.2rem;
+    align-items: center;
+    padding: 0.75rem 0.9rem;
+    color: inherit;
+    text-decoration: none;
+  }
+  .list .current a {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+  .avatar {
+    grid-row: 1 / span 2;
+    display: grid;
+    place-items: center;
+    width: 2.6rem;
+    height: 2.6rem;
+    border-radius: 50%;
+    font-weight: 600;
+    background: hsl(var(--h) 70% 50% / 0.18);
+    color: light-dark(hsl(var(--h) 70% 30%), hsl(var(--h) 70% 78%));
+  }
+  .head,
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+  .head strong,
+  .snippet {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .head strong {
+    font-weight: 500;
+  }
+  .unseen .head strong {
+    font-weight: 700;
+  }
+  .when {
+    flex: none;
+    font-size: 0.75rem;
+  }
+  .app {
+    flex: none;
+    font-size: 0.68rem;
+    padding: 0 0.45rem;
+    border-radius: 999px;
+    background: hsl(var(--h) 70% 50% / 0.16);
+    color: light-dark(hsl(var(--h) 70% 30%), hsl(var(--h) 70% 75%));
+  }
+  .snippet {
+    font-size: 0.85rem;
+    color: var(--muted);
+  }
+  .unseen .snippet {
+    color: var(--fg);
+  }
+  .count {
+    flex: none;
+    min-width: 1.25rem;
+    padding: 0 0.35rem;
+    border-radius: 999px;
+    text-align: center;
+    font-size: 0.72rem;
+    font-weight: 700;
+    line-height: 1.25rem;
+    background: var(--accent);
+    color: light-dark(#fff, #0f0f10);
+  }
+  .none {
+    padding: 0.9rem;
+  }
+  .mail-fields {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
+    gap: 0.6rem;
+  }
+  .pane {
+    display: none;
+    min-width: 0;
+  }
+  .reading .column {
+    display: none;
+  }
+  .reading .pane {
+    display: block;
+  }
+  /* A conversation takes the page, so its own name is the heading. */
+  @media (max-width: 69.99rem) {
+    :global(main.page-inbox:has(.reading) > h1) {
+      display: none;
+    }
+    :global(main.page-inbox:has(.reading)) {
+      padding-top: 0;
+    }
+  }
+  /* Room for both: the list on the left, the conversation beside it, each
+     scrolling on its own. */
+  @media (min-width: 70rem) {
+    .inbox {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 25rem minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+      gap: var(--gap);
+    }
+    .inbox .column,
+    .inbox .pane {
+      display: block;
+      min-height: 0;
+      overflow: hidden auto;
+    }
+    .pane {
+      padding: 0 1rem;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+    }
+    .pick {
+      display: grid;
+      place-items: center;
+      height: 100%;
+      margin: 0;
+    }
+  }
+</style>

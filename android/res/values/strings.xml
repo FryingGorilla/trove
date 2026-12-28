@@ -1,0 +1,9 @@
+<resources>
+    <string name="today_about">What is left of your day</string>
+    <string name="tasks_about">What is due; tap the circle to tick it off</string>
+    <string name="habits_about">Today\'s habits, one tap each</string>
+    <string name="glance_about">Weather, what is next, and what waits</string>
+    <string name="add_about">Jot down a task or a note</string>
+    <string name="quick_add">Quick add</string>
+    <string name="phone_settings">Phone settings</string>
+</resources>

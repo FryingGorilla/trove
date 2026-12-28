@@ -1,20 +1,65 @@
 <script>
-  import { status } from './lib/api.svelte.js';
+  import { untrack } from 'svelte';
+  import { Bot, CalendarDays, CircleCheck, Ellipsis, Flame, Folder, GraduationCap, House, Inbox as InboxIcon, Newspaper, NotebookPen, Settings as Cog, SquareTerminal } from '@lucide/svelte';
+  import { api, session, setSignedIn, status } from './lib/api.svelte.js';
+  import { prefetch } from './lib/cache.svelte.js';
   import { iso } from './lib/dates.js';
+  import Calendar from './views/Calendar.svelte';
+  import Chat from './views/Chat.svelte';
+  import Files from './views/Files.svelte';
   import Habits from './views/Habits.svelte';
-  import More from './views/More.svelte';
+  import Home from './views/Home.svelte';
+  import Inbox from './views/Inbox.svelte';
+  import Login from './views/Login.svelte';
+  import News from './views/News.svelte';
   import Notes from './views/Notes.svelte';
+  import School from './views/School.svelte';
+  import Settings from './views/Settings.svelte';
+  import Terminal from './views/Terminal.svelte';
   import Todos from './views/Todos.svelte';
 
-  const views = { todos: Todos, habits: Habits, notes: Notes, more: More };
-  const fromHash = () => (location.hash.slice(1) in views ? location.hash.slice(1) : 'todos');
+  // `bar`: on the phone's bottom bar; the rest are behind "More". `apart`
+  // starts a new group in the desktop's side menu.
+  const tabs = {
+    home: { view: Home, icon: House, label: 'Home', bar: true },
+    calendar: { view: Calendar, icon: CalendarDays, label: 'Calendar', bar: true },
+    todos: { view: Todos, icon: CircleCheck, label: 'Tasks', bar: true },
+    habits: { view: Habits, icon: Flame, label: 'Habits' },
+    notes: { view: Notes, icon: NotebookPen, label: 'Notes' },
+    files: { view: Files, icon: Folder, label: 'Files' },
+    inbox: { view: Inbox, icon: InboxIcon, label: 'Inbox', apart: true },
+    news: { view: News, icon: Newspaper, label: 'News' },
+    school: { view: School, icon: GraduationCap, label: 'School' },
+    chat: { view: Chat, icon: Bot, label: 'Chat', bar: true, apart: true },
+    terminal: { view: Terminal, icon: SquareTerminal, label: 'Terminal' },
+    settings: { view: Settings, icon: Cog, label: 'Settings' },
+  };
+  // "#files/holiday" is the files tab; the view reads the rest.
+  const fromHash = () => {
+    const name = location.hash.slice(1).split('/')[0];
+    return name in tabs ? name : 'home';
+  };
+  let more = $state(false);
+  function moved() {
+    tab = fromHash();
+    more = false;
+  }
 
   let tab = $state(fromHash());
   let today = $state(iso(new Date()));
   // Bumped when the app comes back to the front, so views reload.
   let refresh = $state(0);
 
-  let View = $derived(views[tab]);
+  let View = $derived(tabs[tab].view);
+
+  api('GET', 'me').then(
+    () => setSignedIn(true),
+    () => {},
+  );
+
+  $effect(() => {
+    if (session.signedIn) untrack(prefetch);
+  });
 
   function wake() {
     if (document.visibilityState !== 'visible') return;
@@ -23,18 +68,33 @@
   }
 </script>
 
-<svelte:window onhashchange={() => (tab = fromHash())} />
+<svelte:window onhashchange={moved} onkeydown={(e) => e.key === 'Escape' && (more = false)} />
 <svelte:document onvisibilitychange={wake} />
 
-<main>
-  {#if status.error}
-    <p class="error" role="alert">{status.error}</p>
-  {/if}
-  <View {today} {refresh} />
-</main>
+{#if session.signedIn === false}
+  <Login />
+{:else if session.signedIn}
+  <main class="page-{tab}">
+    {#if status.error}
+      <p class="error" role="alert">{status.error}</p>
+    {/if}
+    {#if !['home', 'chat', 'terminal'].includes(tab)}<h1>{tabs[tab].label}</h1>{/if}
+    <View {today} {refresh} />
+  </main>
 
-<nav>
-  {#each Object.keys(views) as name (name)}
-    <a href="#{name}" aria-current={tab === name ? 'page' : undefined}>{name}</a>
-  {/each}
-</nav>
+  <nav class={['menu', { more }]}>
+    {#each Object.entries(tabs) as [name, { icon: Icon, label, bar, apart }] (name)}
+      <a href="#{name}" class={{ extra: !bar, apart }} aria-current={tab === name ? 'page' : undefined} onclick={() => (more = false)}>
+        <Icon size={21} />
+        <span>{label}</span>
+      </a>
+    {/each}
+    <button class={['ghost', 'more-button', { current: !tabs[tab].bar }]} aria-expanded={more} onclick={() => (more = !more)}>
+      <Ellipsis size={21} />
+      <span>{tabs[tab].bar ? 'More' : tabs[tab].label}</span>
+    </button>
+  </nav>
+  {#if more}<div class="shade" role="presentation" onclick={() => (more = false)}></div>{/if}
+{:else if status.error}
+  <main><p class="error" role="alert">{status.error}</p></main>
+{/if}

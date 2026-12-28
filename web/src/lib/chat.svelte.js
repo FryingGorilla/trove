@@ -1,0 +1,173 @@
+// The open conversation. It lives outside the view, so a reply keeps arriving
+// while you look at another tab.
+import { api, request, session, status } from './api.svelte.js';
+
+const remembered = () => localStorage.getItem('model') || '';
+
+export const chat = $state({
+  id: null,
+  messages: [],
+  model: remembered(), // "provider:model"
+  // Remembered, so the picker does not flash while the server is asked.
+  models: JSON.parse(localStorage.getItem('models') || '[]'),
+  notes: [],
+  chats: [],
+  busy: false,
+  note: '', // "Waking the PC…"
+  asks: [], // tools waiting for a yes or no
+  draft: '', // text put in the box by another page
+  settings: JSON.parse(localStorage.getItem('chat-settings') || '{}'), // by model
+});
+
+// Thinking level, internet, reading and writing, remembered for each model.
+export const settings = () => ({ effort: '', internet: 'ask', data: 'deny', write: 'deny', ...chat.settings[chat.model] });
+
+export function change(fields) {
+  chat.settings[chat.model] = { ...settings(), ...fields };
+  localStorage.setItem('chat-settings', JSON.stringify(chat.settings));
+}
+
+export async function approve(ask, allow, always = false) {
+  chat.asks = chat.asks.filter((a) => a.id !== ask.id);
+  await api('POST', 'ai/approve', { id: ask.id, allow, always }).catch(() => {});
+}
+
+const wire = ({ role, content, files }) => ({ role, content, files: files ?? [] });
+
+let stop = null;
+
+export function choose(key) {
+  chat.model = key;
+  localStorage.setItem('model', key);
+}
+
+export async function loadModels() {
+  const found = await api('GET', 'ai/models');
+  chat.models = found.models;
+  localStorage.setItem('models', JSON.stringify(found.models));
+  chat.notes = found.notes;
+  const keys = found.models.map((m) => `${m.provider}:${m.model}`);
+  // Keep a choice that is only missing because its machine is asleep.
+  if (!chat.model && keys.length) chat.model = keys[0];
+}
+
+export const loadChats = async () => (chat.chats = await api('GET', 'chats'));
+
+export function fresh() {
+  stop?.abort();
+  Object.assign(chat, { id: null, messages: [], busy: false, note: '', asks: [] });
+}
+
+export async function open(id) {
+  const saved = await api('GET', `chats/${id}`);
+  fresh();
+  Object.assign(chat, { id, messages: saved.messages });
+  choose(saved.model);
+}
+
+export async function remove() {
+  const id = chat.id;
+  fresh();
+  if (id !== null) await api('DELETE', `chats/${id}`);
+  await loadChats();
+}
+
+async function save(model = chat.model) {
+  const body = {
+    model,
+    messages: chat.messages.filter((m) => m.content || m.files?.length).map(wire),
+  };
+  if (chat.id === null) chat.id = (await api('POST', 'chats', body)).id;
+  else await api('PUT', `chats/${chat.id}`, body);
+  await loadChats();
+}
+
+export async function* lines(body) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    const parts = (pending + value).split('\n');
+    pending = parts.pop();
+    for (const line of parts) if (line) yield JSON.parse(line);
+  }
+}
+
+// Asks for a reply to the conversation as it stands. `over` picks another model
+// and permissions, for the question box on the front page.
+async function answer(over = {}) {
+  const key = over.model || chat.model;
+  const [provider, ...rest] = key.split(':');
+  const history = chat.messages.map(wire);
+  const { effort, internet, data, write } = { ...settings(), ...over };
+  const found = chat.models.find((m) => `${m.provider}:${m.model}` === key);
+  chat.messages.push({ role: 'assistant', content: '', tools: [] });
+  const reply = chat.messages.at(-1);
+  const controller = (stop = new AbortController());
+  chat.busy = true;
+  chat.note = '';
+  try {
+    const res = await request('POST', 'ai/chat', {
+      provider,
+      model: rest.join(':'),
+      messages: history,
+      effort: found?.efforts.includes(effort) ? effort : '',
+      internet,
+      data,
+      write,
+      unattended: !!over.unattended,
+      now: new Date().toLocaleString('en-GB', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }),
+    }, controller.signal);
+    let ended = false;
+    for await (const event of lines(res.body)) {
+      if (event.delta !== undefined) {
+        reply.content += event.delta;
+        chat.note = '';
+      } else if (event.status) chat.note = event.status;
+      else if (event.tool) reply.tools.push(event.tool);
+      else if (event.ask) {
+        // It is waiting for you now, not for the model.
+        chat.note = '';
+        chat.asks.push(event.ask);
+      }
+      else if (event.error) {
+        reply.error = event.error;
+        ended = true;
+      } else if (event.done) ended = true;
+    }
+    if (!ended) reply.error = 'The connection was lost.';
+  } catch (error) {
+    if (error.name !== 'AbortError' && session.signedIn) reply.error = status.error || 'The connection was lost.';
+  }
+  // Another conversation was opened meanwhile: this one is over.
+  if (stop !== controller) return;
+  chat.busy = false;
+  chat.note = '';
+  chat.asks = [];
+  await save(key).catch(() => {});
+}
+
+export async function send(text, files, over) {
+  chat.messages = chat.messages.filter((m) => m.content || m.files?.length);
+  chat.messages.push({ role: 'user', content: text, files });
+  await answer(over);
+}
+
+export async function retry() {
+  while (chat.messages.length && chat.messages.at(-1).role === 'assistant') chat.messages.pop();
+  if (chat.messages.length) await answer();
+}
+
+// Starts a planning chat: the request is ready to send, and the model may ask
+// to read and change your data.
+export function plan(text, now = false) {
+  fresh();
+  change({ data: 'ask', write: 'ask' });
+  // What you typed yourself is sent at once, if there is a model to send it to.
+  if (now && chat.model) send(text, []);
+  else chat.draft = text;
+  location.hash = 'chat';
+}
+
+export const cancel = () => stop?.abort();

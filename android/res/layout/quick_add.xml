@@ -1,0 +1,66 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="20dp">
+
+    <EditText
+        android:id="@+id/text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/field"
+        android:hint="What needs doing?"
+        android:imeOptions="actionDone"
+        android:inputType="textCapSentences"
+        android:maxLines="6"
+        android:textColor="@color/text"
+        android:textSize="16sp" />
+
+    <RadioGroup
+        android:id="@+id/when"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:orientation="horizontal">
+
+        <RadioButton android:id="@+id/today" android:layout_width="0dp" android:layout_height="44dp"
+            android:layout_weight="1" android:checked="true" android:text="Today" />
+
+        <RadioButton android:id="@+id/tomorrow" android:layout_width="0dp" android:layout_height="44dp"
+            android:layout_weight="1.3" android:text="Tomorrow" />
+
+        <RadioButton android:id="@+id/someday" android:layout_width="0dp" android:layout_height="44dp"
+            android:layout_weight="1.2" android:text="Later" />
+
+        <RadioButton android:id="@+id/note" android:layout_width="0dp" android:layout_height="44dp"
+            android:layout_weight="1" android:text="Note" />
+    </RadioGroup>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:gravity="end"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/cancel"
+            style="?android:attr/buttonBarButtonStyle"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:text="Cancel"
+            android:textAllCaps="false" />
+
+        <Button
+            android:id="@+id/add"
+            android:layout_width="wrap_content"
+            android:layout_height="48dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/pill"
+            android:paddingStart="24dp"
+            android:paddingEnd="24dp"
+            android:text="Add"
+            android:textAllCaps="false"
+            android:textColor="@color/on_accent" />
+    </LinearLayout>
+</LinearLayout>

@@ -4,6 +4,9 @@ supervisor=supervise-daemon
 command=/usr/local/bin/trove
 command_args="--data /var/lib/trove"
 command_user="trove-app:trove-app"
+# Claude Code and Codex keep their sign-ins under HOME.
+export HOME=/var/lib/trove
+export TROVE_CLAUDE=/usr/local/bin/claude TROVE_CODEX=/usr/local/bin/codex
 output_log=/var/log/trove.log
 error_log=/var/log/trove.log
 respawn_delay=2

@@ -1,0 +1,383 @@
+//! Models on the PC, reached through `trove agent` there. The PC is woken when
+//! you send a message, never just to show the page.
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use super::tools::Access;
+use super::{Event, Model, Sink, Turn};
+use crate::wake;
+
+fn said(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// One computer that runs models behind an OpenAI style API: `trove agent`,
+/// llama.cpp, Ollama, LM Studio.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Host {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    /// To wake it, or empty if it is never asleep.
+    pub mac: String,
+}
+
+impl Host {
+    pub fn check(&self) -> Result<(), String> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+        if self.name.is_empty() || self.name.len() > 30 || !self.name.chars().all(plain) {
+            return Err("a name is 1 to 30 letters, digits, - or _".into());
+        }
+        let url = reqwest::Url::parse(&self.url).map_err(|_| "not an address")?;
+        if !["http", "https"].contains(&url.scheme())
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("an address starts with http:// or https://".into());
+        }
+        if !self.mac.is_empty() && wake::parse_mac(&self.mac).is_none() {
+            return Err("a MAC address looks like 0a:1b:2c:3d:4e:5f".into());
+        }
+        Ok(())
+    }
+}
+
+/// `ai.json` in the data directory, written by Settings or `deploy/pair.sh`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Config {
+    Many {
+        hosts: Vec<Host>,
+    },
+    One {
+        url: String,
+        token: String,
+        mac: String,
+    },
+}
+
+pub struct Local {
+    config: PathBuf,
+    /// The models the computers had when they were last awake.
+    cache: PathBuf,
+    http: reqwest::Client,
+}
+
+pub struct Listing {
+    pub models: Vec<Model>,
+    pub note: Option<String>,
+}
+
+/// The chat's name for a host's models: the first is plain "local".
+fn provider(index: usize, host: &Host) -> String {
+    match index {
+        0 => "local".into(),
+        _ => format!("local~{}", host.name),
+    }
+}
+
+impl Local {
+    pub fn new(dir: &Path) -> Local {
+        Local {
+            config: dir.join("ai.json"),
+            cache: dir.join("local-models.json"),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub fn hosts(&self) -> Vec<Host> {
+        let config = std::fs::read(&self.config)
+            .ok()
+            .and_then(|t| serde_json::from_slice::<Config>(&t).ok());
+        match config {
+            Some(Config::Many { hosts }) => hosts,
+            Some(Config::One { url, token, mac }) => vec![Host {
+                name: "pc".into(),
+                url,
+                token,
+                mac,
+            }],
+            None => Vec::new(),
+        }
+    }
+
+    pub fn save(&self, hosts: &[Host]) -> Result<(), String> {
+        let text = serde_json::to_vec_pretty(&json!({ "hosts": hosts })).map_err(said)?;
+        // The token is in it: nobody else may read it.
+        let tmp = self.config.with_extension("tmp");
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&text))
+            .and_then(|()| std::fs::rename(&tmp, &self.config))
+            .map_err(said)
+    }
+
+    fn host(&self, name: &str) -> Option<Host> {
+        self.hosts()
+            .into_iter()
+            .enumerate()
+            .find(|(i, h)| provider(*i, h) == name)
+            .map(|(_, h)| h)
+    }
+
+    /// The model list, if the PC answers quickly.
+    async fn ask_models(&self, pc: &Host, woke: bool) -> Result<Vec<Model>, String> {
+        let response = self
+            .http
+            .get(format!("{}/v1/models", pc.url))
+            .bearer_auth(&pc.token)
+            .header("x-trove-woke", if woke { "1" } else { "0" })
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map_err(|_| "the PC does not answer".to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("the PC said {}", response.status()));
+        }
+        let body: Value = response.json().await.map_err(|e| e.to_string())?;
+        Ok(body["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?;
+                let takes = m["architecture"]["input_modalities"].as_array();
+                Some(Model {
+                    provider: "local".into(),
+                    model: id.into(),
+                    name: id.rsplit('/').next().unwrap_or(id).into(),
+                    detail: "On the PC".into(),
+                    efforts: vec!["off".into(), "on".into()],
+                    images: takes.is_some_and(|t| t.iter().any(|v| v == "image")),
+                    older: false,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn models(&self) -> Listing {
+        let kept: Vec<Model> = std::fs::read(&self.cache)
+            .ok()
+            .and_then(|t| serde_json::from_slice(&t).ok())
+            .unwrap_or_default();
+        let hosts = self.hosts();
+        let mut models = Vec::new();
+        let mut notes = Vec::new();
+        for (i, host) in hosts.iter().enumerate() {
+            let provider = provider(i, host);
+            match self.ask_models(host, false).await {
+                Ok(found) => models.extend(found.into_iter().map(|mut m| {
+                    m.provider.clone_from(&provider);
+                    m.detail = format!("On {}", host.name);
+                    m
+                })),
+                Err(why) => {
+                    let had: Vec<Model> = kept
+                        .iter()
+                        .filter(|m| m.provider == provider)
+                        .cloned()
+                        .collect();
+                    notes.push(if had.is_empty() {
+                        format!("{}: {why}.", host.name)
+                    } else if host.mac.is_empty() {
+                        format!("{} does not answer.", host.name)
+                    } else {
+                        format!("{} is asleep. It wakes when you send to it.", host.name)
+                    });
+                    models.extend(had);
+                }
+            }
+        }
+        if let Ok(text) = serde_json::to_vec(&models) {
+            let _ = std::fs::write(&self.cache, text);
+        }
+        Listing {
+            models,
+            note: (!notes.is_empty()).then(|| notes.join(" ")),
+        }
+    }
+
+    /// Whether a host answers without being woken.
+    pub async fn awake(&self, name: &str) -> bool {
+        match self.host(name) {
+            Some(host) => self.ask_models(&host, false).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// Wakes the PC if needed. Says whether it had to.
+    async fn wake(&self, pc: &Host, sink: &Sink) -> Result<bool, String> {
+        if self.ask_models(pc, false).await.is_ok() {
+            return Ok(false);
+        }
+        let mac = wake::parse_mac(&pc.mac).ok_or(format!("{} does not answer", pc.name))?;
+        let _ = sink.send(Event::Status("Waking the PC…".into())).await;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(90) {
+            wake::send(mac).map_err(|_| "could not send the wake signal")?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if self.ask_models(pc, true).await.is_ok() {
+                return Ok(true);
+            }
+        }
+        Err("The PC did not wake. It must be asleep, not switched off.".into())
+    }
+
+    /// Wakes the paired PC, for something other than a chat.
+    pub async fn wake_pc(&self) -> Result<(), String> {
+        let pc = self
+            .hosts()
+            .into_iter()
+            .find(|h| !h.mac.is_empty())
+            .ok_or("no PC to wake: add one under Settings, Planner & AI")?;
+        // Nobody listens to the progress.
+        let (sink, _) = tokio::sync::mpsc::channel(1);
+        self.wake(&pc, &sink).await.map(drop)
+    }
+
+    pub async fn chat(&self, turn: &Turn<'_>) -> Result<(), String> {
+        let (tools, sink) = (turn.tools, turn.sink);
+        let pc = self
+            .host(turn.provider)
+            .ok_or("that computer is not set up any more")?;
+        let woke = self.wake(&pc, sink).await?;
+        let _ = sink.send(Event::Status("Loading the model…".into())).await;
+        let mut all = vec![json!({ "role": "system", "content": turn.system })];
+        all.extend(turn.messages.iter().map(|m| {
+            let mut content = vec![json!({ "type": "text", "text": m.text() })];
+            content.extend(
+                m.files
+                    .iter()
+                    .filter(|f| f.is_image())
+                    .map(|f| json!({ "type": "image_url", "image_url": { "url": f.url() } })),
+            );
+            if content.len() == 1 {
+                json!({ "role": m.role, "content": m.text() })
+            } else {
+                json!({ "role": m.role, "content": content })
+            }
+        }));
+        let offered: Vec<Value> = tools
+            .offered(tools.internet != Access::Deny)
+            .into_iter()
+            .map(|(name, about, schema)| {
+                json!({ "type": "function", "function":
+                    { "name": name, "description": about, "parameters": schema } })
+            })
+            .collect();
+        // A few rounds of tool use, then it has to answer.
+        for _ in 0..6 {
+            let mut body = json!({ "model": turn.model, "messages": all, "stream": true });
+            if !offered.is_empty() {
+                body["tools"] = offered.clone().into();
+            }
+            if !turn.effort.is_empty() {
+                body["chat_template_kwargs"] = json!({ "enable_thinking": turn.effort == "on" });
+            }
+            let calls = self.stream(&pc, woke, &body, sink).await?;
+            if calls.is_empty() {
+                return Ok(());
+            }
+            let asked: Vec<Value> = calls
+                .iter()
+                .map(|c| {
+                    json!({ "id": c.id, "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments } })
+                })
+                .collect();
+            all.push(json!({ "role": "assistant", "content": null, "tool_calls": asked }));
+            for call in calls {
+                let input = serde_json::from_str(&call.arguments).unwrap_or_default();
+                let result = tools.run(&call.name, &input).await.unwrap_or_else(|e| e);
+                all.push(json!({ "role": "tool", "tool_call_id": call.id, "content": result }));
+            }
+        }
+        Err("the model kept calling tools".into())
+    }
+
+    /// Sends one request, passes the words on, and returns any tool calls.
+    async fn stream(
+        &self,
+        pc: &Host,
+        woke: bool,
+        body: &Value,
+        sink: &Sink,
+    ) -> Result<Vec<Call>, String> {
+        let mut response = self
+            .http
+            .post(format!("{}/v1/chat/completions", pc.url))
+            .bearer_auth(&pc.token)
+            .header("x-trove-woke", if woke { "1" } else { "0" })
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("the PC: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("the PC said {}", response.status()));
+        }
+        // Server-sent events, which may be cut anywhere.
+        let mut pending = Vec::new();
+        let mut thinking = false;
+        let mut calls: Vec<Call> = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                let Some(data) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                if data.trim_ascii() == b"[DONE]" {
+                    return Ok(calls);
+                }
+                let Ok(event) = serde_json::from_slice::<Value>(data) else {
+                    continue;
+                };
+                if let Some(why) = event["error"]["message"].as_str() {
+                    return Err(why.into());
+                }
+                let delta = &event["choices"][0]["delta"];
+                for part in delta["tool_calls"].as_array().into_iter().flatten() {
+                    let index = part["index"].as_u64().unwrap_or(0) as usize;
+                    if index > 16 {
+                        continue;
+                    }
+                    if calls.len() <= index {
+                        calls.resize_with(index + 1, Call::default);
+                    }
+                    let call = &mut calls[index];
+                    call.id.push_str(part["id"].as_str().unwrap_or_default());
+                    let function = &part["function"];
+                    call.name
+                        .push_str(function["name"].as_str().unwrap_or_default());
+                    call.arguments
+                        .push_str(function["arguments"].as_str().unwrap_or_default());
+                }
+                if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+                    let _ = sink.send(Event::Delta(text.into())).await;
+                } else if delta["reasoning_content"].is_string() && !thinking {
+                    thinking = true;
+                    let _ = sink.send(Event::Status("Thinking…".into())).await;
+                }
+            }
+        }
+        Err("the PC closed the connection early".into())
+    }
+}
+
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    arguments: String,
+}
