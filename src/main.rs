@@ -4,6 +4,7 @@
 //! your own devices can reach it. Signing in is required on top of that.
 mod agent;
 mod ai;
+mod attention;
 mod auth;
 mod backup;
 mod bridges;
@@ -22,6 +23,7 @@ mod notes;
 mod notices;
 mod notify;
 mod offsite;
+mod pair;
 mod prefs;
 mod push;
 mod school;
@@ -75,6 +77,7 @@ fn database(dir: &Path) -> Result<(store::Db, Vec<store::Module>), String> {
         terminal::MODULE,
         prefs::MODULE,
         school::MODULE,
+        pair::MODULE,
         news::MODULE,
         inbox::MODULE,
         bridges::MODULE,
@@ -129,6 +132,8 @@ fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
         .merge(bridges::routes(&services.bridges))
         .merge(weather::routes(&weather))
         .merge(today::routes(&weather, &google))
+        .merge(attention::routes())
+        .merge(pair::routes(dir))
         .merge(vault::routes(dir))
         .layer(from_fn_with_state(db.clone(), auth::require))
         .with_state(db.clone());

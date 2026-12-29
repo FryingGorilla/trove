@@ -59,9 +59,9 @@ The server runs the official Claude Code and Codex programs (versions pinned in
 keys are removed from their environment, so nothing is billed per token.
 
 Local models run on the PC, through `trove agent`. On the PC, add to the NixOS
-configuration (commit this repository first, or Nix does not see new files):
+configuration:
 
-    inputs.trove.url = "git+file:///home/you/Projects/trove";
+    inputs.trove.url = "github:FryingGorilla/trove";
     # in the host's module list
     inputs.trove.nixosModules.agent
     {
@@ -70,7 +70,8 @@ configuration (commit this repository first, or Nix does not see new files):
       services.trove-agent.upstream = "http://127.0.0.1:11434";
     }
 
-and after rebuilding, `deploy/pair.sh` followed by `setup.sh` on the server.
+and after rebuilding, run `deploy/pair.sh` on the PC and press "Pair" on Trove's
+Home page. Nothing is needed on the server.
 
 Other computers with models can be added under Settings > Planner & AI, with or
 without the agent.
@@ -161,20 +162,28 @@ Home shows the weather (from Open-Meteo, which needs only a place), what comes
 next, tasks, habits, the news that matters and what waits, and a box to ask or
 tell a model something.
 
+A dot in the menu marks a page where something waits for you: a change or a
+computer to approve (Home), a conversation to answer or a chat account signed out
+(Inbox), Stuudium signed out (School), a failed backup or calendar sync
+(Settings).
+
 **Briefing** (off until you turn it on) has a model pick what matters now out of
 everything: calendar and clashes, tasks, habits, weather, school, messages, news
 and anything broken. It writes a few items that link to their source, at times you
 set or when you press Update. Dismiss one, or ask to see fewer like it, and tell
 it what you care about. A local model keeps the material at home.
 
-News comes from the RSS and Atom feeds you follow. "Sort
-with AI" scores each item against your priorities, files it under your categories
-and sums it up in a line; it can also do that every hour.
+News comes from the RSS and Atom feeds you follow, fetched each hour. A model
+you pick scores each item against your priorities, files it under your
+categories and sums it up in a line: by itself shortly before the briefing's
+times, so it is ready when you read, or when you press "Sort". The front of the
+page shows what matters today and ends there. "Summarize" on an article reads
+the whole of it, only when you ask. Sorting by itself never wakes the PC.
 
 ## Inbox
 
-Discord, mail and Stuudium's messages as conversations, to read only: nothing is
-sent or marked as read. "Sum up" has a model (a local one keeps everything at
+Discord, mail and Stuudium's messages (with the replies on the newest posts) as
+conversations, to read only: nothing is sent or marked as read. "Sum up" has a model (a local one keeps everything at
 home) label each conversation (needs a reply, important, just so you know, noise),
 list what needs you with a line on why, and offer tasks and events to add with a
 tap. It can also do this by itself every ten minutes.
@@ -197,7 +206,8 @@ root or services (see the top of the script for the other variables).
 
 For Hugo Treffner Gymnasium: your class's timetable (also in the calendar and the
 planner, around days off), the infoleht, and from Stuudium your homework, grades,
-messages and calendar. Pick a model under "What concerns you" and it hides the
+messages and calendar. New homework becomes a task with its due day (switch it
+off under the timetable); a task you delete is not made again. Pick a model under "What concerns you" and it hides the
 calendar entries meant for others and adds each new infoleht's dates; ones that
 may not be yours are shown but not counted as busy. Stuudium has no personal API,
 so Trove reads the pages with
@@ -248,6 +258,10 @@ Every request needs your password's session or a device token (which cannot make
 more tokens), and the server listens on localhost
 only, published by `tailscale serve`. Never enable Tailscale Funnel for it. The
 PC's agent is open on the Tailscale interface only and needs the paired token.
+
+One request needs no sign-in: a computer asking to be paired (`POST /api/pair`,
+tailnet addresses only). It leaves a note that does nothing until you accept it
+with your password's session.
 
 ## Layout
 

@@ -5,7 +5,7 @@ import { follow } from './theme.svelte.js';
 
 // What was last loaded, so that changing tabs shows it at once instead of an
 // empty page. null means not loaded yet, which is not the same as empty.
-export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, brief: null });
+export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, pairing: null, brief: null, attention: {} });
 
 export async function loadGoogle() {
   await api('GET', 'google').then((g) => (cache.google = g), () => {});
@@ -40,8 +40,15 @@ export const loadBrief = () =>
   );
 
 export const loadPending = () =>
-  api('GET', 'ai/pending').then(
-    (found) => (cache.pending = found),
+  Promise.all([api('GET', 'ai/pending'), api('GET', 'pair')]).then(
+    ([changes, computers]) => ((cache.pending = changes), (cache.pairing = computers)),
+    () => {},
+  );
+
+// What waits for you, by page: the menu's dots.
+export const loadAttention = () =>
+  api('GET', 'attention').then(
+    (found) => (cache.attention = found),
     () => {},
   );
 

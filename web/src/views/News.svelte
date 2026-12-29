@@ -1,5 +1,5 @@
 <script>
-  import { Plus, RefreshCw, Rss, SlidersHorizontal, Sparkles, Trash2 } from '@lucide/svelte';
+  import { ListCollapse, Plus, RefreshCw, Rss, SlidersHorizontal, Sparkles, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import * as prefs from '../lib/prefs.js';
@@ -27,6 +27,10 @@
   let shown = $state(30);
   let categories = $state('');
   let priorities = $state('');
+  // The front of the page ends: what matters today, then the rest if you like.
+  let all = $state(false);
+  let open = $state({});
+  let reading = $state(null);
 
   async function load() {
     cache.news = await api('GET', 'news');
@@ -42,7 +46,9 @@
     loadSettings().catch(() => {});
   });
 
-  const items = $derived((news?.items ?? []).filter((i) => !category || i.category === category));
+  const matters = $derived((news?.items ?? []).filter((i) => i.score >= 6 && i.published > Date.now() / 1000 - 2 * 86400).slice(0, 10));
+  const digest = $derived(!category && !all && matters.length > 0);
+  const items = $derived(digest ? matters : (news?.items ?? []).filter((i) => !category || i.category === category));
   const found = $derived([...new Set((news?.items ?? []).map((i) => i.category).filter(Boolean))]);
   const unsorted = $derived((news?.items ?? []).filter((i) => i.score < 0).length);
   const followed = $derived(new Set((news?.sources ?? []).map((s) => s.url)));
@@ -65,6 +71,23 @@
   const drop = (source) => confirm(`Stop following ${source.name}?`) && run('drop', () => api('DELETE', `news/sources/${source.id}`));
   const change = (fields) => run('settings', async () => (await prefs.set('news', fields), await loadSettings()));
 
+  async function summarise(item) {
+    if (item.more) {
+      open[item.id] = !open[item.id];
+      return;
+    }
+    reading = item.id;
+    problem = '';
+    try {
+      await api('POST', `news/${item.id}/summary`);
+      open[item.id] = true;
+      await load();
+    } catch (error) {
+      problem = error.message;
+    }
+    reading = null;
+  }
+
   async function submit(event) {
     event.preventDefault();
     const address = url.trim();
@@ -80,6 +103,9 @@
 </div>
 
 {#if problem}<p class="error" role="alert">{problem}</p>{/if}
+{#if settings && !settings.model.model && news?.sources.length}
+  <p class="muted">Choose a model under “What matters to you” below, and the news is sorted for you before each briefing.</p>
+{/if}
 {#each news?.errors ?? [] as error (error)}<p class="error">{error}</p>{/each}
 
 {#if found.length}
@@ -98,15 +124,26 @@
         <span class="score" class:high={item.score >= 7} title={item.score < 0 ? 'Not sorted yet' : `Matters ${item.score} of 10`}>{item.score < 0 ? '·' : item.score}</span>
         <div class="what">
           <a href={item.url} target="_blank" rel="noopener noreferrer">{item.title}</a>
-          {#if item.brief || item.summary}<p class={{ brief: true, clamp: !item.brief }}>{item.brief || item.summary}</p>{/if}
-          <span class="muted">{item.source}{item.category ? ` · ${item.category}` : ''} · {ago(item.published)}</span>
+          {#if open[item.id] && item.more}<p class="brief long">{item.more.replace(/^- /gm, '• ')}</p>
+          {:else if item.brief || item.summary}<p class={{ brief: true, clamp: !item.brief }}>{item.brief || item.summary}</p>{/if}
+          <div class="about">
+            <span class="muted">{item.source}{item.category ? ` · ${item.category}` : ''} · {ago(item.published)}</span>
+            {#if settings?.model.model || item.more}
+              <button class="small quiet" onclick={() => summarise(item)} disabled={reading !== null} aria-expanded={!!open[item.id]}>
+                <ListCollapse size={14} />{reading === item.id ? 'Reading…' : open[item.id] ? 'Less' : 'Summarize'}
+              </button>
+            {/if}
+          </div>
         </div>
       </li>
     {:else}
       <li class="muted">{!news ? 'Loading…' : news.sources.length ? 'Nothing yet: press Refresh.' : 'Follow a few sources below.'}</li>
     {/each}
   </ul>
-  {#if items.length > shown}<button class="wide quiet" onclick={() => (shown += 30)}>Show more</button>{/if}
+  {#if digest}
+    <p class="muted end">That is what matters today.</p>
+    <button class="wide quiet" onclick={() => (all = true)}>Show everything</button>
+  {:else if items.length > shown}<button class="wide quiet" onclick={() => (shown += 30)}>Show more</button>{/if}
 </section>
 
 <details class="card" open={news && !news.sources.length}>
@@ -141,7 +178,7 @@
         <input bind:value={categories} onchange={() => change({ categories: categories.split(',').map((c) => c.trim()).filter(Boolean) })} />
       </label>
       <ModelPicker value={settings.model} set={(model) => change({ model })} />
-      <label class="inline"><input type="checkbox" checked={settings.auto} onchange={(e) => change({ auto: e.currentTarget.checked })} />Sort new items every hour (a local model only when its computer is awake)</label>
+      <label class="inline"><input type="checkbox" checked={settings.auto} onchange={(e) => change({ auto: e.currentTarget.checked })} />Sort new items shortly before the morning and evening briefing (a local model only when its computer is awake)</label>
       <p class="muted">You can also tell the chat: “show me less sport” and it changes this, after asking.</p>
     </div>
   </details>
@@ -205,6 +242,23 @@
   .brief {
     margin: 0.25rem 0;
     font-size: 0.9rem;
+  }
+  .long {
+    white-space: pre-line;
+  }
+  .about {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.25rem 0.75rem;
+  }
+  .about button {
+    flex: none;
+  }
+  .end {
+    margin: 0.75rem 0 0.5rem;
+    text-align: center;
   }
   .clamp {
     display: -webkit-box;

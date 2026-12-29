@@ -284,6 +284,7 @@ impl Google {
     /// Copies tasks every minute, so that changes made by a model arrive too.
     pub async fn run(self, db: Db) {
         let mut last = String::new();
+        let mut failures = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let now = self.sync(&db).await.err().unwrap_or_default();
@@ -291,6 +292,10 @@ impl Google {
             if !now.is_empty() && now != last {
                 crate::log::error("google", &now);
             }
+            // A moment's trouble is not worth your attention.
+            failures = if now.is_empty() { 0 } else { failures + 1 };
+            let problem = if failures < 15 { "" } else { &now };
+            let _ = crate::prefs::keep_secret(&db.lock(), "google.problem", problem);
             last = now;
         }
     }

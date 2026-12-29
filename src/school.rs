@@ -5,7 +5,7 @@
 //! would, with the cookies you paste in. They are sent only to *.ope.ee. Signing
 //! in with a password is behind a bot check, so Trove never does that: it renews
 //! its session the way the browser does, with "log me in automatically".
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
@@ -14,7 +14,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::TimeZone as _;
 use chrono::{Datelike, Days, NaiveDate};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,8 +42,12 @@ pub const MODULE: Module = Module {
         key TEXT PRIMARY KEY, value TEXT NOT NULL, fetched INTEGER NOT NULL)",
         // Your own word on what concerns you: this one cannot be fetched again.
         "CREATE TABLE school_choices (mark TEXT PRIMARY KEY, shown INTEGER NOT NULL)",
+        // Which task each homework became, so that one you delete stays gone.
+        "CREATE TABLE school_tasks (
+            subject TEXT NOT NULL, due TEXT NOT NULL, text TEXT NOT NULL,
+            todo INTEGER NOT NULL, PRIMARY KEY (subject, due, text))",
     ],
-    tables: &["school_choices"],
+    tables: &["school_choices", "school_tasks"],
     routes,
 };
 
@@ -73,6 +77,8 @@ pub struct Settings {
     pub model: Choice,
     /// Choirs, teams, courses: what you are in beside your class.
     pub mine: String,
+    /// New homework from Stuudium becomes a task.
+    pub homework_tasks: bool,
 }
 
 impl Default for Settings {
@@ -98,6 +104,7 @@ impl Default for Settings {
             stuudium: String::new(),
             model: Choice::default(),
             mine: String::new(),
+            homework_tasks: true,
         }
     }
 }
@@ -627,6 +634,79 @@ fn grades(page: &str) -> Stuudium {
     found
 }
 
+fn task_title(subject: &str, text: &str) -> String {
+    format!("{subject}: {text}").chars().take(200).collect()
+}
+
+/// Homework still ahead becomes a task, once: one you delete or tick off is not
+/// made again, and one the teacher rewords is renamed.
+fn homework_tasks(db: &Db, homework: &[Homework], today: &str) -> crate::error::Result<()> {
+    let ahead = || homework.iter().filter(|h| h.due.as_str() >= today);
+    for work in ahead() {
+        let (title, by_hand) = {
+            let conn = db.lock();
+            let mut links = conn
+                .prepare("SELECT text, todo FROM school_tasks WHERE subject = ?1 AND due = ?2")?;
+            let links: Vec<(String, i64)> = links
+                .query_map((&work.subject, &work.due), |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            if links.iter().any(|(text, _)| *text == work.text) {
+                continue;
+            }
+            let title = task_title(&work.subject, &work.text);
+            // Words that are gone from the page: these took their place.
+            let gone = links.iter().find(|(text, _)| {
+                !ahead().any(|h| h.subject == work.subject && h.due == work.due && h.text == *text)
+            });
+            if let Some((was, todo)) = gone {
+                // A title you changed yourself stays yours.
+                conn.execute(
+                    "UPDATE todos SET title = ?1 WHERE id = ?2 AND title = ?3 AND done_at = ''",
+                    (&title, todo, task_title(&work.subject, was)),
+                )?;
+                conn.execute(
+                    "UPDATE school_tasks SET text = ?4 WHERE subject = ?1 AND due = ?2 AND text = ?3",
+                    (&work.subject, &work.due, was, &work.text),
+                )?;
+                continue;
+            }
+            let by_hand: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM todos WHERE title = ?1 AND due = ?2 LIMIT 1",
+                    (&title, &work.due),
+                    |r| r.get(0),
+                )
+                .optional()?;
+            (title, by_hand)
+        };
+        let todo = match by_hand {
+            Some(id) => id,
+            None => {
+                let long = work.subject.chars().count() + work.text.chars().count() + 2 > 200;
+                crate::todos::insert(
+                    db,
+                    &crate::todos::New {
+                        title,
+                        due: work.due.clone(),
+                        list: "school".into(),
+                        notes: if long {
+                            work.text.clone()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    },
+                )?
+            }
+        };
+        db.lock().execute(
+            "INSERT INTO school_tasks VALUES (?1, ?2, ?3, ?4)",
+            (&work.subject, &work.due, &work.text, todo),
+        )?;
+    }
+    Ok(())
+}
+
 fn student(page: &str) -> Option<String> {
     let page = Html::parse_document(page);
     page.select(&select("a[href^='/s/']")).find_map(|a| {
@@ -673,8 +753,141 @@ fn message(u: &Value, zone: chrono_tz::Tz) -> Option<inbox::New> {
         },
         thread: format!("stuudium:{post}"),
         seen: u["post_is_read"] == true,
+        mine: false,
         at: at.map(|t| t.timestamp()),
     })
+}
+
+/// Who you are on Stuudium, to tell your own replies.
+struct Me {
+    guid: String,
+    name: String,
+}
+
+/// The HTML in an answer, which may come wrapped in JSON.
+fn page_html(body: String) -> String {
+    // Whatever the wrapping calls it, it is the text that has the replies.
+    fn found(value: &Value) -> Option<&str> {
+        match value {
+            Value::String(text) => text.contains("data-comment-id").then_some(text),
+            Value::Array(list) => list.iter().find_map(found),
+            Value::Object(map) => map.values().find_map(found),
+            _ => None,
+        }
+    }
+    match serde_json::from_str::<Value>(&body) {
+        Ok(wrapped) => found(&wrapped).unwrap_or_default().into(),
+        Err(_) => body,
+    }
+}
+
+/// The first time written in full in any attribute of a reply.
+fn written(reply: ElementRef, zone: chrono_tz::Tz) -> Option<i64> {
+    let inside = reply.descendants().filter_map(ElementRef::wrap);
+    let time = inside
+        .flat_map(|e| e.value().attrs().map(|(_, value)| value))
+        .find_map(|value| {
+            let value = value.get(..16)?.replace('T', " ");
+            chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M").ok()
+        })?;
+    zone.from_local_datetime(&time)
+        .earliest()
+        .map(|t| t.timestamp())
+}
+
+/// The replies on a post's page, as its web view shows them. One whose time is
+/// not written there takes the post's, so the order stays and nothing old
+/// jumps to the top.
+fn replies(page: &str, post: &inbox::New, me: &Me, zone: chrono_tz::Tz) -> Vec<inbox::New> {
+    let page = Html::parse_document(page);
+    let author = select("[data-suhtlus-user-card]");
+    let mut found = Vec::new();
+    for (n, reply) in page
+        .select(&select(".post-comment[data-comment-id]"))
+        .enumerate()
+    {
+        let id = reply.value().attr("data-comment-id").unwrap_or_default();
+        let text = part(reply, ".post-comment-content");
+        if id.is_empty() || text.is_empty() {
+            continue;
+        }
+        let by = reply.select(&author).next();
+        let card = by.and_then(|a| a.value().attr("data-suhtlus-user-card"));
+        let name = by.map(words).unwrap_or_default();
+        let mine = card.is_some_and(|c| !me.guid.is_empty() && c.split('/').any(|p| p == me.guid))
+            || (!me.name.is_empty() && name == me.name);
+        found.push(inbox::New {
+            app: post.app.clone(),
+            sender: if name.is_empty() {
+                "Reply".into()
+            } else {
+                name
+            },
+            title: post.title.clone(),
+            text,
+            key: format!("{}:{id}", post.thread),
+            thread: post.thread.clone(),
+            seen: post.seen,
+            mine,
+            at: written(reply, zone).or(post.at.map(|at| at + n as i64 + 1)),
+        });
+    }
+    found
+}
+
+/// How many posts have their replies looked at each time: the unread and the
+/// latest.
+const OPENED: usize = 8;
+
+/// The replies to the newest posts. Opening them so does not mark them read.
+async fn all_replies(
+    session: &mut Session,
+    api: &str,
+    posts: &[inbox::New],
+    me: &Me,
+    zone: chrono_tz::Tz,
+) -> Vec<inbox::New> {
+    let mut opened = BTreeSet::new();
+    let mut found = Vec::new();
+    for post in posts {
+        let id = post.thread.trim_start_matches("stuudium:");
+        if opened.len() == OPENED {
+            break;
+        }
+        if !id.chars().all(|c| c.is_ascii_alphanumeric()) || !opened.insert(id) {
+            continue;
+        }
+        let url = format!(
+            "{api}posts/get/{id}?v=2020&output-format=html&comments=1&comments_metadata=1\
+             &status_404_if_not_found=1"
+        );
+        // A post that will not open is no reason to lose the rest.
+        let Ok(page) = session.get(&url, true).await else {
+            continue;
+        };
+        let page = page_html(page);
+        let mut pages = vec![page];
+        // A long thread shows its latest and keeps the rest behind a link.
+        let earlier: Option<String> = Html::parse_document(&pages[0])
+            .select(&select(
+                "[data-suhtlus-action='post-comments-truncated-load']",
+            ))
+            .find_map(|a| a.value().attr("data-url").map(String::from));
+        if let Some(url) = earlier
+            && let Ok(more) = session.get(&url, true).await
+        {
+            pages.insert(0, page_html(more));
+        }
+        let read: Vec<inbox::New> = pages
+            .iter()
+            .flat_map(|page| replies(page, post, me, zone))
+            .collect();
+        if read.is_empty() && pages.iter().any(|p| p.contains("data-comment-id=")) {
+            crate::log::error("school", "Stuudium: replies are shown differently now");
+        }
+        found.extend(read);
+    }
+    found
 }
 
 /// The unread and the latest messages. Listing them does not mark them read.
@@ -716,6 +929,19 @@ async fn messages(
         let updates = body["updates"].as_array().into_iter().flatten().take(100);
         found.extend(updates.filter_map(|u| message(u, zone)));
     }
+    let name = |end: &str| config["user"][format!("name_{end}")].as_str();
+    let me = Me {
+        guid: user.into(),
+        name: format!(
+            "{} {}",
+            name("first").unwrap_or_default(),
+            name("last").unwrap_or_default()
+        )
+        .trim()
+        .into(),
+    };
+    let replies = all_replies(session, api, &found, &me, zone).await;
+    found.extend(replies);
     Ok(found)
 }
 
@@ -733,7 +959,16 @@ async fn stuudium(db: &Db, host: &str) -> std::result::Result<(), String> {
         let home = session.get("/", false).await?;
         let id = student(&home).ok_or("no student found: is the cookie still good?")?;
         let page = session.get(&format!("/grades/student/{id}"), false).await?;
-        keep(db, "stuudium", &grades(&page))?;
+        let marks = grades(&page);
+        keep(db, "stuudium", &marks)?;
+        let (settings, today): (Settings, String) = {
+            let conn = db.lock();
+            (get_section(&conn), calendar::now(&conn).date().to_string())
+        };
+        if settings.homework_tasks {
+            homework_tasks(db, &marks.homework, &today)
+                .map_err(|_| "cannot make tasks of the homework".to_string())?;
+        }
         let zone = calendar::settings(&db.lock())
             .ok()
             .and_then(|s| s.zone.parse().ok())
@@ -841,6 +1076,14 @@ pub fn days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate
         date = next;
     }
     out
+}
+
+/// Why the school page needs you, if it does: only you can sign in again.
+pub fn needs_you(conn: &Connection) -> Option<String> {
+    errors(conn)
+        .get("Stuudium")
+        .filter(|why| *why == SIGNED_OUT)
+        .map(|_| "Stuudium signed Trove out".into())
 }
 
 /// What went wrong the last time, by source.
@@ -1095,6 +1338,16 @@ pub fn summary(conn: &Connection) -> Value {
         "homework": homework, "recent_grades": stuudium.grades.iter().take(10).collect::<Vec<_>>() })
 }
 
+/// Whether this homework has been made a task, whatever became of the task.
+fn is_task(conn: &Connection, work: &Homework) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM school_tasks WHERE subject = ?1 AND due = ?2 AND text = ?3",
+        (&work.subject, &work.due, &work.text),
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 fn show_all(conn: &Connection) -> Value {
     let settings: Settings = get_section(conn);
     let (table, at): (Timetable, _) = cached(conn, "timetable");
@@ -1119,7 +1372,11 @@ fn show_all(conn: &Connection) -> Value {
         "infoleht": sheets,
         "events": events,
         "stuudium": { "fetched": stuudium_at, "grades": stuudium.grades,
-            "homework": stuudium.homework.iter().filter(|h| h.due >= today).collect::<Vec<_>>() },
+            "homework": stuudium.homework.iter().filter(|h| h.due >= today).map(|h| {
+                let mut work = json!(h);
+                work["task"] = json!(is_task(conn, h));
+                work
+            }).collect::<Vec<_>>() },
         "cookie_set": !secret(conn, "stuudium.cookie").is_empty(),
         "renews": cached::<Option<bool>>(conn, "renews").0,
         "errors": errors,
@@ -1232,6 +1489,44 @@ mod tests {
     }
 
     #[test]
+    fn homework_becomes_a_task_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let work = |text: &str, due: &str| Homework {
+            subject: "Maths".into(),
+            due: due.into(),
+            text: text.into(),
+        };
+        let titles = || -> Vec<String> {
+            let conn = db.lock();
+            let mut all = conn.prepare("SELECT title FROM todos ORDER BY id").unwrap();
+            all.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|t| t.unwrap())
+                .collect()
+        };
+        let first = [work("ex 3", "2027-01-11"), work("old", "2026-01-01")];
+        homework_tasks(&db, &first, "2026-12-29").unwrap();
+        homework_tasks(&db, &first, "2026-12-29").unwrap();
+        assert_eq!(titles(), ["Maths: ex 3"]);
+        // Reworded: the same task, renamed.
+        let reworded = [work("ex 3 and 4", "2027-01-11")];
+        homework_tasks(&db, &reworded, "2026-12-29").unwrap();
+        assert_eq!(titles(), ["Maths: ex 3 and 4"]);
+        // Deleted by you: not made again.
+        db.lock().execute("DELETE FROM todos", []).unwrap();
+        homework_tasks(&db, &reworded, "2026-12-29").unwrap();
+        assert!(titles().is_empty());
+        // A second one for the same day is its own.
+        let two = [
+            work("ex 3 and 4", "2027-01-11"),
+            work("essay", "2027-01-11"),
+        ];
+        homework_tasks(&db, &two, "2026-12-29").unwrap();
+        assert_eq!(titles(), ["Maths: essay"]);
+    }
+
+    #[test]
     fn homework_and_grades() {
         let page = r#"<table><tr><th><a href="/subjects/student/1">Keemia</a></th>
             <td class="x lesson_20261214"><span class="lesson_homework"><strong>Kodus <b>11.1.</b></strong> Ex 3</span>
@@ -1246,6 +1541,47 @@ mod tests {
         assert_eq!(found.grades[1].grade, "4");
         assert!(found.grades[1].day.is_empty());
         assert_eq!(found.grades[1].subject, "Muusika");
+    }
+
+    #[test]
+    fn replies_on_a_posts_page() {
+        let post = inbox::New {
+            app: "Stuudium".into(),
+            sender: "Teacher".into(),
+            title: "Trip".into(),
+            text: "Who comes?".into(),
+            key: "stuudium:7".into(),
+            thread: "stuudium:7".into(),
+            seen: true,
+            mine: false,
+            at: Some(1000),
+        };
+        let me = Me {
+            guid: "me-1".into(),
+            name: "Mina Ise".into(),
+        };
+        let page = r#"<div class="post-comments-list">
+            <div class="post-comment" data-comment-id="11">
+              <a data-suhtlus-user-card="u-2/s">Mari Maas</a>
+              <span title="2026-12-20 14:03:11">yesterday</span>
+              <div class="post-comment-content"><p>I do</p></div></div>
+            <div class="post-comment" data-comment-id="12">
+              <a data-suhtlus-user-card="me-1/s">M. Ise</a>
+              <div class="post-comment-content">Me too</div></div>
+          </div>"#;
+        let zone = chrono_tz::Europe::Tallinn;
+        let wrapped = serde_json::json!({ "data": { "comments-html": page } }).to_string();
+        let found = replies(&page_html(wrapped), &post, &me, zone);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[0].sender.as_str(), found[0].mine),
+            ("Mari Maas", false)
+        );
+        assert_eq!(found[0].text, "I do");
+        assert_eq!(found[0].key, "stuudium:7:11");
+        assert_eq!(found[0].at, Some(1_797_768_180));
+        assert!(found[1].mine);
+        assert_eq!(found[1].at, Some(1002));
     }
 
     #[test]

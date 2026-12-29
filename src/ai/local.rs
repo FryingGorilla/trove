@@ -49,7 +49,8 @@ impl Host {
     }
 }
 
-/// `ai.json` in the data directory, written by Settings or `deploy/pair.sh`.
+/// `ai.json` in the data directory, written by Settings and by accepting a
+/// pairing request.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Config {

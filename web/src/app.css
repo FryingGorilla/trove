@@ -28,6 +28,7 @@ html { scrollbar-gutter: stable; }
 :root[data-theme='light'] { color-scheme: light; }
 :root[data-theme='dark'] { color-scheme: dark; }
 * { box-sizing: border-box; }
+@font-face { font-family: 'Trove Symbols'; src: url('./fonts/symbols.woff2') format('woff2'); font-display: block; }
 body { min-height: 100dvh; margin: 0; background: var(--bg); color: var(--fg); }
 main { max-width: 42rem; margin: 0 auto; padding: 1.1rem 0.9rem calc(var(--nav) + 2.5rem); animation: appear 0.12s ease-out; }
 @keyframes appear { from { opacity: 0.4; } }
@@ -118,6 +119,10 @@ nav.menu a, .more-button { flex: 1 1 0; min-width: 0; max-width: 9rem; display: 
 .more-button { height: auto; border: 0; border-radius: 0; }
 nav.menu a[aria-current], .more-button.current { color: var(--accent); font-weight: 600; }
 .shade { position: fixed; inset: 0; z-index: 7; background: rgb(0 0 0 / 0.35); }
+/* A dot on a place where something waits for you. */
+nav.menu a, .more-button { position: relative; }
+nav.menu [data-dot]::after { content: ''; position: absolute; top: 0.4rem; left: calc(50% + 0.55rem); width: 8px; height: 8px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 0 2px var(--surface); }
+.why-dot { margin: -0.25rem 0 1rem; color: var(--warn); }
 @media (max-width: 51.99rem) {
   nav.menu a.extra { display: none; }
   /* Opened: the other places in a grid above the bar. */
@@ -132,6 +137,8 @@ nav.menu a[aria-current], .more-button.current { color: var(--accent); font-weig
   nav.menu { inset: 0 auto 0 0; width: 12rem; flex-direction: column; justify-content: flex-start; gap: 1px; padding: 0.75rem 0.6rem; border-top: 0; border-right: 1px solid var(--line); overflow-y: auto; }
   nav.menu a { flex: none; max-width: none; flex-direction: row; justify-content: flex-start; gap: 0.75rem; padding: 0.5rem 0.75rem; border-radius: var(--radius); font-size: 0.95rem; }
   nav.menu a.apart { margin-top: 0.9rem; }
+  /* At the end of the line, not over the icon. */
+  nav.menu a[data-dot]::after { position: static; margin-left: auto; box-shadow: none; }
   nav.menu a[aria-current] { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .more-button, .shade { display: none; }
   /* Every page starts where the widest one does: nothing jumps sideways

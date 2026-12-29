@@ -1,0 +1,110 @@
+//! What waits for you, by the page where you deal with it. The menu puts a dot
+//! on those pages. Only what needs you to do something counts: not news, not
+//! what is merely unread.
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use rusqlite::Connection;
+use serde_json::{Map, Value, json};
+
+use crate::error::Result;
+use crate::prefs::secret;
+use crate::store::Db;
+use crate::{inbox, pair, school};
+
+fn count(n: usize, one: &str, many: &str) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        _ => Some(format!("{n} {many}")),
+    }
+}
+
+/// Why each page needs you, for the pages that do.
+fn found(conn: &Connection) -> Result<Map<String, Value>> {
+    let approvals: i64 = conn.query_row("SELECT count(*) FROM ai_pending", [], |r| r.get(0))?;
+    let mut home: Vec<String> = count(
+        approvals as usize,
+        "change waits for your approval",
+        "changes wait for your approval",
+    )
+    .into_iter()
+    .collect();
+    for computer in pair::waiting(conn)? {
+        home.push(format!(
+            "{} asks to be paired",
+            computer["name"].as_str().unwrap_or("A computer")
+        ));
+    }
+
+    // Something important that you have read no longer asks for you.
+    let chats = inbox::needs_you(conn)?
+        .iter()
+        .filter(|t| t["label"] == "reply" || t["unseen"].as_i64() > Some(0))
+        .count();
+    let mut messages: Vec<String> =
+        count(chats, "conversation needs you", "conversations need you")
+            .into_iter()
+            .collect();
+    let lapsed = secret(conn, "bridges.problem");
+    if !lapsed.is_empty() {
+        messages.push(lapsed);
+    }
+
+    let school: Vec<String> = school::needs_you(conn).into_iter().collect();
+
+    let mut settings = Vec::new();
+    let backup: Value = serde_json::from_str(&secret(conn, "backup.status")).unwrap_or_default();
+    if backup["state"] == "failed" {
+        settings.push("The offsite backup failed".to_string());
+    }
+    if !secret(conn, "google.problem").is_empty() {
+        settings.push("Google Calendar keeps failing to sync".to_string());
+    }
+
+    let mut pages = Map::new();
+    for (page, why) in [
+        ("home", home),
+        ("inbox", messages),
+        ("school", school),
+        ("settings", settings),
+    ] {
+        if !why.is_empty() {
+            pages.insert(page.into(), json!(why));
+        }
+    }
+    Ok(pages)
+}
+
+async fn show(State(db): State<Db>) -> Result<Json<Value>> {
+    Ok(Json(Value::Object(found(&db.lock())?)))
+}
+
+pub fn routes() -> Router<Db> {
+    Router::new().route("/api/attention", get(show))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefs::keep_secret;
+
+    #[test]
+    fn a_dot_only_where_something_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let conn = db.lock();
+        assert!(found(&conn).unwrap().is_empty());
+        let status = json!({ "state": "failed" }).to_string();
+        keep_secret(&conn, "backup.status", &status).unwrap();
+        conn.execute(
+            "INSERT INTO pair_requests (at, name, url, token, mac)
+             VALUES (unixepoch(), 'pc', 'http://100.64.0.1', 't', '')",
+            [],
+        )
+        .unwrap();
+        let pages = found(&conn).unwrap();
+        assert_eq!(pages.keys().collect::<Vec<_>>(), ["home", "settings"]);
+        assert_eq!(pages["home"][0], "pc asks to be paired");
+    }
+}

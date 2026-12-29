@@ -30,12 +30,6 @@ if [ -n "$home" ]; then
 fi
 
 sh ai.sh || echo "Claude and Codex were not installed; chat will say so." >&2
-# Written by pair.sh on the PC: where the local models are.
-# Used once, so that running setup again keeps what you changed in Settings.
-if [ -f ../trove-ai.json ]; then
-	install -m 600 -o trove-app -g trove-app ../trove-ai.json /var/lib/trove/ai.json
-	rm ../trove-ai.json
-fi
 
 as_app() { su -s /bin/sh trove-app -c "exec /usr/local/bin/trove $1 --data /var/lib/trove"; }
 if ! as_app has-account 2>/dev/null; then

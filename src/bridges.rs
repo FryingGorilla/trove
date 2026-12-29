@@ -2,10 +2,10 @@
 //! that deploy/bridges.sh sets up beside a small Matrix server. Trove reads them
 //! there into the inbox and signs you in to each. It never sends a message or
 //! marks one as read.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path as Segments, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -122,6 +122,28 @@ fn describe(kind: &str, content: &Value) -> (String, String) {
         "m.location" => (with("Location", body), String::new()),
         _ => (body.chars().take(4000).collect(), String::new()),
     }
+}
+
+/// The networks that need you to sign in again. `signed` holds the ones you
+/// were signed in to, so one you never set up is not complained about.
+fn lapsed(found: &[Value], signed: &mut BTreeSet<String>) -> String {
+    let mut wrong = Vec::new();
+    // A bridge that does not answer says nothing either way.
+    for bridge in found.iter().filter(|b| b.get("error").is_none()) {
+        let id = bridge["id"].as_str().unwrap_or_default();
+        let name = bridge["name"].as_str().unwrap_or(id);
+        let logins = bridge["logins"].as_array();
+        let logins = logins.map(Vec::as_slice).unwrap_or_default();
+        if let Some(login) = logins.iter().find(|l| l["problem"] != "") {
+            let problem = login["problem"].as_str().unwrap_or("signed out");
+            wrong.push(format!("{name}: {problem}"));
+        } else if !logins.is_empty() {
+            signed.insert(id.into());
+        } else if signed.contains(id) {
+            wrong.push(format!("{name} signed you out"));
+        }
+    }
+    wrong.join(", ")
 }
 
 fn person(conn: &Connection, user: &str) -> String {
@@ -381,7 +403,13 @@ impl Bridges {
     /// Keeps the inbox up with the chats. It never returns.
     pub async fn run(self) {
         let mut last = String::new();
+        // Not at once: a bridge that has just started is not connected yet.
+        let mut look = Instant::now() + Duration::from_secs(120);
         loop {
+            if Instant::now() >= look {
+                self.state().await;
+                look = Instant::now() + Duration::from_secs(300);
+            }
             let Some(config) = self.config() else {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 continue;
@@ -471,7 +499,18 @@ impl Bridges {
             }
             found.push(shown);
         }
+        self.note(&found);
         json!({ "setup": true, "bridges": found })
+    }
+
+    /// Keeps what the inbox's dot says about signing in again.
+    fn note(&self, found: &[Value]) {
+        let conn = self.db.lock();
+        let mut signed: BTreeSet<String> =
+            serde_json::from_str(&secret(&conn, "bridges.signed")).unwrap_or_default();
+        let problem = lapsed(found, &mut signed);
+        let _ = keep_secret(&conn, "bridges.signed", &json!(signed).to_string());
+        let _ = keep_secret(&conn, "bridges.problem", &problem);
     }
 }
 
@@ -566,6 +605,13 @@ async fn sign_out(bridges: &Bridges, id: &str, login: &str) -> Result<StatusCode
         .bridge(&config, &bridge, Method::POST, &path, Some(&json!({})))
         .await
         .map_err(Error::Bad)?;
+    // You asked for it: nothing to remind you of.
+    let conn = bridges.db.lock();
+    let mut signed: BTreeSet<String> =
+        serde_json::from_str(&secret(&conn, "bridges.signed")).unwrap_or_default();
+    signed.remove(id);
+    keep_secret(&conn, "bridges.signed", &json!(signed).to_string())?;
+    keep_secret(&conn, "bridges.problem", "")?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -723,6 +769,23 @@ pub fn routes(bridges: &Bridges) -> Router<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_network_you_were_in_can_sign_you_out() {
+        let mut signed = BTreeSet::new();
+        let seen =
+            |logins: Value| vec![json!({ "id": "discord", "name": "Discord", "logins": logins })];
+        assert_eq!(lapsed(&seen(json!([])), &mut signed), "");
+        assert_eq!(lapsed(&seen(json!([{ "problem": "" }])), &mut signed), "");
+        assert_eq!(
+            lapsed(&seen(json!([])), &mut signed),
+            "Discord signed you out"
+        );
+        let down = seen(json!([{ "problem": "not connected" }]));
+        assert_eq!(lapsed(&down, &mut signed), "Discord: not connected");
+        let silent = vec![json!({ "id": "discord", "error": "no answer", "logins": [] })];
+        assert_eq!(lapsed(&silent, &mut signed), "");
+    }
 
     fn database() -> (tempfile::TempDir, Db) {
         let dir = tempfile::tempdir().unwrap();

@@ -425,6 +425,54 @@ async fn saved_hosts() {
 }
 
 #[tokio::test]
+async fn pairing_waits_for_your_yes() {
+    let s = server();
+    let none = [("cookie", "")];
+    let ask =
+        r#"{"name":"pc","url":"http://100.64.0.9:10533","token":"0123456789abcdef","mac":""}"#;
+    // Asking needs no sign-in; looking and answering do.
+    s.send("POST", "/api/pair", ask, 200, &none).await;
+    s.send("GET", "/api/pair", "", 401, &none).await;
+    s.send("POST", "/api/pair/1", r#"{"accept":true}"#, 401, &none)
+        .await;
+    let elsewhere = [("cookie", ""), ("sec-fetch-site", "cross-site")];
+    s.send("POST", "/api/pair", ask, 403, &elsewhere).await;
+    let waiting = s.get("/api/pair").await;
+    assert_eq!(waiting[0]["replaces"], false);
+    assert!(waiting[0].get("token").is_none());
+    // Nothing is paired until you say so.
+    assert_eq!(s.get("/api/ai/hosts").await.as_array().unwrap().len(), 0);
+    let id = waiting[0]["id"].as_i64().unwrap();
+    s.call(
+        "POST",
+        &format!("/api/pair/{id}"),
+        r#"{"accept":true}"#,
+        204,
+    )
+    .await;
+    assert_eq!(s.get("/api/ai/hosts").await[0]["name"], "pc");
+    assert_eq!(s.get("/api/pair").await, json!([]));
+    let again = s.send("POST", "/api/pair", ask, 200, &none).await;
+    assert!(again.contains("true"), "{again}");
+    // A dismissed asking changes nothing.
+    let other = ask.replace("100.64.0.9", "100.64.0.10");
+    s.send("POST", "/api/pair", &other, 200, &none).await;
+    assert_eq!(s.get("/api/pair").await[0]["replaces"], true);
+    let id = s.get("/api/pair").await[0]["id"].as_i64().unwrap();
+    s.call(
+        "POST",
+        &format!("/api/pair/{id}"),
+        r#"{"accept":false}"#,
+        204,
+    )
+    .await;
+    assert_eq!(
+        s.get("/api/ai/hosts").await[0]["url"],
+        "http://100.64.0.9:10533"
+    );
+}
+
+#[tokio::test]
 async fn status() {
     let s = server();
     assert!(

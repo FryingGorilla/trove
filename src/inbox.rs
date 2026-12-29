@@ -122,6 +122,9 @@ pub struct New {
     /// Read already where it came from.
     #[serde(default)]
     pub seen: bool,
+    /// Written by you.
+    #[serde(default)]
+    pub mine: bool,
     /// Seconds since 1970; now if not said.
     #[serde(default)]
     pub at: Option<i64>,
@@ -165,8 +168,8 @@ pub fn add(db: &Db, messages: Vec<New>) -> Result<usize> {
             cut(&m.key, 200)
         };
         added += conn.execute(
-            "INSERT OR IGNORE INTO inbox (app, sender, title, text, at, key, thread, seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR IGNORE INTO inbox (app, sender, title, text, at, key, thread, seen, mine)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             (
                 app,
                 sender,
@@ -175,7 +178,8 @@ pub fn add(db: &Db, messages: Vec<New>) -> Result<usize> {
                 at,
                 &key,
                 cut(&m.thread, 200),
-                m.seen,
+                m.seen || m.mine,
+                m.mine,
             ),
         )?;
         if m.seen {
@@ -426,6 +430,7 @@ async fn read_mail(mail: &Mail) -> std::result::Result<Vec<New>, String> {
                 at: parsed.date().map(|d| d.to_timestamp()),
                 thread: String::new(),
                 seen: false,
+                mine: false,
             });
         }
     }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -180,6 +180,8 @@ pub async fn require(State(db): State<Db>, request: Request, next: Next) -> Resp
         }
     } else if path.starts_with("/api/")
         && path != "/api/login"
+        // A computer asking to be paired: it only leaves a note for you.
+        && !(path == "/api/pair" && request.method() == Method::POST)
         && !signed_in(&db, headers)
         && !known_device(&db, headers)
     {

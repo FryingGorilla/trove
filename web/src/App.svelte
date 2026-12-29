@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import { Bot, CalendarDays, CircleCheck, Ellipsis, Flame, Folder, GraduationCap, House, Inbox as InboxIcon, Newspaper, NotebookPen, Settings as Cog, SquareTerminal } from '@lucide/svelte';
   import { api, session, setSignedIn, status } from './lib/api.svelte.js';
-  import { prefetch } from './lib/cache.svelte.js';
+  import { cache, loadAttention, prefetch } from './lib/cache.svelte.js';
   import { iso } from './lib/dates.js';
   import Calendar from './views/Calendar.svelte';
   import Chat from './views/Chat.svelte';
@@ -61,6 +61,20 @@
     if (session.signedIn) untrack(prefetch);
   });
 
+  // The dots: looked at on every page change, and now and then while in view.
+  $effect(() => {
+    if (!session.signedIn) return;
+    tab;
+    refresh;
+    untrack(loadAttention);
+    const timer = setInterval(() => document.visibilityState === 'visible' && loadAttention(), 30000);
+    return () => clearInterval(timer);
+  });
+
+  const waiting = $derived(cache.attention);
+  // On the phone the pages behind "More" share its dot.
+  const behind = $derived(Object.keys(waiting).some((name) => !tabs[name]?.bar));
+
   function wake() {
     if (document.visibilityState !== 'visible') return;
     today = iso(new Date());
@@ -79,17 +93,27 @@
       <p class="error" role="alert">{status.error}</p>
     {/if}
     {#if !['home', 'chat', 'terminal'].includes(tab)}<h1>{tabs[tab].label}</h1>{/if}
+    <!-- What the dot is about, where the page does not say it itself. -->
+    {#if ['inbox', 'settings'].includes(tab) && waiting[tab]}<p class="why-dot">{waiting[tab].join(' · ')}</p>{/if}
     <View {today} {refresh} />
   </main>
 
   <nav class={['menu', { more }]}>
     {#each Object.entries(tabs) as [name, { icon: Icon, label, bar, apart }] (name)}
-      <a href="#{name}" class={{ extra: !bar, apart }} aria-current={tab === name ? 'page' : undefined} onclick={() => (more = false)}>
+      <a
+        href="#{name}"
+        class={{ extra: !bar, apart }}
+        data-dot={waiting[name] ? '' : undefined}
+        title={waiting[name]?.join('\n')}
+        aria-label={waiting[name] ? `${label}, needs you` : undefined}
+        aria-current={tab === name ? 'page' : undefined}
+        onclick={() => (more = false)}
+      >
         <Icon size={21} />
         <span>{label}</span>
       </a>
     {/each}
-    <button class={['ghost', 'more-button', { current: !tabs[tab].bar }]} aria-expanded={more} onclick={() => (more = !more)}>
+    <button class={['ghost', 'more-button', { current: !tabs[tab].bar }]} data-dot={behind ? '' : undefined} aria-expanded={more} onclick={() => (more = !more)}>
       <Ellipsis size={21} />
       <span>{tabs[tab].bar ? 'More' : tabs[tab].label}</span>
     </button>

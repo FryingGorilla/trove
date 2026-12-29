@@ -162,7 +162,7 @@
 </div>
 
 {#if problem}<p class="error" role="alert">{problem}</p>{/if}
-{#each Object.entries(school?.errors ?? {}) as [source, why] (source)}<p class="error">{source}: {why}</p>{/each}
+{#each Object.entries(school?.errors ?? {}) as [source, why] (source)}<p class="error">{why.startsWith(source) ? why : `${source}: ${why}`}</p>{/each}
 
 {#if nextOff && settings?.class}
   <p class="muted icon"><CalendarOff size={15} />{nextOff.from <= today ? `No school: ${nextOff.name} until ${short(nextOff.to)}` : `${nextOff.name} from ${short(nextOff.from)}`}</p>
@@ -203,6 +203,7 @@
       {/each}
     </div>
     <label class="inline"><input type="checkbox" checked={settings.in_calendar} onchange={(e) => change({ in_calendar: e.currentTarget.checked })} />Show lessons in the calendar and plan around them</label>
+    <label class="inline"><input type="checkbox" checked={settings.homework_tasks} onchange={(e) => change({ homework_tasks: e.currentTarget.checked })} />Make a task of new Stuudium homework</label>
     {#if settings.hidden.length}
       <details>
         <summary class="muted">{settings.hidden.length} hidden groups</summary>
@@ -271,7 +272,7 @@
       {#each school.stuudium.homework as work, i (i)}
         <li class="line">
           <span class="text"><strong>{work.subject}</strong> <span class="muted">· {format(work.due, { weekday: 'short', day: 'numeric', month: 'short' })}</span><br />{work.text}</span>
-          {#if added.includes(i)}<span class="badge good"><Check size={13} />task</span>
+          {#if work.task || added.includes(i)}<span class="badge good"><Check size={13} />task</span>
           {:else}<button class="ghost square" onclick={() => addTask(work, i)} aria-label="Add as a task" title="Add as a task"><ListPlus size={17} /></button>{/if}
         </li>
       {:else}

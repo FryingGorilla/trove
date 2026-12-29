@@ -6,7 +6,7 @@ mod login;
 mod permit;
 mod tools;
 mod write;
-pub(crate) use local::Local;
+pub(crate) use local::{Host, Local};
 pub(crate) use tools::download;
 
 use std::future::Future;

@@ -73,6 +73,21 @@ export function connect() {
   };
 }
 
+// The WebGL renderer draws the arrows and boxes of a prompt to the full height
+// of a line. Without WebGL, xterm's own page elements do.
+async function draw(screen) {
+  try {
+    const { WebglAddon } = await import('@xterm/addon-webgl');
+    const webgl = new WebglAddon();
+    webgl.onContextLoss(() => webgl.dispose());
+    screen.loadAddon(webgl);
+  } catch {}
+  // Fetched only now; what was drawn before it arrived is drawn again.
+  await document.fonts.load('13px "Trove Symbols"', '\ue0b0').catch(() => {});
+  screen.clearTextureAtlas();
+  screen.refresh(0, screen.rows - 1);
+}
+
 // Puts the terminal into `box`. Returns how to take it out again.
 export function show(box) {
   const first = !screen;
@@ -80,7 +95,9 @@ export function show(box) {
     screen = new Terminal({
       cursorBlink: true,
       fontSize: 13,
-      fontFamily: 'ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace',
+      // Icons in shell prompts come from the last but one: browsers do not look
+      // for them in the fonts you have installed.
+      fontFamily: 'ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", "Trove Symbols", monospace',
       theme: { background: '#111111', foreground: '#ededed' },
     });
     fit = new FitAddon();
@@ -91,7 +108,10 @@ export function show(box) {
     host.style.height = '100%';
   }
   box.append(host);
-  if (first) screen.open(host);
+  if (first) {
+    screen.open(host);
+    draw(screen);
+  }
   // Also runs when the phone keyboard opens or the window changes.
   const watch = new ResizeObserver(() => fit.fit());
   watch.observe(box);

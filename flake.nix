@@ -48,7 +48,7 @@
                 ./web/vite.config.js ./web/svelte.config.js ./web/src ./web/public
               ];
             };
-            npmDepsHash = "sha256-MmiI5JEbKvSlCGxIsGSNvTN6OhJsW/BRaZHqUCnMq0Q=";
+            npmDepsHash = "sha256-6rvPruIooRxno9CXWegKQXXMzmOwroFmCBOcwByFoug=";
             installPhase = "cp -r dist $out";
           };
 
