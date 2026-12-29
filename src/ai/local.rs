@@ -232,19 +232,23 @@ impl Local {
                 return Ok(true);
             }
         }
-        Err("The PC did not wake. It must be asleep, not switched off.".into())
+        Err("The PC did not wake, or its model server did not start.".into())
     }
 
-    /// Wakes the paired PC, for something other than a chat.
-    pub async fn wake_pc(&self) -> Result<(), String> {
-        let pc = self
-            .hosts()
-            .into_iter()
-            .find(|h| !h.mac.is_empty())
-            .ok_or("no PC to wake: add one under Settings, Planner & AI")?;
-        // Nobody listens to the progress.
-        let (sink, _) = tokio::sync::mpsc::channel(1);
-        self.wake(&pc, &sink).await.map(drop)
+    /// The paired PC: the one that can be woken.
+    pub fn paired(&self) -> Option<Host> {
+        self.hosts().into_iter().find(|h| !h.mac.is_empty())
+    }
+
+    /// Tells the PC's agent that we woke it, so that it may put it back to sleep.
+    /// After a start from off it can take a moment to come up.
+    pub async fn woke(&self, pc: &Host) {
+        for _ in 0..10 {
+            if self.ask_models(pc, true).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
 
     pub async fn chat(&self, turn: &Turn<'_>) -> Result<(), String> {

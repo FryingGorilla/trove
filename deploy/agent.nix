@@ -1,10 +1,16 @@
 # The PC side of the chat: lets the Trove server use this PC's model server, and
-# only over Tailscale. See README.md.
+# only over Tailscale. It starts at boot, before anyone logs in, so that a chat
+# can use a PC that was switched off. See README.md.
 self:
 { config, lib, pkgs, ... }:
 let cfg = config.services.trove-agent; in {
   options.services.trove-agent = {
     enable = lib.mkEnableOption "the Trove agent";
+    user = lib.mkOption {
+      type = lib.types.str;
+      example = "alice";
+      description = "The account it runs as. That account's user services start at boot.";
+    };
     upstream = lib.mkOption {
       type = lib.types.str;
       example = "http://127.0.0.1:11434";
@@ -13,12 +19,26 @@ let cfg = config.services.trove-agent; in {
   };
   config = lib.mkIf cfg.enable {
     networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 10533 ];
+
+    # Its service manager then starts at boot rather than at login.
+    users.users.${cfg.user}.linger = true;
+    # Holding off sleep and suspending are only free to someone who is logged in.
+    security.polkit.enable = true;
+    security.polkit.extraConfig = ''
+      polkit.addRule(function(action, subject) {
+        if (subject.user == ${builtins.toJSON cfg.user} &&
+            (action.id == "org.freedesktop.login1.inhibit-block-sleep" ||
+             action.id == "org.freedesktop.login1.suspend")) {
+          return polkit.Result.YES;
+        }
+      });
+    '';
+
     systemd.user.services.trove-agent = {
       description = "Trove agent";
-      # It watches for input on the desktop before putting the PC back to sleep.
-      wantedBy = [ "graphical-session.target" ];
-      after = [ "graphical-session.target" ];
-      partOf = [ "graphical-session.target" ];
+      wantedBy = [ "default.target" ];
+      # Every account's service manager sees this unit, the login screen's too.
+      unitConfig.ConditionUser = cfg.user;
       path = [ pkgs.bash pkgs.coreutils pkgs.swayidle config.systemd.package ];
       serviceConfig = {
         ExecStart = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/trove agent"

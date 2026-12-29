@@ -66,6 +66,8 @@ configuration:
     inputs.trove.nixosModules.agent
     {
       services.trove-agent.enable = true;
+      # The account it runs as.
+      services.trove-agent.user = "you";
       # Your model server's address: llama.cpp, Ollama, LM Studio…
       services.trove-agent.upstream = "http://127.0.0.1:11434";
     }
@@ -73,12 +75,29 @@ configuration:
 and after rebuilding, run `deploy/pair.sh` on the PC and press "Pair" on Trove's
 Home page. Nothing is needed on the server.
 
+The agent starts at boot, before anyone logs in, so your model server must too: a
+system service (NixOS's `services.ollama` is one), or a user service of that
+account that `default.target` wants. To do this the module makes the account
+linger, so all its user services start at boot, and lets it suspend the PC and
+hold off sleep without a password.
+
 Other computers with models can be added under Settings > Planner & AI, with or
 without the agent.
 
-Sending to a local model wakes the PC if it is asleep. The agent keeps it awake
-only while it answers. A PC that was woken this way suspends again after ten idle
-minutes, unless somebody has touched it. Waking works from sleep, not from off.
+Sending to a local model wakes the PC if it is asleep or off. The agent keeps it
+awake only while it answers. A PC that was woken this way suspends again after ten
+idle minutes, unless somebody has touched it or logged in.
+
+For waking to work, set this in the PC's BIOS (names differ between boards; on
+ASUS they are under Advanced > APM Configuration):
+
+- **Power On By PCI-E** (or "Wake on LAN"): enabled
+- **ErP Ready**: disabled
+
+Wake-on-LAN must also be on for the network port in the operating system.
+
+With these set, it also starts a PC that is switched off. Models and the terminal
+work while it is still at its login screen.
 
 Each message can attach text files and, for models that see them, images. You
 choose a thinking level, and what the model may do: reach the internet, read your

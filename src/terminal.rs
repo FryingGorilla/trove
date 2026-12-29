@@ -2,6 +2,7 @@
 //! key that only Trove holds, so a machine lets it in only once you add that key.
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as Url, Query, State};
@@ -13,10 +14,13 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::ai::Local;
 use crate::error::{Error, Result, changed, created};
 use crate::store::{Db, Module};
+use crate::wake;
 
 pub const MODULE: Module = Module {
     name: "terminal",
@@ -106,10 +110,50 @@ async fn say(socket: &mut WebSocket, line: &str) {
     let _ = socket.send(Message::binary(line)).await;
 }
 
+/// Whether SSH on `address` takes a connection.
+async fn answers(address: &str) -> bool {
+    let connect = TcpStream::connect((address, 22));
+    matches!(timeout(Duration::from_secs(2), connect).await, Ok(Ok(_)))
+}
+
+/// Wakes the paired PC unless it is up. What counts is SSH answering: a terminal
+/// needs nothing else, and must not depend on the model server.
+async fn wake_up(
+    socket: &mut WebSocket,
+    dir: &Path,
+    address: &str,
+) -> std::result::Result<(), String> {
+    if answers(address).await {
+        return Ok(());
+    }
+    let local = Local::new(dir);
+    let pc = local
+        .paired()
+        .ok_or("no PC to wake: add one under Settings, Planner & AI")?;
+    let mac = wake::parse_mac(&pc.mac).ok_or("the PC's MAC address is not valid")?;
+    let _ = socket.send(Message::binary("Waking it")).await;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(90) {
+        wake::send(mac).map_err(|_| "could not send the wake signal")?;
+        sleep(Duration::from_secs(3)).await;
+        // A dot per try, so it does not look stuck.
+        let _ = socket.send(Message::binary(".")).await;
+        if answers(address).await {
+            say(socket, "").await;
+            // So that its agent may put it back to sleep later. The shell does
+            // not wait for that.
+            tokio::spawn(async move { local.woke(&pc).await });
+            return Ok(());
+        }
+    }
+    say(socket, "").await;
+    Err(format!("No answer from SSH on {address}."))
+}
+
 async fn session(mut socket: WebSocket, dir: Arc<Path>, host: Host) {
     if host.wake {
         say(&mut socket, "Checking the PC...").await;
-        if let Err(why) = Local::new(&dir).wake_pc().await {
+        if let Err(why) = wake_up(&mut socket, &dir, &host.address).await {
             say(&mut socket, &why).await;
             return;
         }

@@ -1,8 +1,11 @@
 //! `trove agent` runs on the PC. It lets the server use the PC's model server,
 //! keeps the PC awake only while it answers, and puts it back to sleep if it was
-//! woken just for that and nobody touched it.
+//! woken just for that and nobody touched it. It starts at boot, so all of this
+//! works before anyone has logged in.
+use std::ffi::{OsStr, OsString};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -20,8 +23,16 @@ use tokio_stream::StreamExt;
 
 /// How long a PC woken for a chat stays up after the last reply.
 const IDLE: Duration = Duration::from_secs(10 * 60);
-/// A wake signal only counts as ours if the PC resumed this recently.
+/// A wake signal only counts as ours if the PC resumed or booted this recently.
 const JUST_WOKE: Duration = Duration::from_secs(3 * 60);
+
+/// How we learn that somebody has come to a PC that we woke.
+enum Watcher {
+    /// Someone is logged in to the desktop: swayidle reports their input.
+    Input(Child),
+    /// Nobody is yet: logging in is the sign.
+    Login,
+}
 
 #[derive(Default)]
 struct Power {
@@ -32,8 +43,8 @@ struct Power {
     resumed: Option<Instant>,
     /// Both clocks at the last look, to notice a resume.
     clock: Option<(f64, Instant)>,
-    /// Set when we woke the PC: watches for someone using it.
-    watcher: Option<Child>,
+    /// Set when we woke the PC.
+    watcher: Option<Watcher>,
 }
 
 #[derive(Clone)]
@@ -42,6 +53,8 @@ struct Agent {
     upstream: Arc<str>,
     http: reqwest::Client,
     power: Arc<Mutex<Power>>,
+    /// The user's runtime directory, where the desktop puts its socket.
+    runtime: Arc<Path>,
     /// Created when a person touches a PC that we woke.
     touched: Arc<PathBuf>,
 }
@@ -60,9 +73,29 @@ fn ssh_in_use() -> bool {
     })
 }
 
-fn helper(program: &str, args: &[&str]) -> Option<Child> {
+/// Seconds since boot, including any spent asleep.
+fn uptime() -> Option<f64> {
+    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+    text.split_whitespace().next()?.parse().ok()
+}
+
+/// The desktop's Wayland socket, once somebody is logged in. We start before
+/// that, so it is not in our environment.
+fn desktop(runtime: &Path) -> Option<OsString> {
+    std::fs::read_dir(runtime)
+        .ok()?
+        .flatten()
+        .find(|entry| {
+            entry.file_name().to_string_lossy().starts_with("wayland-")
+                && entry.file_type().is_ok_and(|kind| kind.is_socket())
+        })
+        .map(|entry| entry.file_name())
+}
+
+fn helper(program: &str, args: &[&str], env: &[(&str, &OsStr)]) -> Option<Child> {
     Command::new(program)
         .args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .kill_on_drop(true)
@@ -79,10 +112,7 @@ impl Agent {
     /// Notices resumes: the clock behind `Instant` stands still while asleep,
     /// the one behind /proc/uptime does not.
     fn look(&self) {
-        let uptime = std::fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok());
-        let Some(uptime) = uptime else {
+        let Some(uptime) = uptime() else {
             return;
         };
         let now = Instant::now();
@@ -99,16 +129,28 @@ impl Agent {
     /// The server says it has just woken us.
     fn woken(&self) {
         let mut power = self.power();
-        if power.watcher.is_some() || power.resumed.is_none_or(|t| t.elapsed() > JUST_WOKE) {
+        // Woken from sleep, or switched on from off.
+        let fresh = match power.resumed {
+            Some(at) => at.elapsed() <= JUST_WOKE,
+            None => uptime().is_some_and(|s| s <= JUST_WOKE.as_secs_f64()),
+        };
+        if power.watcher.is_some() || !fresh {
             return;
         }
         let _ = std::fs::remove_file(&*self.touched);
-        let touch = format!("touch '{}'", self.touched.display());
-        // Without a watcher we cannot tell, and then we never suspend.
-        power.watcher = helper(
-            "swayidle",
-            &["-w", "timeout", "1", "true", "resume", &touch],
-        );
+        power.watcher = match desktop(&self.runtime) {
+            None => Some(Watcher::Login),
+            Some(display) => {
+                let touch = format!("touch '{}'", self.touched.display());
+                // Without a watcher we cannot tell, and then we never suspend.
+                helper(
+                    "swayidle",
+                    &["-w", "timeout", "1", "true", "resume", &touch],
+                    &[("WAYLAND_DISPLAY", &display)],
+                )
+                .map(Watcher::Input)
+            }
+        };
         power.last_use = Some(Instant::now());
     }
 
@@ -125,6 +167,7 @@ impl Agent {
                     "sleep",
                     "infinity",
                 ],
+                &[],
             );
         }
         Busy(self.clone())
@@ -134,11 +177,15 @@ impl Agent {
     async fn settle(&self) {
         {
             let mut power = self.power();
-            let Some(watcher) = power.watcher.as_mut() else {
-                return;
+            let someone = match power.watcher.as_mut() {
+                None => return,
+                // If swayidle has stopped we can no longer tell: leave it on.
+                Some(Watcher::Input(idle)) => {
+                    !matches!(idle.try_wait(), Ok(None)) || self.touched.exists()
+                }
+                Some(Watcher::Login) => desktop(&self.runtime).is_some(),
             };
-            let watching = matches!(watcher.try_wait(), Ok(None));
-            if !watching || self.touched.exists() {
+            if someone {
                 // Someone is there: it is theirs now.
                 power.watcher = None;
                 return;
@@ -275,12 +322,14 @@ fn token(path: &std::path::Path) -> Result<String, String> {
 
 pub async fn run(addr: SocketAddr, upstream: String, token_file: PathBuf) -> Result<(), String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+    let runtime = PathBuf::from(runtime);
     let agent = Agent {
         token: token(&token_file)?.into(),
         upstream: upstream.into(),
         http: reqwest::Client::new(),
         power: Default::default(),
-        touched: Arc::new(PathBuf::from(runtime).join("trove-agent-touched")),
+        touched: Arc::new(runtime.join("trove-agent-touched")),
+        runtime: runtime.into(),
     };
     tokio::spawn(agent.clone().watch());
     let router = Router::new()
@@ -297,4 +346,34 @@ pub async fn run(addr: SocketAddr, upstream: String, token_file: PathBuf) -> Res
     axum::serve(listener, router)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[tokio::test]
+    async fn woken_for_nobody_it_waits_for_a_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent {
+            token: "".into(),
+            upstream: "".into(),
+            http: reqwest::Client::new(),
+            power: Default::default(),
+            runtime: dir.path().into(),
+            touched: Arc::new(dir.path().join("touched")),
+        };
+        agent.power().resumed = Some(Instant::now());
+        agent.woken();
+        // Just used, so this does not suspend.
+        agent.settle().await;
+        assert!(matches!(agent.power().watcher, Some(Watcher::Login)));
+        // A lock file is not the desktop; its socket is.
+        std::fs::write(dir.path().join("wayland-1.lock"), "").unwrap();
+        assert!(desktop(dir.path()).is_none());
+        let _socket = UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+        agent.settle().await;
+        assert!(agent.power().watcher.is_none());
+    }
 }
