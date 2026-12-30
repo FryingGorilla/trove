@@ -29,6 +29,8 @@ in Nix's sandbox with link-time optimisation (slower, and a different binary).
 
 ### From GitHub
 
+Settings > Server shows the version running and when each update arrived.
+
 Every push and pull request is formatted, linted and tested by GitHub Actions
 (`.github/workflows/ci.yml`). A push to `main` that passes is also built for the
 phone and put on the `release` branch. The phone looks there every two minutes,
@@ -228,7 +230,9 @@ root or services (see the top of the script for the other variables).
 
 **Mail** over IMAP; letters stay unread.
 
-Mail is read, and messages are summed up, from the last seven days. A chat you
+Choose next to "Sum up" how far back to look: a week, two, or a month. Mail,
+Stuudium posts and their replies, and chats are all fetched that far back, and
+all of it is summed up, in several goes if there is much. A chat you
 mark done is left alone until they write again, and a suggestion you have added
 or dismissed is not made again.
 

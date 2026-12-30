@@ -737,9 +737,15 @@ fn message(u: &Value, zone: chrono_tz::Tz) -> Option<inbox::New> {
         None => "user_name",
     };
     let name = |end: &str| text(&u[format!("{who}_{end}").as_str()]);
-    let at = u["content_created_at"]
-        .as_str()
-        .or(u["created_at"].as_str())
+    // A post's entry in the list carries the time of its latest activity as the
+    // content's: the post itself goes by when it was made.
+    let fields = match comment {
+        Some(_) => ["content_created_at", "created_at"],
+        None => ["created_at", "content_created_at"],
+    };
+    let at = fields
+        .iter()
+        .find_map(|field| u[*field].as_str())
         .and_then(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok())
         .and_then(|t| zone.from_local_datetime(&t).earliest());
     Some(inbox::New {
@@ -781,13 +787,14 @@ fn page_html(body: String) -> String {
     }
 }
 
-/// The first time written in full in any attribute of a reply.
+/// When a reply was written: the first time given in full in any attribute, as
+/// in `data-…="readableDateFromDatetime|2026-12-11 13:39:34"`.
 fn written(reply: ElementRef, zone: chrono_tz::Tz) -> Option<i64> {
     let inside = reply.descendants().filter_map(ElementRef::wrap);
     let time = inside
         .flat_map(|e| e.value().attrs().map(|(_, value)| value))
         .find_map(|value| {
-            let value = value.get(..16)?.replace('T', " ");
+            let value = value.rsplit('|').next()?.get(..16)?.replace('T', " ");
             chrono::NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M").ok()
         })?;
     zone.from_local_datetime(&time)
@@ -807,14 +814,19 @@ fn replies(page: &str, post: &inbox::New, me: &Me, zone: chrono_tz::Tz) -> Vec<i
         .enumerate()
     {
         let id = reply.value().attr("data-comment-id").unwrap_or_default();
-        let text = part(reply, ".post-comment-content");
+        // The body alone; around it are the name and the date.
+        let mut text = part(reply, ".comment-body");
+        if text.is_empty() {
+            text = part(reply, ".post-comment-content");
+        }
         if id.is_empty() || text.is_empty() {
             continue;
         }
         let by = reply.select(&author).next();
         let card = by.and_then(|a| a.value().attr("data-suhtlus-user-card"));
         let name = by.map(words).unwrap_or_default();
-        let mine = card.is_some_and(|c| !me.guid.is_empty() && c.split('/').any(|p| p == me.guid))
+        let mine = card
+            .is_some_and(|c| !me.guid.is_empty() && c.split(['/', '|']).any(|p| p == me.guid))
             || (!me.name.is_empty() && name == me.name);
         found.push(inbox::New {
             app: post.app.clone(),
@@ -835,11 +847,39 @@ fn replies(page: &str, post: &inbox::New, me: &Me, zone: chrono_tz::Tz) -> Vec<i
     found
 }
 
-/// How many posts have their replies looked at each time: the unread and the
-/// latest.
-const OPENED: usize = 8;
+/// What kind of answer this is, for the error log, with none of what it says.
+fn shape(body: &str) -> String {
+    match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(map)) => {
+            let fields: Vec<&str> = map.keys().take(20).map(String::as_str).collect();
+            format!("JSON with {}", fields.join(", "))
+        }
+        Ok(_) => "other JSON".into(),
+        Err(_) => format!("{} bytes of HTML", body.len()),
+    }
+}
 
-/// The replies to the newest posts. Opening them so does not mark them read.
+/// Bounds, for a window that reaches far back: pages of the list, posts opened.
+const PAGES: usize = 20;
+const OPENED: usize = 200;
+
+/// The latest that happened to an entry of the list, as "2026-12-15 13:00:46".
+fn activity(update: &Value) -> &str {
+    ["last_activity_at", "last_comment_at", "created_at"]
+        .iter()
+        .filter_map(|field| update[*field].as_str())
+        .max()
+        .unwrap_or_default()
+}
+
+/// Whether the post of an entry has replies to read.
+fn commented(update: &Value) -> bool {
+    let count = &update["comment_count"];
+    count.as_u64().or_else(|| count.as_str()?.parse().ok()) > Some(0)
+        || !update["comment_id"].is_null()
+}
+
+/// The replies to these posts. Opening them so does not mark them read.
 async fn all_replies(
     session: &mut Session,
     api: &str,
@@ -862,11 +902,15 @@ async fn all_replies(
              &status_404_if_not_found=1"
         );
         // A post that will not open is no reason to lose the rest.
-        let Ok(page) = session.get(&url, true).await else {
-            continue;
+        let page = match session.get(&url, true).await {
+            Ok(page) => page,
+            Err(why) => {
+                crate::log::error("school", &format!("Stuudium: a post would not open: {why}"));
+                continue;
+            }
         };
-        let page = page_html(page);
-        let mut pages = vec![page];
+        let answered = shape(&page);
+        let mut pages = vec![page_html(page)];
         // A long thread shows its latest and keeps the rest behind a link.
         let earlier: Option<String> = Html::parse_document(&pages[0])
             .select(&select(
@@ -882,18 +926,24 @@ async fn all_replies(
             .iter()
             .flat_map(|page| replies(page, post, me, zone))
             .collect();
-        if read.is_empty() && pages.iter().any(|p| p.contains("data-comment-id=")) {
-            crate::log::error("school", "Stuudium: replies are shown differently now");
+        // Only posts with replies are opened: none found means read wrongly.
+        if read.is_empty() {
+            crate::log::error(
+                "school",
+                &format!("Stuudium: could not read a post's replies; it answered {answered}"),
+            );
         }
         found.extend(read);
     }
     found
 }
 
-/// The unread and the latest messages. Listing them does not mark them read.
+/// The unread messages, and everything with something new since `since`, the
+/// replies included. Listing them does not mark them read.
 async fn messages(
     session: &mut Session,
     zone: chrono_tz::Tz,
+    since: i64,
 ) -> std::result::Result<Vec<inbox::New>, String> {
     let mut config = Value::Null;
     for attempt in 0..2 {
@@ -916,18 +966,56 @@ async fn messages(
         .filter(|g| g.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         .ok_or("not signed in to Stuudium's messages")?;
     let api = config["api_url"].as_str().unwrap_or("/suhtlus/api/");
+    let since = zone
+        .timestamp_opt(since, 0)
+        .single()
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default();
     let mut found = Vec::new();
-    // Unread first: that list has the new comments as well.
-    for channel in ["a/unread", "a/inbox"] {
-        let body = session
-            .get(
-                &format!("{api}channels/updates/{channel}?v=2020&uid={user}"),
-                true,
-            )
-            .await?;
-        let body: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-        let updates = body["updates"].as_array().into_iter().flatten().take(100);
-        found.extend(updates.filter_map(|u| message(u, zone)));
+    // Posts whose replies are wanted.
+    let mut talked = Vec::new();
+    // Unread first: that list has the new comments as well. The inbox is read
+    // back a page at a time, as its "older" link does.
+    for (channel, pages) in [("a/unread", 1), ("a/inbox", PAGES)] {
+        let mut older = String::new();
+        let mut had = BTreeSet::new();
+        for _ in 0..pages {
+            let body = session
+                .get(
+                    &format!("{api}channels/updates/{channel}?v=2020&uid={user}{older}"),
+                    true,
+                )
+                .await?;
+            let body: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+            let Some(updates) = body["updates"].as_array() else {
+                break;
+            };
+            let mut recent = false;
+            let mut fresh = false;
+            for update in updates {
+                let Some(message) = message(update, zone) else {
+                    continue;
+                };
+                fresh |= had.insert(message.key.clone());
+                let new = activity(update) >= since.as_str();
+                recent |= new;
+                if commented(update) && (new || channel == "a/unread") {
+                    talked.push(message.clone());
+                }
+                found.push(message);
+            }
+            // Nothing recent on a whole page, or the same page again: the end.
+            let Some(last) = updates.last() else { break };
+            if !recent || !fresh || body["has_older"] != true {
+                break;
+            }
+            let before = activity(last).replace(' ', "%20").replace(':', "%3A");
+            let post = last["post_id"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| last["post_id"].to_string());
+            older = format!("&before_post_time={before}&last_seen_post_id={post}");
+        }
     }
     let name = |end: &str| config["user"][format!("name_{end}")].as_str();
     let me = Me {
@@ -940,9 +1028,24 @@ async fn messages(
         .trim()
         .into(),
     };
-    let replies = all_replies(session, api, &found, &me, zone).await;
+    let replies = all_replies(session, api, &talked, &me, zone).await;
     found.extend(replies);
     Ok(found)
+}
+
+/// A post too old to be kept, with replies that are not, stays as their start.
+fn keep_opening_posts(messages: &mut [inbox::New], from: i64) {
+    let answered: BTreeSet<String> = messages
+        .iter()
+        .filter(|m| m.key != m.thread && m.at >= Some(from))
+        .map(|m| m.thread.clone())
+        .collect();
+    for post in messages {
+        if post.key == post.thread && post.at < Some(from) && answered.contains(&post.thread) {
+            // A minute in, so that it is not too old again by the time it is kept.
+            post.at = Some(from + 60);
+        }
+    }
 }
 
 async fn stuudium(db: &Db, host: &str) -> std::result::Result<(), String> {
@@ -973,7 +1076,9 @@ async fn stuudium(db: &Db, host: &str) -> std::result::Result<(), String> {
             .ok()
             .and_then(|s| s.zone.parse().ok())
             .unwrap_or(chrono_tz::Europe::Tallinn);
-        let new = messages(&mut session, zone).await?;
+        let since = chrono::Utc::now().timestamp() - inbox::window(&db.lock());
+        let mut new = messages(&mut session, zone, since).await?;
+        keep_opening_posts(&mut new, inbox::kept_from(&db.lock()));
         inbox::add(db, new).map_err(|_| "cannot keep the messages".to_string())?;
         // As the web calendar asks for it. Much over two months, it answers null.
         let today = calendar::now(&db.lock()).date();
@@ -1563,8 +1668,9 @@ mod tests {
         let page = r#"<div class="post-comments-list">
             <div class="post-comment" data-comment-id="11">
               <a data-suhtlus-user-card="u-2/s">Mari Maas</a>
-              <span title="2026-12-20 14:03:11">yesterday</span>
-              <div class="post-comment-content"><p>I do</p></div></div>
+              <span class="comment-date" data-suhtlus-time-to-render="readableLongDateAndTimeFromDatetime|2026-12-20 14:03:11">2026-12-20 14:03:11</span>
+              <div class="post-comment-content"><h4>Mari Maas</h4>
+                <div class="comment-body"><p>I do</p></div></div></div>
             <div class="post-comment" data-comment-id="12">
               <a data-suhtlus-user-card="me-1/s">M. Ise</a>
               <div class="post-comment-content">Me too</div></div>
@@ -1582,6 +1688,27 @@ mod tests {
         assert_eq!(found[0].at, Some(1_797_768_180));
         assert!(found[1].mine);
         assert_eq!(found[1].at, Some(1002));
+    }
+
+    #[test]
+    fn an_old_post_stays_above_its_new_replies() {
+        let new = |key: &str, at: i64| inbox::New {
+            app: "Stuudium".into(),
+            sender: "T".into(),
+            title: "Trip".into(),
+            text: "x".into(),
+            key: key.into(),
+            thread: "stuudium:7".into(),
+            seen: true,
+            mine: false,
+            at: Some(at),
+        };
+        let mut messages = vec![new("stuudium:7", 10), new("stuudium:7:1", 500)];
+        keep_opening_posts(&mut messages, 100);
+        assert_eq!(messages[0].at, Some(160));
+        let mut alone = vec![new("stuudium:7", 10)];
+        keep_opening_posts(&mut alone, 100);
+        assert_eq!(alone[0].at, Some(10));
     }
 
     #[test]

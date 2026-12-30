@@ -168,12 +168,12 @@ bridge:
   backfill:
     forward_limits:
       initial:
-        dm: 40
-        channel: 20
+        dm: 200
+        channel: 200
         thread: 0
       missed:
-        dm: 200
-        channel: 50
+        dm: 1000
+        channel: 1000
         thread: 0
   encryption:
     allow: false
@@ -197,7 +197,7 @@ double_puppet:
     $domain: as_token:$token
 backfill:
   enabled: true
-  max_initial_messages: 40
+  max_initial_messages: 200
 encryption:
   allow: false
 logging:

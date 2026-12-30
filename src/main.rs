@@ -32,6 +32,7 @@ mod terminal;
 mod today;
 mod todos;
 mod vault;
+mod version;
 mod wake;
 mod weather;
 mod web;
@@ -135,6 +136,7 @@ fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
         .merge(attention::routes())
         .merge(pair::routes(dir))
         .merge(vault::routes(dir))
+        .merge(version::routes())
         .layer(from_fn_with_state(db.clone(), auth::require))
         .with_state(db.clone());
     Ok((web::wrap(router), db, services))
@@ -194,6 +196,7 @@ async fn serve(args: Args) -> Result<(), String> {
             args.data.display()
         );
     }
+    version::note(&db);
     tokio::spawn(monitor::run(db.clone(), args.data.clone()));
     let google = services.google;
     tokio::spawn(notify::Notify::new(&args.data, google.clone()).run(db.clone()));

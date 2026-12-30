@@ -55,6 +55,10 @@
   const unseen = $derived((inbox?.threads ?? []).reduce((n, t) => n + t.unseen, 0));
   const muted = $derived(inbox?.settings?.muted ?? []);
   const digest = $derived(inbox?.digest);
+  // How far back messages are fetched and summed up.
+  const SPANS = [[7, 'Past week'], [14, 'Past 2 weeks'], [31, 'Past month']];
+  const span = $derived(inbox?.settings?.days ?? 7);
+  const spanName = (days) => SPANS.find((s) => s[0] === days)?.[1] ?? `Past ${days} days`;
   const needs = (t) => t.label === 'reply' || t.label === 'important';
   const waiting = $derived((inbox?.threads ?? []).filter((t) => needs(t) && !muted.includes(t.app)));
 
@@ -130,6 +134,9 @@
   <div class="column">
     <div class="row actions">
       <button class="primary" onclick={sumUp} disabled={!!busy || !inbox?.threads?.length}><Sparkles size={16} />{busy === 'digest' ? 'Reading…' : 'Sum up'}</button>
+      <select class="span" aria-label="How far back" value={String(span)} onchange={(e) => setSettings({ days: +e.currentTarget.value })} disabled={!!busy}>
+        {#each SPANS as [days, name] (days)}<option value={String(days)}>{name}</option>{/each}
+      </select>
       {#if inbox?.mail}<button onclick={fetchMail} disabled={!!busy}><RefreshCw size={16} />{busy === 'mail' ? 'Checking…' : 'Check mail'}</button>{/if}
       {#if unseen}<button class="quiet" onclick={markRead}><CheckCheck size={16} />Mark {unseen} read</button>{/if}
     </div>
@@ -157,7 +164,7 @@
 
     {#if digest?.summary || digest?.proposals?.length}
       <details class="card digest" open={Date.now() / 1000 - digest.at < 600 || !!digest.proposals.length}>
-        <summary class="icon"><Sparkles size={16} />Summary <span class="muted">· {ago(digest.at)}</span></summary>
+        <summary class="icon"><Sparkles size={16} />{spanName(digest.days || span)} <span class="muted">· {ago(digest.at)}</span></summary>
         <div class="md">{@html render(digest.summary)}</div>
         {#if digest.proposals?.length}
           <h3>Put in your plan?</h3>
@@ -237,7 +244,7 @@
     <details class="card">
       <summary class="icon"><Sparkles size={16} />Summaries and sources</summary>
       <div class="sheet">
-        <p class="muted">“Sum up” has a model read what is new, say what needs you, and suggest what to plan. A local model keeps your messages at home.</p>
+        <p class="muted">“Sum up” has a model read everything from the time chosen above, say what needs you, and suggest what to plan. A local model keeps your messages at home.</p>
         <ModelPicker value={inbox?.settings?.model} set={(model) => setSettings({ model })} />
         <label class="inline"><input type="checkbox" checked={!!inbox?.settings?.auto} onchange={(e) => setSettings({ auto: e.currentTarget.checked })} />Sort new messages by itself, every ten minutes</label>
         <label class="field">Keep messages for
@@ -269,6 +276,9 @@
 </div>
 
 <style>
+  .span {
+    width: auto;
+  }
   .actions {
     margin-top: 0;
   }

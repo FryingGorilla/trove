@@ -164,6 +164,16 @@ fn person(conn: &Connection, user: &str) -> String {
     })
 }
 
+/// From a page of a room's history, newest first, what was sent since `since`,
+/// oldest first, and whether that reached further back than wanted.
+fn within(page: &[Value], since: i64) -> (Vec<Value>, bool) {
+    let new = |e: &&Value| e["origin_server_ts"].as_i64().unwrap_or_default() / 1000 >= since;
+    let mut found: Vec<Value> = page.iter().filter(new).cloned().collect();
+    let done = found.len() < page.len();
+    found.reverse();
+    (found, done)
+}
+
 /// Puts what a sync brought into the inbox.
 fn absorb(db: &Db, me: &str, sync: &Value) -> rusqlite::Result<()> {
     let conn = db.lock();
@@ -383,7 +393,7 @@ impl Bridges {
             query.extend([("since", since.as_str()), ("timeout", "30000")]);
         }
         let path = ["_matrix", "client", "v3", "sync"];
-        let news = self.matrix(config, Method::GET, &path, &query).await?;
+        let mut news = self.matrix(config, Method::GET, &path, &query).await?;
         // The bridges invite you to your own chats.
         for room in news["rooms"]["invite"].as_object().into_iter().flatten() {
             let path = ["_matrix", "client", "v3", "join", room.0];
@@ -391,6 +401,7 @@ impl Bridges {
                 crate::log::error("bridges", &format!("cannot join a chat: {why}"));
             }
         }
+        self.fill_gaps(config, &mut news).await;
         absorb(&self.db, &config.user, &news).map_err(say)?;
         let next = news["next_batch"]
             .as_str()
@@ -398,6 +409,55 @@ impl Bridges {
         let conn = self.db.lock();
         keep_secret(&conn, "bridges.since", next).map_err(|e| format!("{e:?}"))?;
         keep_secret(&conn, "bridges.for", &config.token).map_err(|e| format!("{e:?}"))
+    }
+
+    /// A sync brings only the last of a busy room. The rest of the inbox's
+    /// window is read back from its history.
+    async fn fill_gaps(&self, config: &Config, news: &mut Value) {
+        let since = chrono::Utc::now().timestamp() - crate::inbox::window(&self.db.lock());
+        let Some(rooms) = news["rooms"]["join"].as_object_mut() else {
+            return;
+        };
+        for (room, data) in rooms {
+            if data["timeline"]["limited"] != true {
+                continue;
+            }
+            let Some(mut from) = data["timeline"]["prev_batch"].as_str().map(String::from) else {
+                continue;
+            };
+            let path = ["_matrix", "client", "v3", "rooms", room, "messages"];
+            let (mut events, mut state) = (Vec::new(), Vec::new());
+            // A bound of five thousand messages a room.
+            for _ in 0..50 {
+                let query = [
+                    ("dir", "b"),
+                    ("from", from.as_str()),
+                    ("limit", "100"),
+                    ("filter", r#"{"lazy_load_members":true}"#),
+                ];
+                let page = match self.matrix(config, Method::GET, &path, &query).await {
+                    Ok(page) => page,
+                    Err(why) => {
+                        crate::log::error("bridges", &format!("cannot read back a chat: {why}"));
+                        break;
+                    }
+                };
+                let chunk = page["chunk"].as_array().cloned().unwrap_or_default();
+                let (mut older, done) = within(&chunk, since);
+                older.append(&mut events);
+                events = older;
+                state.extend(page["state"].as_array().cloned().unwrap_or_default());
+                match page["end"].as_str() {
+                    Some(end) if !done && !chunk.is_empty() => from = end.into(),
+                    _ => break,
+                }
+            }
+            for (part, mut found) in [("timeline", events), ("state", state)] {
+                let had = data[part]["events"].as_array().cloned().unwrap_or_default();
+                found.extend(had);
+                data[part]["events"] = found.into();
+            }
+        }
     }
 
     /// Keeps the inbox up with the chats. It never returns.
@@ -891,5 +951,13 @@ mod tests {
         }
         let url = address("http://127.0.0.1:1/", &["join", "!x/../y:z"]).unwrap();
         assert_eq!(url.path(), "/join/!x%2F..%2Fy:z");
+    }
+
+    #[test]
+    fn history_is_read_back_to_the_window() {
+        let at = |seconds: i64| json!({ "origin_server_ts": seconds * 1000 });
+        let (found, done) = within(&[at(30), at(20), at(10)], 15);
+        assert_eq!((found, done), (vec![at(20), at(30)], true));
+        assert!(!within(&[at(30)], 15).1);
     }
 }

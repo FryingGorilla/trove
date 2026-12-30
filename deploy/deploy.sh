@@ -28,11 +28,23 @@ if [ ! -f "$devenv" ] || [ ! -e "$cache/profile-$key" ]; then
 fi
 mkdir -p "$cache/home" "$cache/cargo"
 
+# What Settings shows as the version: the last commit that changed what goes into
+# the program, and its day. So one that changes only the README or a script
+# gives the same bytes, and the server does not restart for it.
+inputs=(src web Cargo.toml Cargo.lock flake.nix flake.lock)
+version=$(git -C "$repo" log -1 --abbrev=7 --format=%h -- "${inputs[@]}" 2>/dev/null || true)
+if [ -n "$version" ]; then
+  [ -z "$(git -C "$repo" status --porcelain -- "${inputs[@]}")" ] || version+=+
+  version+=" $(git -C "$repo" log -1 --format=%cs -- "${inputs[@]}")"
+else
+  version=unreleased
+fi
+
 # Builds the sources in $1. The same sources and flake.lock give the same bytes,
 # wherever the sources are and whatever is set in your shell or ~/.cargo: the
 # build starts from an empty environment and writes no local paths into the binary.
 build() {
-  env -i HOME="$cache/home" CARGO_HOME="$cache/cargo" \
+  env -i HOME="$cache/home" CARGO_HOME="$cache/cargo" TROVE_VERSION="$version" \
     "$(command -v bash)" --noprofile --norc -s "$devenv" "$1" <<'BUILD'
 set -eo pipefail
 devenv=$1 src=$2

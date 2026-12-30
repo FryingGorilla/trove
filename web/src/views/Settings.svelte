@@ -2,6 +2,7 @@
   import { Download, LogOut, Monitor, Moon, Smartphone, Sun, Upload } from '@lucide/svelte';
   import { api, setSignedIn } from '../lib/api.svelte.js';
   import { setTheme, theme } from '../lib/theme.svelte.js';
+  import About from './About.svelte';
   import Accounts from './Accounts.svelte';
   import Backup from './Backup.svelte';
   import Devices from './Devices.svelte';
@@ -91,6 +92,7 @@
   <section class="card"><Planner {refresh} /></section>
   <section class="card"><Memory {refresh} /></section>
 {:else}
+  <section class="card"><About {refresh} /></section>
   <section class="card"><Vault {refresh} /></section>
   <section class="card"><Backup {refresh} /></section>
   <section class="card"><Status {refresh} /></section>
