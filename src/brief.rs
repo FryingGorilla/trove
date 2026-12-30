@@ -133,6 +133,16 @@ fn encoded(text: &str) -> String {
 /// Pairs of timed events that share some of their time.
 fn overlaps(events: &[Source]) -> Vec<(String, String, String)> {
     let part = |s: &Source, field: &str| s.what[field].as_str().unwrap_or_default().to_string();
+    // A day-long event, such as someone being away, clashes with nothing.
+    let minute = |s: &Source, field: &str| {
+        let (h, m) = s.what[field].as_str()?.split_once(':')?;
+        Some(h.parse::<u32>().ok()? * 60 + m.parse::<u32>().ok()?)
+    };
+    let takes_time = |s: &&Source| match (minute(s, "start"), minute(s, "end")) {
+        (Some(from), Some(to)) => !calendar::passing(from, to),
+        _ => true,
+    };
+    let events: Vec<&Source> = events.iter().filter(takes_time).collect();
     let mut found = Vec::new();
     for (i, a) in events.iter().enumerate() {
         for b in &events[i + 1..] {

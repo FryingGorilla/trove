@@ -1,11 +1,13 @@
 // Bringing things over from other apps.
+
+import { wall } from './zone.js';
 import { api } from './api.svelte.js';
 import { addDays, iso } from './dates.js';
 import { events } from './ics.js';
 import { attach } from './files.js';
 
 async function calendar(file) {
-  const today = iso(new Date());
+  const today = iso(wall());
   const found = events(await file.text(), addDays(today, -90), addDays(today, 365));
   for (const event of found) await api('POST', 'events', event);
   return `${found.length} events`;

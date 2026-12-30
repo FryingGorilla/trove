@@ -1,9 +1,10 @@
 <script>
   import { tick } from 'svelte';
   import { ArrowUp, Brain, Database, FileText, Globe, Image, Paperclip, PencilLine, Plus, RotateCcw, Square, Trash2, Wrench, X } from '@lucide/svelte';
-  import { cancel, change, chat, choose, fresh, loadChats, loadModels, open, remove, retry, send, settings } from '../lib/chat.svelte.js';
+  import { cancel, change, chat, choose, fresh, loadChats, loadModels, open, remove, removeMessage, retry, send, settings } from '../lib/chat.svelte.js';
   import { attach } from '../lib/files.js';
   import { render } from '../lib/markdown.js';
+  import { ago } from '../lib/ago.js';
   import Ask from './Ask.svelte';
 
   let { refresh } = $props();
@@ -107,6 +108,9 @@
     box.style.height = `${box.scrollHeight + 2}px`;
   }
 
+  const named = (key) => chat.models.find((m) => `${m.provider}:${m.model}` === key)?.name ?? key.split(':').slice(1).join(':').split('/').at(-1);
+  const when = (at) => (ago(at) === 'now' ? 'just now' : ago(at));
+
   async function copy(event) {
     const button = event.target.closest('[data-copy]');
     if (!button) return;
@@ -175,40 +179,50 @@
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="talk" onclick={copy}>
     {#each chat.messages as message, i (i)}
-      {#if message.role === 'user'}
-        <div class="mine">
-          {#each message.files ?? [] as file}
-            {#if file.mime.startsWith('image/')}<img src="data:{file.mime};base64,{file.data}" alt={file.name} />
-            {:else}<span class="chip"><FileText size={14} />{file.name}</span>{/if}
-          {/each}
-          {message.content}
-        </div>
-      {:else}
-        <div class="reply">
-          {#each message.tools ?? [] as tool}<p class="muted icon"><Wrench size={14} />{tool}</p>{/each}
-          <div class="md">{@html render(message.content)}</div>
-          {#if chat.busy && i === chat.messages.length - 1}
-            <p class="muted pulse" role="status">{chat.note || (message.content ? '●' : 'Thinking…')}</p>
-          {/if}
-          {#if message.error}<p class="error" role="alert">{message.error}</p>{/if}
-        </div>
-      {/if}
+      <div class={['turn', message.role === 'user' ? 'from-me' : 'from-model']}>
+        {#if message.role === 'user'}
+          <div class="mine">
+            {#each message.files ?? [] as file}
+              {#if file.mime.startsWith('image/')}<img src="data:{file.mime};base64,{file.data}" alt={file.name} />
+              {:else}<span class="chip"><FileText size={14} />{file.name}</span>{/if}
+            {/each}
+            {message.content}
+          </div>
+        {:else}
+          <div class="reply">
+            {#each message.tools ?? [] as tool}<p class="muted icon"><Wrench size={14} />{tool}</p>{/each}
+            <div class="md">{@html render(message.content)}</div>
+            {#if chat.busy && i === chat.messages.length - 1}
+              <p class="muted pulse" role="status">{chat.note || (message.content ? '●' : 'Thinking…')}</p>
+            {/if}
+            {#if message.error}<p class="error" role="alert">{message.error}</p>{/if}
+          </div>
+        {/if}
+        {#if !chat.busy}
+          <button class="quiet drop" onclick={() => confirm('Delete this message?') && removeMessage(i)} aria-label="Delete message" title="Delete message"><Trash2 size={14} /></button>
+        {/if}
+      </div>
     {/each}
   </div>
   {#if !chat.busy}
     <div class="row">
       <button class="quiet" onclick={retry}><RotateCcw size={15} />Try again</button>
-      <button class="quiet" onclick={() => confirm('Delete this chat?') && remove()}><Trash2 size={15} />Delete chat</button>
     </div>
   {/if}
-{:else}
-  <ul>
+{:else if chat.chats.length}
+  <ul class="card chats" aria-label="Earlier chats">
     {#each chat.chats as item (item.id)}
-      <li><button class="text clip" onclick={() => open(item.id)}>{item.title}</button></li>
-    {:else}
-      <li class="muted">Ask something below.</li>
+      <li class="line">
+        <button class="text" onclick={() => open(item.id)}>
+          <span class="clip">{item.title}</span>
+          <small class="muted clip">{named(item.model)} · {when(item.at)}</small>
+        </button>
+        <button class="ghost square" onclick={() => confirm(`Delete “${item.title}”?`) && remove(item.id)} aria-label="Delete chat: {item.title}" title="Delete chat"><Trash2 size={16} /></button>
+      </li>
     {/each}
   </ul>
+{:else}
+  <p class="muted">Ask something below.</p>
 {/if}
 <Ask />
 <div bind:this={end} class="end"></div>
@@ -240,3 +254,51 @@
     {/if}
   </div>
 </form>
+
+<style>
+  .turn {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 0;
+  }
+  .from-me {
+    align-items: flex-end;
+  }
+  .reply {
+    align-self: stretch;
+  }
+  .drop {
+    height: 2rem;
+    min-height: 0;
+    margin-block: 0 -0.6rem;
+    opacity: 0.55;
+  }
+  /* With a mouse it shows when asked for, in the space between messages. A
+     finger cannot hover. */
+  @media (hover: hover) {
+    .drop {
+      position: absolute;
+      top: 100%;
+      z-index: 1;
+      height: 1.25rem;
+      margin: 0;
+      opacity: 0;
+    }
+    .turn:hover .drop,
+    .drop:focus-visible {
+      opacity: 1;
+    }
+  }
+  .chats {
+    margin-top: 1rem;
+    padding-block: 0.3rem;
+  }
+  .chats .text {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.1rem;
+    padding-block: 0.4rem;
+  }
+</style>

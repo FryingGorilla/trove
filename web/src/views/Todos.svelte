@@ -1,4 +1,5 @@
 <script>
+  import { wall } from '../lib/zone.js';
   import { api } from '../lib/api.svelte.js';
   import { Flag, Plus, Repeat, Sparkles, Sun, Sunrise, Trash2, X, Infinity as Someday } from '@lucide/svelte';
   import Priority from './Priority.svelte';
@@ -29,7 +30,7 @@
   const reading = $derived(quick(typed, today, fallback));
 
   function schedule(todo) {
-    const now = new Date().toTimeString().slice(0, 5);
+    const now = wall().toTimeString().slice(0, 5);
     const long = todo.minutes ? `, ${todo.minutes} minutes` : '';
     plan(
       `It is ${now} on ${today}. Find a time for task ${todo.id}, "${todo.title}"${long}${todo.due ? `, due ${todo.due}` : ''}. ` +

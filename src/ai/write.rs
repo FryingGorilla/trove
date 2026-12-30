@@ -132,7 +132,9 @@ fn existing(conn: &Connection) -> rusqlite::Result<Vec<Busy>> {
     while let Some(r) = rows.next()? {
         let (title, day, start, end): (String, String, String, String) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-        if let (Some(from), Some(to)) = (minute(&start), minute(&end)) {
+        if let (Some(from), Some(to)) = (minute(&start), minute(&end))
+            && !calendar::passing(from, to)
+        {
             found.push(Busy {
                 day,
                 from,
@@ -206,10 +208,11 @@ pub fn check(db: &Db, changes: &[Change], google: &[Found]) -> Result<Vec<String
     let sql = |e: rusqlite::Error| e.to_string();
     let mut busy = existing(&conn).map_err(sql)?;
     busy.extend(google.iter().filter_map(|e| {
-        Some(Busy {
+        let (from, to) = (minute(&e.start)?, minute(&e.end)?);
+        (!calendar::passing(from, to)).then(|| Busy {
             day: e.day.clone(),
-            from: minute(&e.start)?,
-            to: minute(&e.end)?,
+            from,
+            to,
             what: e.title.clone(),
             todo: None,
         })

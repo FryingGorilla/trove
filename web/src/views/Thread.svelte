@@ -1,5 +1,6 @@
 <script>
   // One conversation, to read: there is nothing to write with.
+  import { local, wall } from '../lib/zone.js';
   import { ArrowLeft, Sparkles, Trash2 } from '@lucide/svelte';
   import { tick, untrack } from 'svelte';
   import { api } from '../lib/api.svelte.js';
@@ -53,8 +54,8 @@
     }
   }
 
-  const day = (at) => iso(new Date(at * 1000));
-  const clock = (at) => new Date(at * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  const day = (at) => iso(wall(new Date(at * 1000)));
+  const clock = (at) => new Date(at * 1000).toLocaleTimeString(undefined, local({ hour: '2-digit', minute: '2-digit' }));
   // Text in pieces, so that addresses in it can be links.
   const pieces = (text) => text.split(/(https?:\/\/[^\s<>"]*[^\s<>".,;:!?)\]'])/);
 </script>

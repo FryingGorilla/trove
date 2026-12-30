@@ -1,3 +1,4 @@
+import { wall } from './zone.js';
 import { api, request } from './api.svelte.js';
 import { addDays, iso } from './dates.js';
 import { events as parse } from './ics.js';
@@ -66,7 +67,7 @@ export function prefetch() {
     },
     () => {},
   );
-  loadAgenda(iso(new Date())).catch(() => {});
+  loadAgenda(iso(wall())).catch(() => {});
   loadPending();
   loadBrief();
   get('notes', 'notes');

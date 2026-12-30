@@ -7,7 +7,8 @@
   import { events as parse } from '../lib/ics.js';
   import { COLORS, succeeded, timeline } from '../lib/loop.js';
   import { quick } from '../lib/quick.js';
-  import { clock, long, minute, now } from '../lib/time.js';
+  import { clock, long, minute, now, passing } from '../lib/time.js';
+  import { keep, zone } from '../lib/zone.js';
   import HabitMark from './HabitMark.svelte';
 
   let { today, refresh } = $props();
@@ -31,8 +32,9 @@
     const to = addDays(today, 180);
     const [todos, events, habits, feeds, planner] = await Promise.all(['todos', 'events', 'habits', 'feeds', 'planner'].map((p) => api('GET', p)));
     // The server writes to Google in your time zone.
-    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (planner.zone !== zone) await api('PUT', 'planner', Object.assign(planner, { zone }));
+    const here = zone(planner.zone);
+    if (planner.zone !== here) await api('PUT', 'planner', Object.assign(planner, { zone: here }));
+    keep(here);
     // Google takes seconds to answer: show the rest, with what it said last.
     const before = cache.calendar ?? { google: [], connected: false };
     cache.calendar = { ...before, todos, events, habits, planner, feeds };
@@ -110,7 +112,7 @@
   // What is on the day's timeline.
   const timed = $derived([
     ...events
-      .filter((e) => e.day === day && e.start)
+      .filter((e) => e.day === day && e.start && !passing(e))
       .map((e, i) => ({ ...e, key: `${e.kind}${e.id ?? i}`, from: minute(e.start), to: minute(e.end) })),
     ...data.todos
       .filter((t) => t.due === day && t.start)
@@ -168,7 +170,8 @@
   const last = $derived(Math.min(24, Math.ceil(Math.max(sleep, ...timed.map((b) => b.to)) / 60)));
   const HOUR = 3.75;
 
-  const allDay = $derived(events.filter((e) => e.day === day && !e.start));
+  // Above the timeline: all-day events, and those long enough to be the same.
+  const allDay = $derived(events.filter((e) => e.day === day && (!e.start || passing(e))));
   const untimed = $derived(data.todos.filter((t) => t.due === day && !t.start));
   const overdue = $derived(data.todos.filter((t) => !t.done && t.due && t.due < today));
   const habits = $derived(
@@ -256,9 +259,34 @@
     return () => window.removeEventListener('touchmove', hold);
   });
 
+  // Google renames an event that moves: changes go one at a time and follow it.
+  const renamed = new Map();
+  const latest = (id) => {
+    while (renamed.has(id)) id = renamed.get(id);
+    return id;
+  };
+  let writing = Promise.resolve();
+  function inTurn(work) {
+    writing = writing.catch(() => {}).then(work);
+    return writing;
+  }
+
+  const moveGoogle = (first, body) =>
+    inTurn(async () => {
+      const old = latest(first);
+      const { id } = await api('PATCH', `google/events/${old}`, body);
+      if (id === old) return;
+      // Moved back to where it was once, it has its old name again.
+      renamed.delete(id);
+      renamed.set(old, id);
+      const kept = cache.calendar.google.find((e) => e.id === old);
+      if (kept) kept.id = id;
+    });
+
   // Shows a change at once, so nothing jumps back while it is being saved.
   function show(item, { title, date, start, length }, end) {
-    const change = (list, values) => Object.assign(list.find((x) => x.id === item.id) ?? {}, values);
+    const id = item.kind === 'google' ? latest(item.id) : item.id;
+    const change = (list, values) => Object.assign(list.find((x) => x.id === id) ?? {}, values);
     const kept = cache.calendar;
     if (item.kind === 'task') change(kept.todos, { title, due: date, start, minutes: +length });
     else if (item.kind === 'event') change(kept.events, { title, day: date, start, end });
@@ -278,7 +306,7 @@
     try {
       if (item.kind === 'task') await api('PATCH', `todos/${item.id}`, { title, due: date, start, minutes: +length });
       else if (item.kind === 'event') await api('PATCH', `events/${item.id}`, { title, day: date, start, end });
-      else if (item.kind === 'google') await api('PATCH', `google/events/${item.id}`, { title, day: date, start, end });
+      else if (item.kind === 'google') await moveGoogle(item.id, { title, day: date, start, end });
       else if (item.kind === 'habit') await api('PUT', `habits/${item.id}/slots/${date}`, { start, minutes: +length });
     } finally {
       await saved();
@@ -297,7 +325,7 @@
     if (item.kind === 'habit') await api('PUT', `habits/${item.id}/slots/${day}`, { start: '', minutes: 0 });
     else if (item.kind === 'task') await api('DELETE', `todos/${item.id}`);
     else if (item.kind === 'event') await api('DELETE', `events/${item.id}`);
-    else if (item.kind === 'google') await api('DELETE', `google/events/${item.id}`);
+    else if (item.kind === 'google') await inTurn(() => api('DELETE', `google/events/${latest(item.id)}`));
     await saved();
   }
 
@@ -356,7 +384,7 @@
 
   function ask(span, words) {
     const known = events
-      .filter((e) => fixed(e.kind) && !e.maybe && e.day >= day && e.day <= addDays(day, span - 1))
+      .filter((e) => fixed(e.kind) && !e.maybe && !passing(e) && e.day >= day && e.day <= addDays(day, span - 1))
       .map((e) => `- ${e.day} ${e.start ? `${e.start}-${e.end}` : 'all day'}: ${e.title}`);
     const task = words
       ? `Put this into my plan (the day I am looking at is ${day}): ${words}\n\n` +
@@ -412,7 +440,9 @@
       <h2>{format(day, { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
       {#each allDay as event, i (i)}
         <p class="allday">
-          <button class="name" disabled={fixed(event.kind)} onclick={() => (editing = { ...event, date: day, start: '', length: 60 })}>{event.title}</button>
+          <button class="name" disabled={fixed(event.kind)} onclick={() => (editing = { ...event, date: day, length: event.start ? minute(event.end) - minute(event.start) : 60 })}>
+            {event.title}{#if event.start}<small class="muted"> {event.start}–{event.end}</small>{/if}
+          </button>
           {#if !fixed(event.kind)}<button class="ghost square" onclick={() => remove(event)} aria-label="Delete {event.title}"><X size={14} /></button>{/if}
         </p>
       {/each}

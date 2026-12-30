@@ -155,6 +155,12 @@ impl Event {
     }
 }
 
+/// An event that spans most of a day, such as "Dad away 6:00-23:59", says
+/// something about the day: it does not take your time.
+pub fn passing(from: u32, to: u32) -> bool {
+    to.saturating_sub(from) >= 12 * 60
+}
+
 /// The time on your wall clock: the zone of the browser that last looked.
 pub fn now(conn: &Connection) -> chrono::NaiveDateTime {
     let zone = settings(conn)

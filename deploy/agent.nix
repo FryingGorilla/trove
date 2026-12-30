@@ -31,8 +31,36 @@ let cfg = config.services.trove-agent; in {
              action.id == "org.freedesktop.login1.suspend")) {
           return polkit.Result.YES;
         }
+        // Restarting into another mode, through the service below and no other way.
+        if (subject.user == ${builtins.toJSON cfg.user} &&
+            action.id == "org.freedesktop.systemd1.manage-units" &&
+            action.lookup("verb") == "start" &&
+            /^trove-boot@[A-Za-z0-9_-]+\.service$/.test(action.lookup("unit"))) {
+          return polkit.Result.YES;
+        }
       });
     '';
+
+    # Sets the boot entry of one mode (normal, or a specialisation) for the next
+    # boot only, and restarts. Only with systemd-boot.
+    systemd.services."trove-boot@" = lib.mkIf config.boot.loader.systemd-boot.enable {
+      description = "Restart into the %i system";
+      # A rebuild must not restart the PC.
+      restartIfChanged = false;
+      path = [ pkgs.coreutils pkgs.jq config.systemd.package ];
+      scriptArgs = "%i";
+      script = ''
+        system=/nix/var/nix/profiles/system
+        [ "$1" = normal ] || system=$system/specialisation/$1
+        init=init=$(readlink -e "$system")/init
+        entry=$(bootctl list --json=short | jq -r --arg init "$init" \
+          'map(select((.options // "") | split(" ") | index($init))) | first | .id // empty')
+        [ -n "$entry" ] || { echo "no boot entry for $1" >&2; exit 1; }
+        bootctl set-oneshot "$entry"
+        systemctl reboot
+      '';
+      serviceConfig.Type = "oneshot";
+    };
 
     systemd.user.services.trove-agent = {
       description = "Trove agent";

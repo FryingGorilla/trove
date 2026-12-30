@@ -1,5 +1,7 @@
 // Calendar files (iCalendar), such as Google Calendar's secret address: the
 // events that fall between two days, with repeats written out.
+
+import { wall } from './zone.js';
 import ICAL from 'ical.js';
 import { addDays, iso } from './dates.js';
 
@@ -12,8 +14,8 @@ function rows(title, start, end) {
     const count = Math.max(1, Math.min(60, Math.round((end.toJSDate() - start.toJSDate()) / 86400000)));
     return Array.from({ length: count }, (_, i) => ({ title, day: addDays(first, i), start: '', end: '' }));
   }
-  const from = start.toJSDate();
-  const to = end.toJSDate();
+  const from = wall(start.toJSDate());
+  const to = wall(end.toJSDate());
   const day = iso(from);
   let until = iso(to) === day ? clock(to) : '23:59';
   if (until <= clock(from)) until = '23:59';
@@ -41,7 +43,7 @@ export function events(text, first, last) {
     // A bound, for rules that never end and started long ago.
     for (let n = 0, next; n < 5000 && (next = each.next()); n++) {
       const at = event.getOccurrenceDetails(next);
-      if (iso(at.startDate.toJSDate()) > last) break;
+      if (iso(wall(at.startDate.toJSDate())) > last) break;
       take(at.item, at.startDate, at.endDate);
     }
   }

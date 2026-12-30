@@ -128,6 +128,13 @@ The Calendar tab shows each day's events, tasks with times, and the habits done.
 Type into "Tell the planner", or press "Plan day" or "Plan week": a chat opens in
 which the model reads your tasks, calendar and habits and proposes times.
 
+A timed event of twelve hours or more, such as "Dad away 6:00-23:59" in a family
+calendar, is listed with the day but takes none of your time.
+
+LibreWolf and other browsers that resist fingerprinting claim to be in UTC and
+scramble canvases. Trove then shows times in the zone your other devices left on
+the server, or asks for yours, and the terminal draws without WebGL.
+
 ### Google Calendar, read and written
 
 Set up once under Settings > General > Google Calendar, which gives the steps:
@@ -221,6 +228,10 @@ root or services (see the top of the script for the other variables).
 
 **Mail** over IMAP; letters stay unread.
 
+Mail is read, and messages are summed up, from the last seven days. A chat you
+mark done is left alone until they write again, and a suggestion you have added
+or dismissed is not made again.
+
 ## School
 
 For Hugo Treffner Gymnasium: your class's timetable (also in the calendar and the
@@ -250,14 +261,38 @@ token from Settings > General). For two-way sync that works offline,
 The database is snapshotted every night into `data/backups/`, on the same disk.
 Under Settings > Server they are also sent away with rclone (MEGA, WebDAV, SFTP,
 S3, or anything from `rclone config`), encrypted first, along with your files and
-the vault's backups. Keep the encryption phrase somewhere else. With two-factor
+the vault's backups. Where the provider says how big the account is, as MEGA
+does, Trove shows it and warns at 85% full. They go once a night, after 3:00 by
+the server's clock, so that the vault's copy from 2:00 is in them. Keep the encryption phrase somewhere else. With two-factor
 sign-in on MEGA, type a code once when saving; the server stays signed in.
 
 ## Passwords
 
 Settings > Server > Password manager installs Vaultwarden (it opens the Terminal
-with `sudo sh trove-app/vaultwarden.sh`), shows its state and links to its own
-settings page.
+with the setup command typed in), shows its state and links to its own settings
+page.
+
+### Moving in an existing Vaultwarden
+
+Your accounts, passwords, two-step login and attachments all come along.
+
+1. Set Vaultwarden up here first (the button above); no need to make an account.
+2. On the old server, stop Vaultwarden and pack its data folder (`/data` in
+   Docker, usually `/var/lib/vaultwarden` or `/var/lib/bitwarden_rs` elsewhere):
+
+       tar -czf vault.tar.gz -C /var/lib/vaultwarden .
+
+3. In Trove, under Settings > Server > Password manager, choose that file, then
+   press "Import it" and Enter in the Terminal. It asks before replacing a vault
+   that has accounts, keeps the old one in
+   `/var/lib/vaultwarden/before-import-*`, and puts it back if the imported one
+   does not start.
+4. Point your Bitwarden apps at the new address and log in again.
+
+The old server's `config.json` (settings changed on its `/admin` page, such as
+mail) is left out: set those again here. Only the default SQLite database can be
+moved this way; from MySQL or PostgreSQL, or from another password manager,
+export your passwords there and use Tools > Import data in the vault.
 
 ## Terminal
 
@@ -270,6 +305,12 @@ first.
 
 On NixOS, the key can also go into the configuration
 (`users.users.<name>.openssh.authorizedKeys.keys`).
+
+If the PC's NixOS configuration has specialisations (say, `specialisation.ai`),
+the Terminal tab offers them as "PC mode" next to Normal. Choosing one wakes the
+PC if need be and restarts it into that mode, once: the next ordinary boot is
+Normal again. It needs systemd-boot and the agent module above, and is refused
+while somebody is logged in on the PC.
 
 ## Security
 

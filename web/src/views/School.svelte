@@ -57,8 +57,10 @@
   }
 
   async function chooseClass(event) {
-    await change({ class: event.currentTarget.value });
-    if (event.currentTarget.value) await fetchNow();
+    // The event forgets its element once we wait.
+    const { value } = event.currentTarget;
+    await change({ class: value });
+    if (value) await fetchNow();
   }
 
   const key = (l) => `${l.name}|${l.teacher}`;

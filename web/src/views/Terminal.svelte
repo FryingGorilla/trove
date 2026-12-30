@@ -8,8 +8,32 @@
 
   onMount(() => {
     loadHosts().catch(() => {});
+    loadModes();
     return show(box);
   });
+
+  // The PC can restart into other modes, such as one for large models.
+  let pc = $state({ modes: [], current: '' });
+  let switching = $state('');
+  const paired = $derived(term.hosts.find((h) => h.wake));
+  const label = (mode) => (mode === 'ai' ? 'AI' : mode[0].toUpperCase() + mode.slice(1));
+  const loadModes = () => api('GET', 'pc/boot').then((found) => (pc = found), () => {});
+
+  async function restart(mode) {
+    if (mode === pc.current || !confirm(`Restart the PC into ${label(mode)} mode? It wakes it first if needed.`)) return;
+    switching = mode;
+    try {
+      await api('POST', 'pc/boot', { mode });
+      // The old system answers for a few more seconds, then the new one comes up.
+      for (let tries = 0; tries < 30 && pc.current !== mode; tries++) {
+        await new Promise((done) => setTimeout(done, 5000));
+        await loadModes();
+      }
+    } catch {
+      // The page's error line says why.
+    }
+    switching = '';
+  }
 
   let managing = $state(false);
   let host = $state({ name: '', user: '', address: '', wake: false });
@@ -52,6 +76,17 @@
     </select>
     <button aria-pressed={managing} onclick={() => (managing = !managing)}><Monitor size={16} />Machines</button>
   </div>
+  {#if paired && pc.modes.length > 1}
+    <div class="boot">
+      <span class="muted">PC mode</span>
+      <div class="segment" role="group" aria-label="PC mode">
+        {#each pc.modes as mode (mode)}
+          <button aria-pressed={pc.current === mode} disabled={!!switching} onclick={() => restart(mode)}>{label(mode)}</button>
+        {/each}
+      </div>
+      <span class="muted" role="status">{switching ? `Restarting into ${label(switching)}…` : pc.current ? '' : 'off or asleep'}</span>
+    </div>
+  {/if}
   {#if managing}
     <div class="manage">
       <ul>
@@ -89,3 +124,13 @@
     {/each}
   </div>
 </div>
+
+<style>
+  .boot {
+    padding-inline: 0.3rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+  }
+</style>

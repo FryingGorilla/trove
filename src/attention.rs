@@ -58,6 +58,9 @@ fn found(conn: &Connection) -> Result<Map<String, Value>> {
     if backup["state"] == "failed" {
         settings.push("The offsite backup failed".to_string());
     }
+    if backup["nearly_full"] == true {
+        settings.push("The backup storage is nearly full".to_string());
+    }
     if !secret(conn, "google.problem").is_empty() {
         settings.push("Google Calendar keeps failing to sync".to_string());
     }

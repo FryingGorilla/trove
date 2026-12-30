@@ -4,6 +4,8 @@
   import { api, session, setSignedIn, status } from './lib/api.svelte.js';
   import { cache, loadAttention, prefetch } from './lib/cache.svelte.js';
   import { iso } from './lib/dates.js';
+  import { hidden, keep, wall } from './lib/zone.js';
+  import TimeZone from './views/TimeZone.svelte';
   import Calendar from './views/Calendar.svelte';
   import Chat from './views/Chat.svelte';
   import Files from './views/Files.svelte';
@@ -46,7 +48,7 @@
   }
 
   let tab = $state(fromHash());
-  let today = $state(iso(new Date()));
+  let today = $state(iso(wall()));
   // Bumped when the app comes back to the front, so views reload.
   let refresh = $state(0);
 
@@ -59,6 +61,19 @@
 
   $effect(() => {
     if (session.signedIn) untrack(prefetch);
+  });
+
+  // A browser that hides the time zone is told the one kept on the server.
+  $effect(() => {
+    if (!session.signedIn || !hidden) return;
+    refresh;
+    api('GET', 'planner').then(
+      (planner) => {
+        keep(planner.zone);
+        today = iso(wall());
+      },
+      () => {},
+    );
   });
 
   // The dots: looked at on every page change, and now and then while in view.
@@ -77,7 +92,7 @@
 
   function wake() {
     if (document.visibilityState !== 'visible') return;
-    today = iso(new Date());
+    today = iso(wall());
     refresh++;
   }
 </script>
@@ -92,6 +107,7 @@
     {#if status.error}
       <p class="error" role="alert">{status.error}</p>
     {/if}
+    <TimeZone />
     {#if !['home', 'chat', 'terminal'].includes(tab)}<h1>{tabs[tab].label}</h1>{/if}
     <!-- What the dot is about, where the page does not say it itself. -->
     {#if ['inbox', 'settings'].includes(tab) && waiting[tab]}<p class="why-dot">{waiting[tab].join(' · ')}</p>{/if}

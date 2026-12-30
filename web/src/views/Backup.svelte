@@ -1,4 +1,5 @@
 <script>
+  import { local } from '../lib/zone.js';
   import { CloudUpload, Play, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
 
@@ -65,6 +66,9 @@
     s3: { address: 'Endpoint (https://…)', user: 'Access key', password: 'Secret key' },
     rclone: {},
   };
+
+  const when = (at) => new Date(at).toLocaleString(undefined, local({ dateStyle: 'medium', timeStyle: 'short' }));
+  const bytes = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.ceil(b / 1e3)} kB`);
 </script>
 
 <h2><CloudUpload size={14} /> Copies off the device</h2>
@@ -76,11 +80,23 @@
 {#if backup?.configured}
   <p class="status">
     {#if backup.running}<span class="badge">sending…</span>
-    {:else if backup.status?.state === 'done'}<span class="badge good">sent {backup.status.at}</span>
-    {:else if backup.status?.state === 'failed'}<span class="badge bad">failed {backup.status.at}</span>
+    {:else if backup.status?.state === 'done'}<span class="badge good">sent {when(backup.status.at)}</span>
+    {:else if backup.status?.state === 'failed'}<span class="badge bad">failed {when(backup.status.at)}</span>
     {:else}<span class="badge">not sent yet</span>{/if}
   </p>
   {#if backup.status?.why}<p class="error">{backup.status.why}</p>{/if}
+  {#if backup.status?.size !== undefined}
+    <p class="muted">
+      The copies take {bytes(backup.status.size)} there.
+      {#if backup.status.total}The account has {bytes(backup.status.used)} of {bytes(backup.status.total)} used.{/if}
+    </p>
+  {/if}
+  {#if backup.status?.nearly_full}
+    <p class="error" role="alert">
+      The account is nearly full. You can delete the dated folders in files-old and vaultwarden-old there; on MEGA, empty the rubbish bin
+      too.
+    </p>
+  {/if}
   <div class="row">
     <button onclick={run} disabled={backup.running || !backup.installed}><Play size={16} />Send now</button>
     <button class="danger" onclick={forget}><Trash2 size={16} />Stop</button>

@@ -1,13 +1,51 @@
 #!/bin/sh
 # Run on the server as root: installs or updates Vaultwarden and publishes it
 # to your tailnet on port 8443. Run it again after creating your account, to
-# close sign-ups.
+# close sign-ups. A vault uploaded in Trove is moved in first.
 set -eu
 apk add -q vaultwarden vaultwarden-openrc vaultwarden-web-vault sqlite argon2
 
 host=$(tailscale status --json | sed -n 's/.*"DNSName": "\([^"]*\)\.",.*/\1/p' | head -n 1)
 [ -n "$host" ] || { echo "Tailscale is not connected." >&2; exit 1; }
 db=/var/lib/vaultwarden/db.sqlite3
+data=/var/lib/vaultwarden
+upload=/var/lib/trove/vaultwarden-import
+old=
+
+# A vault uploaded in Trove. Its files are unpacked and copied by the
+# unprivileged user that owns the data: nothing in them is trusted as root.
+if [ -f $upload ]; then
+	user=$(stat -c %U $data)
+	as_vault() { su -s /bin/sh "$user" -c "umask 077; $1"; }
+	work=$(mktemp -d /var/tmp/vaultwarden-import.XXXXXX)
+	trap 'rm -rf "$work"' EXIT
+	su -s /bin/sh trove-app -c "cat $upload" >"$work/file"
+	mkdir "$work/files"
+	chown -R "$user" "$work"
+	case $(head -c 15 "$work/file" | tr -d '\0') in
+	"SQLite format 3") as_vault "cp $work/file $work/files/db.sqlite3" ;;
+	PK*) as_vault "unzip -q $work/file -d $work/files" ;;
+	*) as_vault "cd $work/files && { tar -xzf ../file 2>/dev/null || tar -xf ../file; }" ;;
+	esac
+	found=$(find "$work/files" -type f -name db.sqlite3 | head -n 1)
+	[ -n "$found" ] || { echo "The upload has no db.sqlite3 in it." >&2; exit 1; }
+	new=$(dirname "$found")
+	case $new in *[!A-Za-z0-9/._-]*) echo "The folder names in the upload have unusual characters." >&2; exit 1 ;; esac
+	[ "$(as_vault "sqlite3 $found 'pragma integrity_check'")" = ok ] || { echo "Its database is damaged." >&2; exit 1; }
+	count=$(as_vault "sqlite3 $found 'select count(*) from users'")
+	echo "The uploaded vault has $count account(s)."
+	if [ -f $db ] && [ "$(sqlite3 $db 'select count(*) from users')" -gt 0 ]; then
+		printf 'It REPLACES the vault on this server (a copy is kept). Continue? [y/N] '
+		read -r answer
+		[ "$answer" = y ] || [ "$answer" = Y ] || { echo "Nothing changed."; exit 0; }
+	fi
+	rc-service vaultwarden stop >/dev/null 2>&1 || true
+	old=$data/before-import-$(date +%Y%m%d-%H%M%S)
+	as_vault "mkdir $old && cd $data && for f in db.sqlite3* attachments sends rsa_key*; do [ ! -e \$f ] || mv \$f $old/; done"
+	# config.json stays behind: it would override this server's address and keys.
+	as_vault "cd $new && for f in db.sqlite3* attachments sends rsa_key*; do [ ! -e \$f ] || cp -R \$f $data/; done"
+fi
+
 signups=true
 if [ -f $db ] && [ "$(sqlite3 $db 'select count(*) from users')" -gt 0 ]; then
 	signups=false
@@ -73,6 +111,23 @@ rc-update add crond default >/dev/null 2>&1 || true
 rc-service crond start >/dev/null 2>&1 || true
 rc-update add vaultwarden default >/dev/null 2>&1 || true
 rc-service vaultwarden restart
+if [ -n "$old" ]; then
+	n=0
+	until wget -q -T 3 -O /dev/null http://127.0.0.1:8222/alive 2>/dev/null; do
+		n=$((n + 1))
+		if [ $n -ge 30 ]; then
+			echo "The imported vault does not start: putting the old one back." >&2
+			echo "(Is this server's Vaultwarden older than the one it came from?)" >&2
+			rc-service vaultwarden stop >/dev/null 2>&1 || true
+			as_vault "cd $data && rm -rf db.sqlite3* attachments sends rsa_key* && for f in $old/*; do [ ! -e \$f ] || mv \$f .; done"
+			rc-service vaultwarden start
+			exit 1
+		fi
+		sleep 2
+	done
+	rm -f $upload
+	echo "Imported. What was here before is in $old."
+fi
 tailscale serve --bg --https=8443 8222
 if $signups; then
 	echo "Now create your account at https://$host:8443, then run this again."

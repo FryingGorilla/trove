@@ -374,7 +374,10 @@ async fn saved_chats() {
     let s = server();
     let chat = r#"{"model":"claude:sonnet","messages":[{"role":"user","content":"Hi\nthere"}]}"#;
     s.call("POST", "/api/chats", chat, 201).await;
-    assert_eq!(s.get("/api/chats").await, json!([{"id": 1, "title": "Hi"}]));
+    let listed = s.get("/api/chats").await;
+    assert_eq!(listed[0]["title"], "Hi");
+    assert_eq!(listed[0]["model"], "claude:sonnet");
+    assert!(listed[0]["at"].as_i64().unwrap() > 0);
     assert_eq!(s.get("/api/chats/1").await["model"], "claude:sonnet");
     s.call("DELETE", "/api/chats/1", "", 204).await;
     s.call("GET", "/api/chats/1", "", 404).await;

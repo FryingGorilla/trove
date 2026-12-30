@@ -1,5 +1,7 @@
 // The open conversation. It lives outside the view, so a reply keeps arriving
 // while you look at another tab.
+
+import { local } from './zone.js';
 import { api, request, session, status } from './api.svelte.js';
 
 const remembered = () => localStorage.getItem('model') || '';
@@ -65,11 +67,31 @@ export async function open(id) {
   choose(saved.model);
 }
 
-export async function remove() {
-  const id = chat.id;
-  fresh();
+export async function remove(id) {
+  if (id === chat.id) fresh();
   if (id !== null) await api('DELETE', `chats/${id}`);
   await loadChats();
+}
+
+// Takes one message out, for good. A chat with none left goes too.
+export async function removeMessage(index) {
+  chat.messages.splice(index, 1);
+  if (chat.messages.some((m) => m.content || m.files?.length)) await save();
+  else await remove(chat.id);
+}
+
+// What the model is sent. A deleted message can leave two from one side in a
+// row, or a reply first, which some models refuse.
+function turns(messages) {
+  const list = [];
+  for (const { role, content, files } of messages.map(wire)) {
+    const last = list.at(-1);
+    if (last?.role === role) {
+      last.content = `${last.content}\n\n${content}`;
+      last.files = [...last.files, ...files];
+    } else if (last || role === 'user') list.push({ role, content, files });
+  }
+  return list;
 }
 
 async function save(model = chat.model) {
@@ -99,7 +121,7 @@ export async function* lines(body) {
 async function answer(over = {}) {
   const key = over.model || chat.model;
   const [provider, ...rest] = key.split(':');
-  const history = chat.messages.map(wire);
+  const history = turns(chat.messages);
   const { effort, internet, data, write } = { ...settings(), ...over };
   const found = chat.models.find((m) => `${m.provider}:${m.model}` === key);
   chat.messages.push({ role: 'assistant', content: '', tools: [] });
@@ -117,7 +139,7 @@ async function answer(over = {}) {
       data,
       write,
       unattended: !!over.unattended,
-      now: new Date().toLocaleString('en-GB', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }),
+      now: new Date().toLocaleString('en-GB', local({ weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })),
     }, controller.signal);
     let ended = false;
     for await (const event of lines(res.body)) {

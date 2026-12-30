@@ -75,6 +75,24 @@ async fn ask(url: &str, request: &Value) -> std::result::Result<Value, String> {
     }
 }
 
+/// Tasks that have a day and a time, as the events that stand for them.
+fn timed_tasks(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(i64, Event, u32)>> {
+    conn.prepare(
+        "SELECT id, CASE WHEN done_at != '' THEN '✓ ' ELSE '' END || title, due, start, minutes
+         FROM todos WHERE start != '' AND due != ''",
+    )?
+    .query_map([], |r| {
+        let event = Event {
+            title: r.get(1)?,
+            day: r.get(2)?,
+            start: r.get(3)?,
+            ..Event::default()
+        };
+        Ok((r.get(0)?, event, r.get(4)?))
+    })?
+    .collect()
+}
+
 /// Google's events as rows, one per day. The times arrive in the zone asked for.
 fn rows(items: &Value) -> Vec<Found> {
     let mut found = Vec::new();
@@ -220,24 +238,8 @@ impl Google {
         let _one = self.syncing.lock().await;
         let (tasks, copies) = {
             let conn = db.lock();
-            let tasks: Vec<(i64, Event, u32)> = if settings.copy_tasks {
-                conn.prepare(
-                    "SELECT id, CASE WHEN done THEN '✓ ' ELSE '' END || title, due, start, minutes
-                     FROM todos WHERE start != '' AND due != ''",
-                )
-                .and_then(|mut q| {
-                    q.query_map([], |r| {
-                        let event = Event {
-                            title: r.get(1)?,
-                            day: r.get(2)?,
-                            start: r.get(3)?,
-                            ..Event::default()
-                        };
-                        Ok((r.get(0)?, event, r.get(4)?))
-                    })?
-                    .collect()
-                })
-                .map_err(say)?
+            let tasks = if settings.copy_tasks {
+                timed_tasks(&conn).map_err(say)?
             } else {
                 Vec::new()
             };
@@ -350,13 +352,14 @@ async fn change(
     State(db): State<Db>,
     Url(id): Url<String>,
     Json(event): Json<Event>,
-) -> Result<StatusCode> {
+) -> Result<Json<Value>> {
     event.check()?;
-    google
+    // Moving an event changes its name here: the page needs the new one.
+    let id = google
         .save(&db, Some(&id), &event, false)
         .await
         .map_err(bad)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(json!({ "id": id })))
 }
 
 async fn remove(google: Google, Url(id): Url<String>) -> Result<StatusCode> {
@@ -444,6 +447,25 @@ pub fn routes(google: &Google) -> Router<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_tasks_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO todos (title, due, start, done_at)
+             VALUES ('a', '2026-12-30', '09:00', ''), ('b', '2026-12-30', '10:00', 'x')",
+            [],
+        )
+        .unwrap();
+        let titles: Vec<String> = timed_tasks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.1.title)
+            .collect();
+        assert_eq!(titles, ["a", "✓ b"]);
+    }
 
     #[test]
     fn events_become_rows() {

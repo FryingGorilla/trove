@@ -132,8 +132,8 @@ impl Local {
             .map(|(_, h)| h)
     }
 
-    /// The model list, if the PC answers quickly.
-    async fn ask_models(&self, pc: &Host, woke: bool) -> Result<Vec<Model>, String> {
+    /// What the PC says about its models, if it answers quickly.
+    async fn listed(&self, pc: &Host, woke: bool) -> Result<Value, String> {
         let response = self
             .http
             .get(format!("{}/v1/models", pc.url))
@@ -146,7 +146,11 @@ impl Local {
         if !response.status().is_success() {
             return Err(format!("the PC said {}", response.status()));
         }
-        let body: Value = response.json().await.map_err(|e| e.to_string())?;
+        response.json().await.map_err(|e| e.to_string())
+    }
+
+    async fn ask_models(&self, pc: &Host, woke: bool) -> Result<Vec<Model>, String> {
+        let body = self.listed(pc, woke).await?;
         Ok(body["data"]
             .as_array()
             .into_iter()
@@ -251,16 +255,102 @@ impl Local {
         }
     }
 
+    /// The paired PC's modes and the one it is in. Remembered for when it is
+    /// off, when `current` is empty.
+    pub async fn boot_modes(&self) -> Value {
+        let kept = self.cache.with_file_name("boot-modes.json");
+        let found = async {
+            let pc = self.paired()?;
+            let response = self
+                .http
+                .get(format!("{}/v1/boot", pc.url))
+                .bearer_auth(&pc.token)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .ok()?;
+            response.error_for_status().ok()?.json::<Value>().await.ok()
+        };
+        if let Some(found) = found.await {
+            let _ = std::fs::write(&kept, found.to_string());
+            return found;
+        }
+        let mut old: Value = std::fs::read(&kept)
+            .ok()
+            .and_then(|t| serde_json::from_slice(&t).ok())
+            .unwrap_or_else(|| json!({ "modes": [] }));
+        old["current"] = "".into();
+        old
+    }
+
+    /// Restarts the paired PC into `mode`, waking it first if need be.
+    pub async fn boot(&self, mode: &str) -> Result<(), String> {
+        let pc = self.paired().ok_or("no PC is paired")?;
+        // Nobody listens to the progress.
+        let (sink, _) = tokio::sync::mpsc::channel(1);
+        let woke = self.wake(&pc, &sink).await?;
+        let response = self
+            .http
+            .post(format!("{}/v1/boot", pc.url))
+            .bearer_auth(&pc.token)
+            .header("x-trove-woke", if woke { "1" } else { "0" })
+            .json(&json!({ "mode": mode }))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|_| "the PC does not answer")?;
+        if response.status().is_success() {
+            // 202: it is restarting. If we woke it, the system that comes up
+            // must hear that too, or it never goes back to sleep.
+            if woke && response.status() == 202 {
+                let http = self.http.clone();
+                let mode = mode.to_string();
+                tokio::spawn(async move {
+                    for _ in 0..60 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        let asked = http
+                            .get(format!("{}/v1/boot", pc.url))
+                            .bearer_auth(&pc.token)
+                            .header("x-trove-woke", "1")
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await;
+                        if let Ok(response) = asked
+                            && let Ok(boot) = response.json::<Value>().await
+                            && boot["current"] == mode.as_str()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            return Ok(());
+        }
+        let status = response.status();
+        let why = response.text().await.unwrap_or_default();
+        Err(match why.is_empty() {
+            true => format!("the PC said {status}: is its Trove up to date?"),
+            false => why,
+        })
+    }
+
     pub async fn chat(&self, turn: &Turn<'_>) -> Result<(), String> {
         let (tools, sink) = (turn.tools, turn.sink);
         let pc = self
             .host(turn.provider)
             .ok_or("that computer is not set up any more")?;
         let woke = self.wake(&pc, sink).await?;
-        let _ = sink.send(Event::Status("Loading the model…".into())).await;
+        let listed = self.listed(&pc, woke).await.unwrap_or_default();
+        let status = waiting_for(&listed, turn.model);
+        let _ = sink.send(Event::Status(status.into())).await;
         let mut all = vec![json!({ "role": "system", "content": turn.system })];
-        all.extend(turn.messages.iter().map(|m| {
-            let mut content = vec![json!({ "type": "text", "text": m.text() })];
+        all.extend(turn.messages.iter().enumerate().map(|(i, m)| {
+            let mut text = m.text();
+            if i + 1 == turn.messages.len() && !turn.now.is_empty() {
+                text.push('\n');
+                text.push_str(turn.now);
+            }
+            let mut content = vec![json!({ "type": "text", "text": text })];
             content.extend(
                 m.files
                     .iter()
@@ -268,7 +358,7 @@ impl Local {
                     .map(|f| json!({ "type": "image_url", "image_url": { "url": f.url() } })),
             );
             if content.len() == 1 {
-                json!({ "role": m.role, "content": m.text() })
+                json!({ "role": m.role, "content": text })
             } else {
                 json!({ "role": m.role, "content": content })
             }
@@ -380,9 +470,39 @@ impl Local {
     }
 }
 
+/// What a reply is waiting for. Only llama.cpp's router says which models are
+/// in memory.
+fn waiting_for(listed: &Value, model: &str) -> &'static str {
+    let found = listed["data"]
+        .as_array()
+        .and_then(|all| all.iter().find(|m| m["id"] == model));
+    match found.and_then(|m| m["status"]["value"].as_str()) {
+        Some("loaded") => "Reading…",
+        Some(_) => "Loading the model…",
+        None => "Waiting for the model…",
+    }
+}
+
 #[derive(Default)]
 struct Call {
     id: String,
     name: String,
     arguments: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_loading_only_when_it_is() {
+        let listed = json!({ "data": [
+            { "id": "a", "status": { "value": "loaded" } },
+            { "id": "b", "status": { "value": "unloaded" } },
+            { "id": "c" },
+        ] });
+        assert_eq!(waiting_for(&listed, "a"), "Reading…");
+        assert_eq!(waiting_for(&listed, "b"), "Loading the model…");
+        assert_eq!(waiting_for(&listed, "c"), "Waiting for the model…");
+    }
 }

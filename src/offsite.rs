@@ -232,7 +232,7 @@ impl Offsite {
         Ok((path, to))
     }
 
-    async fn rclone(&self, conf: &Path, args: &[&str]) -> std::result::Result<(), String> {
+    async fn rclone(&self, conf: &Path, args: &[&str]) -> std::result::Result<String, String> {
         let child = Command::new(program())
             .arg("--config")
             .arg(conf)
@@ -241,7 +241,7 @@ impl Offsite {
             .args(["--retries", "2", "--contimeout", "30s"])
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -251,7 +251,7 @@ impl Offsite {
             .map_err(|_| "it took over six hours".to_string())?
             .map_err(|e| e.to_string())?;
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let said = String::from_utf8_lossy(&output.stderr);
         let last = said.lines().rfind(|l| !l.trim().is_empty());
@@ -269,6 +269,22 @@ impl Offsite {
         let (conf, _) = self.prepare(db).await?;
         self.rclone(&conf, &["mkdir", &format!("offsite:{folder}")])
             .await
+            .map(drop)
+    }
+
+    /// How much the copies take there, and how full the account is. Not every
+    /// provider tells; MEGA does.
+    async fn space(&self, db: &Db) -> Value {
+        let Ok((conf, to)) = self.prepare(db).await else {
+            return json!({});
+        };
+        let ask = async |command: &str| -> Value {
+            let said = self.rclone(&conf, &[command, &to, "--json"]).await;
+            said.ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        };
+        space(&ask("size").await, &ask("about").await)
     }
 
     async fn copy(&self, db: &Db) -> std::result::Result<(), String> {
@@ -321,15 +337,22 @@ impl Offsite {
         let Ok(_one) = self.running.try_lock() else {
             return;
         };
-        let note = |state: &str, why: &str| {
-            let status = json!({ "state": state, "why": why,
-                "at": Local::now().format("%Y-%m-%d %H:%M").to_string(),
-                "day": Local::now().date_naive().to_string() });
+        let note = |state: &str, why: &str, mut status: Value| {
+            status["state"] = state.into();
+            status["why"] = why.into();
+            status["at"] = chrono::Utc::now().to_rfc3339().into();
+            status["day"] = night(Local::now().naive_local()).into();
             let _ = keep_secret(&db.lock(), "backup.status", &status.to_string());
         };
-        note("running", "");
-        match self.copy(db).await {
-            Ok(()) => note("done", ""),
+        // The last figures stay up while it sends.
+        let before = serde_json::from_str(&secret(&db.lock(), "backup.status"))
+            .unwrap_or_else(|_| json!({}));
+        note("running", "", before);
+        let sent = self.copy(db).await;
+        // Asked after a failure too: a full account is a reason to fail.
+        let space = self.space(db).await;
+        match sent {
+            Ok(()) => note("done", "", space),
             Err(mut why) => {
                 if why.contains("previous auth keys") {
                     why = "MEGA no longer accepts the saved sign-in: enter email, password \
@@ -337,23 +360,44 @@ impl Offsite {
                         .into();
                 }
                 crate::log::error("backup", &why);
-                note("failed", &why);
+                note("failed", &why, space);
             }
         }
     }
 
-    /// Once a day, after the night's snapshot. It never returns.
+    /// Once a night, after the database snapshot and the vault's own copy. It
+    /// never returns.
     pub async fn run(self, db: Db) {
         loop {
             tokio::time::sleep(Duration::from_secs(900)).await;
             let status: Value =
                 serde_json::from_str(&secret(&db.lock(), "backup.status")).unwrap_or_default();
-            let today = Local::now().date_naive().to_string();
-            if Self::settings(&db).daily && status["day"] != today.as_str() {
+            let tonight = night(Local::now().naive_local());
+            if Self::settings(&db).daily && status["day"] != tonight.as_str() {
                 self.run_once(&db).await;
             }
         }
     }
+}
+
+/// The day a copy counts for. It turns at three, not at midnight: the vault is
+/// copied at two (Alpine's daily cron), and that copy should go the same night.
+fn night(now: chrono::NaiveDateTime) -> String {
+    (now - chrono::Duration::hours(3)).date().to_string()
+}
+
+/// The figures from what `rclone size` and `rclone about` answered.
+fn space(size: &Value, about: &Value) -> Value {
+    let mut found = json!({});
+    if let Some(bytes) = size["bytes"].as_u64() {
+        found["size"] = bytes.into();
+    }
+    if let (Some(used), Some(total @ 1..)) = (about["used"].as_u64(), about["total"].as_u64()) {
+        found["used"] = used.into();
+        found["total"] = total.into();
+        found["nearly_full"] = (used as f64 >= total as f64 * 0.85).into();
+    }
+    found
 }
 
 /// Written so that only this server's user can read it.
@@ -479,4 +523,27 @@ pub fn routes(offsite: &Offsite) -> Router<Db> {
                 Ok(StatusCode::ACCEPTED)
             }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_night_turns_after_the_vault_is_copied() {
+        let at = |time: &str| night(time.parse().unwrap());
+        assert_eq!(at("2026-12-30T02:30:00"), "2026-12-29");
+        assert_eq!(at("2026-12-30T03:00:00"), "2026-12-30");
+    }
+
+    #[test]
+    fn a_nearly_full_account_is_noticed() {
+        let size = json!({ "count": 3, "bytes": 1200 });
+        let at = |used: u64| space(&size, &json!({ "used": used, "total": 1000, "free": 0 }));
+        assert_eq!(at(840)["nearly_full"], false);
+        assert_eq!(at(850)["nearly_full"], true);
+        assert_eq!(at(850)["size"], 1200);
+        // A provider that does not tell.
+        assert_eq!(space(&size, &Value::Null), json!({ "size": 1200 }));
+    }
 }

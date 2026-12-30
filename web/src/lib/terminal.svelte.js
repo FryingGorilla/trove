@@ -73,10 +73,22 @@ export function connect() {
   };
 }
 
+// LibreWolf and others scramble what a page reads back from a canvas, which the
+// WebGL renderer makes its letters from.
+function readable() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 4;
+  const paint = canvas.getContext('2d', { willReadFrequently: true });
+  paint.fillStyle = '#102030';
+  paint.fillRect(0, 0, 4, 4);
+  return paint.getImageData(0, 0, 4, 4).data.every((v, i) => v === [16, 32, 48, 255][i % 4]);
+}
+
 // The WebGL renderer draws the arrows and boxes of a prompt to the full height
 // of a line. Without WebGL, xterm's own page elements do.
 async function draw(screen) {
   try {
+    if (!readable()) throw new Error('scrambled canvas');
     const { WebglAddon } = await import('@xterm/addon-webgl');
     const webgl = new WebglAddon();
     webgl.onContextLoss(() => webgl.dispose());

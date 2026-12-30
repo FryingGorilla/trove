@@ -1,4 +1,5 @@
 <script>
+  import { local } from '../lib/zone.js';
   import { ChevronRight, Download, EllipsisVertical, File, FileAudio, FileImage, FileText, FileVideo, Folder, FolderInput, FolderPlus, HardDrive, Pencil, RefreshCw, Trash2, Upload, X } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
@@ -126,7 +127,7 @@
     if (['txt', 'md', 'pdf', 'doc', 'docx', 'odt'].includes(end)) return FileText;
     return File;
   };
-  const date = (seconds) => new Date(seconds * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  const date = (seconds) => new Date(seconds * 1000).toLocaleDateString(undefined, local({ day: 'numeric', month: 'short', year: 'numeric' }));
   const dav = `${location.origin}/dav/`;
   const parts = $derived(path ? path.split('/') : []);
 </script>

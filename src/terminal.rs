@@ -263,10 +263,38 @@ fn host_routes() -> Router<Db> {
         .route("/api/hosts", axum::routing::post(add))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mode {
+    mode: String,
+}
+
+/// The PC's normal and special modes, such as one for large models.
+fn boot_routes(dir: &Path) -> Router<Db> {
+    let (read, switch) = (Local::new(dir), Arc::new(Local::new(dir)));
+    let read = Arc::new(read);
+    Router::new().route(
+        "/api/pc/boot",
+        get(move || {
+            let local = read.clone();
+            async move { Json(local.boot_modes().await) }
+        })
+        .post(move |Json(to): Json<Mode>| {
+            let local = switch.clone();
+            async move {
+                local.boot(&to.mode).await.map_err(Error::Bad)?;
+                Result::Ok(StatusCode::NO_CONTENT)
+            }
+        }),
+    )
+}
+
 pub fn routes(dir: &Path) -> Router<Db> {
+    let boot = boot_routes(dir);
     let dir: Arc<Path> = dir.into();
     let keys = dir.clone();
     Router::new()
+        .merge(boot)
         .route(
             "/api/terminal/hosts",
             get(move |State(db): State<Db>| list(db, keys.clone())),

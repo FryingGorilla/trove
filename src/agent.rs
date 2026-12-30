@@ -10,13 +10,14 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use tokio_stream::StreamExt;
@@ -216,6 +217,77 @@ impl Agent {
     }
 }
 
+/// The system profile's other boot entries, and the one that is running.
+#[derive(Serialize)]
+struct Boot {
+    modes: Vec<String>,
+    current: String,
+}
+
+/// NixOS specialisations are the other modes. Which one is running shows in its
+/// kernel command line, which outlasts rebuilds better than its store path.
+fn boot_modes(profile: &Path, booted: &Path) -> Boot {
+    let params = |dir: &Path| std::fs::read_to_string(dir.join("kernel-params")).ok();
+    let running = params(booted);
+    let mut modes = vec!["normal".to_string()];
+    let mut current = "normal".to_string();
+    for entry in std::fs::read_dir(profile.join("specialisation"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if running.is_some() && params(&entry.path()) == running && params(profile) != running {
+            current.clone_from(&name);
+        }
+        modes.push(name);
+    }
+    modes[1..].sort();
+    Boot { modes, current }
+}
+
+fn this_boot() -> Boot {
+    boot_modes(
+        Path::new("/nix/var/nix/profiles/system"),
+        Path::new("/run/booted-system"),
+    )
+}
+
+async fn boot() -> Json<Boot> {
+    Json(this_boot())
+}
+
+#[derive(Deserialize)]
+struct Switch {
+    mode: String,
+}
+
+/// Restarts the PC into another mode, unless somebody is using its desktop.
+async fn switch(State(agent): State<Agent>, Json(to): Json<Switch>) -> Response {
+    let now = this_boot();
+    if !now.modes.contains(&to.mode) {
+        return (StatusCode::NOT_FOUND, "the PC has no such mode").into_response();
+    }
+    if now.current == to.mode {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if desktop(&agent.runtime).is_some() {
+        return (StatusCode::CONFLICT, "someone is logged in on the PC").into_response();
+    }
+    // A root service of the NixOS module, which this account may only start.
+    let unit = format!("trove-boot@{}.service", to.mode);
+    let started = Command::new("systemctl")
+        .args(["start", "--no-block", &unit])
+        .status()
+        .await;
+    match started {
+        Ok(status) if status.success() => StatusCode::ACCEPTED.into_response(),
+        _ => (StatusCode::BAD_GATEWAY, "the PC could not restart").into_response(),
+    }
+}
+
 /// One reply in progress.
 struct Busy(Agent);
 
@@ -335,6 +407,7 @@ pub async fn run(addr: SocketAddr, upstream: String, token_file: PathBuf) -> Res
     let router = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/boot", get(boot).post(switch))
         // Room for attached images.
         .layer(axum::extract::DefaultBodyLimit::max(32 << 20))
         .layer(from_fn_with_state(agent.clone(), check))
@@ -352,6 +425,25 @@ pub async fn run(addr: SocketAddr, upstream: String, token_file: PathBuf) -> Res
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn the_running_mode_is_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = |path: &str, params: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("kernel-params"), params).unwrap();
+            path
+        };
+        let profile = system("profile", "quiet");
+        let ai = system("profile/specialisation/ai", "quiet extra");
+        let now = boot_modes(&profile, &ai);
+        assert_eq!(
+            (now.modes.as_slice(), now.current.as_str()),
+            (&["normal".to_string(), "ai".to_string()][..], "ai")
+        );
+        assert_eq!(boot_modes(&profile, &profile).current, "normal");
+    }
 
     #[tokio::test]
     async fn woken_for_nobody_it_waits_for_a_login() {

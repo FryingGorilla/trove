@@ -151,6 +151,9 @@ pub struct Turn<'a> {
     pub tools: &'a tools::Tools,
     /// The instructions, with what is remembered.
     pub system: &'a str,
+    /// The time, for a local model, to go after the last message. llama.cpp
+    /// reuses what it has read only up to the first change in a prompt.
+    pub now: &'a str,
     pub sink: &'a Sink,
 }
 
@@ -310,10 +313,14 @@ async fn chat(ai: Arc<Ai>, google: Google, db: Db, Json(ask): Json<Ask>) -> Resu
         };
         let answer = async {
             let _turn = ai.running.acquire().await.map_err(|e| e.to_string())?;
-            let system = format!("{SYSTEM}{}{}", ask.now_line(), tools.about());
+            let now = ask.now_line();
+            let local = !matches!(ask.provider.as_str(), "claude" | "codex");
+            let (early, late) = if local { ("", &*now) } else { (&*now, "") };
+            let system = format!("{SYSTEM}{early}{}", tools.about());
             let turn = Turn {
                 provider: &ask.provider,
                 system: &system,
+                now: late,
                 model: &ask.model,
                 effort: &ask.effort,
                 messages: &ask.messages,
@@ -474,6 +481,7 @@ async fn alone(
             messages: &messages,
             tools: &tools,
             system,
+            now: "",
             sink: &sink,
         };
         match choice.provider.as_str() {
@@ -602,11 +610,16 @@ impl Save {
 
 async fn list(State(db): State<Db>) -> Result<Json<Vec<Value>>> {
     let conn = db.lock();
-    let mut query =
-        conn.prepare("SELECT id, title FROM chats ORDER BY updated_at DESC, id DESC")?;
+    let mut query = conn.prepare(
+        "SELECT id, title, model, unixepoch(updated_at) FROM chats
+         ORDER BY updated_at DESC, id DESC",
+    )?;
     let chats = query
         .query_map([], |r| {
-            Ok(json!({ "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)? }))
+            Ok(
+                json!({ "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?,
+                "model": r.get::<_, String>(2)?, "at": r.get::<_, i64>(3)? }),
+            )
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Json(chats))

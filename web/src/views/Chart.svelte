@@ -1,4 +1,5 @@
 <script>
+  import { local } from '../lib/zone.js';
   // One measure over time. A gap in the data stays a gap.
   let { label, icon: Icon, points, now, from, to, max, format } = $props();
 
@@ -26,7 +27,7 @@
   const area = (run) => `${path(run)}L${x(run.at(-1).time).toFixed(1)} ${HEIGHT}L${x(run[0].time).toFixed(1)} ${HEIGHT}Z`;
 
   const clock = (time) =>
-    new Date(time * 1000).toLocaleString(undefined, to - from > 90_000 ? { weekday: 'short', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' });
+    new Date(time * 1000).toLocaleString(undefined, local(to - from > 90_000 ? { weekday: 'short', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' }));
 
   function point(event) {
     const box = event.currentTarget.getBoundingClientRect();

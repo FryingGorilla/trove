@@ -1,4 +1,5 @@
 <script>
+  import { local } from '../lib/zone.js';
   import { Archive, ArrowLeft, Brush, CheckSquare, History, Image, Mic, Palette, Pin, Plus, RotateCcw, Square, Trash2 } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { api } from '../lib/api.svelte.js';
@@ -244,7 +245,7 @@
       <div class="card">
         {#each versions as v (v.id)}
           <div class="line">
-            <span class="version"><strong>{new Date(v.saved.replace(' ', 'T') + 'Z').toLocaleString()}</strong><span class="muted">{words(`${v.title}\n${v.body}`).slice(0, 80)}</span></span>
+            <span class="version"><strong>{new Date(v.saved.replace(' ', 'T') + 'Z').toLocaleString(undefined, local())}</strong><span class="muted">{words(`${v.title}\n${v.body}`).slice(0, 80)}</span></span>
             <button onclick={() => revert(v)}>Restore</button>
           </div>
         {:else}

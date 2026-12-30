@@ -1,4 +1,5 @@
 <script>
+  import { wall } from '../lib/zone.js';
   import { CalendarDays, CircleCheck, Flame, GraduationCap, Inbox, Newspaper, Plus } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache, loadAgenda } from '../lib/cache.svelte.js';
@@ -64,7 +65,7 @@
 
   const greeting = $derived.by(() => {
     refresh;
-    const hour = new Date().getHours();
+    const hour = wall().getHours();
     return hour < 5 ? 'Good night' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
   });
 

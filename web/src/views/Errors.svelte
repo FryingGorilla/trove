@@ -1,4 +1,5 @@
 <script>
+  import { local } from '../lib/zone.js';
   import { Bug, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
@@ -18,7 +19,7 @@
   }
 
   // The server stores UTC.
-  const when = (at) => new Date(`${at.replace(' ', 'T')}Z`).toLocaleString();
+  const when = (at) => new Date(`${at.replace(' ', 'T')}Z`).toLocaleString(undefined, local());
 </script>
 
 {#if cache.errors}

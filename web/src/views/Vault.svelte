@@ -1,5 +1,5 @@
 <script>
-  import { Copy, ExternalLink, KeyRound, Lock, SquareTerminal } from '@lucide/svelte';
+  import { Copy, ExternalLink, KeyRound, Lock, SquareTerminal, Upload } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { run } from '../lib/terminal.svelte.js';
 
@@ -9,10 +9,52 @@
   let token = $state('');
   let copied = $state(false);
 
+  const load = () => api('GET', 'vault').then((v) => (vault = v), () => {});
+
   $effect(() => {
     refresh;
-    api('GET', 'vault').then((v) => (vault = v), () => {});
+    load();
   });
+
+  let sent = $state(null); // 0 to 1 while uploading
+  let problem = $state('');
+
+  // XMLHttpRequest, because fetch cannot say how far an upload is.
+  async function pick(event) {
+    const input = event.currentTarget;
+    const file = input.files[0];
+    input.value = '';
+    if (!file) return;
+    problem = '';
+    sent = 0;
+    await new Promise((done) => {
+      const request = new XMLHttpRequest();
+      request.open('PUT', '/api/vault/import');
+      request.upload.onprogress = (e) => e.lengthComputable && (sent = e.loaded / e.total);
+      request.onload = () => {
+        if (request.status >= 300) {
+          try {
+            problem = JSON.parse(request.responseText).error;
+          } catch {
+            problem = `The upload failed (${request.status}).`;
+          }
+        }
+        done();
+      };
+      request.onerror = () => {
+        problem = 'The connection was lost.';
+        done();
+      };
+      request.send(file);
+    });
+    sent = null;
+    await load();
+  }
+
+  async function discard() {
+    await api('DELETE', 'vault/import');
+    await load();
+  }
 
   async function reveal() {
     token = (await api('POST', 'vault/token')).token;
@@ -24,7 +66,8 @@
     copied = true;
   }
 
-  const setup = 'sudo sh trove-app/vaultwarden.sh';
+  // The updater keeps the newest scripts; a copy made by hand is in trove-app.
+  const setup = "sudo sh -c 'cd /var/lib/trove-deploy/repo 2>/dev/null || cd trove-app; sh vaultwarden.sh'";
 </script>
 
 <h2><Lock size={14} /> Password manager</h2>
@@ -53,7 +96,25 @@
   <div class="row">
     <button onclick={() => run(setup)}><SquareTerminal size={16} />{vault.set_up ? 'Update or reconfigure' : 'Set up'}</button>
   </div>
-  <p class="muted">Opens the Terminal with <code>{setup}</code> typed in: press Enter there.</p>
+  <p class="muted">Opens the Terminal with the setup command typed in: press Enter there.</p>
+
+  <h3>Move in an existing vault</h3>
+  {#if vault.import}
+    <p>A vault is uploaded and waiting. Importing runs in the Terminal and asks before replacing anything.</p>
+    <div class="row">
+      <button class="primary" onclick={() => run(setup)}><SquareTerminal size={16} />Import it</button>
+      <button onclick={discard}>Discard</button>
+    </div>
+  {:else}
+    <p class="muted">
+      Upload the old server’s data folder as <code>.tar.gz</code> or <code>.zip</code>, or just its <code>db.sqlite3</code> (no attachments
+      then). Stop the old server first. On it: <code class="address">tar -czf vault.tar.gz -C /var/lib/vaultwarden .</code>
+    </p>
+    <div class="row">
+      <label class="button"><Upload size={16} />{sent === null ? 'Choose file' : `Uploading ${Math.round(sent * 100)}%`}<input type="file" hidden accept=".gz,.tgz,.tar,.zip,.sqlite3" disabled={sent !== null} onchange={pick} /></label>
+    </div>
+  {/if}
+  {#if problem}<p class="error" role="alert">{problem}</p>{/if}
 {/if}
 
 <style>
