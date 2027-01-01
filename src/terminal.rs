@@ -8,9 +8,8 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as Url, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get};
+use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,12 +23,16 @@ use crate::wake;
 
 pub const MODULE: Module = Module {
     name: "terminal",
-    migrations: &["CREATE TABLE hosts (
+    migrations: &[
+        "CREATE TABLE hosts (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
         user TEXT NOT NULL,
         address TEXT NOT NULL,
-        wake INTEGER NOT NULL)"],
+        wake INTEGER NOT NULL)",
+        // Which computer it wakes. Without a name, the first: it was the only one.
+        "ALTER TABLE hosts ADD COLUMN computer TEXT NOT NULL DEFAULT ''",
+    ],
     tables: &["hosts"],
     routes: host_routes,
 };
@@ -42,8 +45,10 @@ struct Host {
     name: String,
     user: String,
     address: String,
-    /// The paired PC: wake it before connecting.
-    wake: bool,
+    /// The computer it is, to wake it before connecting: one of those under
+    /// Settings, by name. Empty if it is always on.
+    #[serde(default)]
+    computer: String,
 }
 
 impl Host {
@@ -54,7 +59,7 @@ impl Host {
             name: "This server".into(),
             user: std::env::var("TROVE_SHELL_USER").unwrap_or_else(|_| "trove".into()),
             address: "127.0.0.1".into(),
-            wake: false,
+            computer: String::new(),
         }
     }
 
@@ -71,17 +76,24 @@ impl Host {
     }
 }
 
-fn saved(db: &Db) -> rusqlite::Result<Vec<Host>> {
+fn saved(db: &Db, dir: &Path) -> rusqlite::Result<Vec<Host>> {
     let conn = db.lock();
-    let mut query = conn.prepare("SELECT id, name, user, address, wake FROM hosts ORDER BY id")?;
+    let mut query =
+        conn.prepare("SELECT id, name, user, address, wake, computer FROM hosts ORDER BY id")?;
     query
         .query_map([], |r| {
+            let computer: String = r.get(5)?;
+            let unnamed = r.get(4)? && computer.is_empty();
+            let first = || Some(Local::new(dir).sleepers().first()?.name.clone());
             Ok(Host {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 user: r.get(2)?,
                 address: r.get(3)?,
-                wake: r.get(4)?,
+                computer: match unnamed {
+                    true => first().unwrap_or_default(),
+                    false => computer,
+                },
             })
         })?
         .collect()
@@ -116,21 +128,23 @@ async fn answers(address: &str) -> bool {
     matches!(timeout(Duration::from_secs(2), connect).await, Ok(Ok(_)))
 }
 
-/// Wakes the paired PC unless it is up. What counts is SSH answering: a terminal
-/// needs nothing else, and must not depend on the model server.
+/// Wakes the computer behind a machine unless it is up. What counts is SSH
+/// answering: a terminal needs nothing else, and must not depend on models.
 async fn wake_up(
     socket: &mut WebSocket,
     dir: &Path,
-    address: &str,
+    host: &Host,
 ) -> std::result::Result<(), String> {
+    let (address, name) = (host.address.as_str(), &host.computer);
     if answers(address).await {
         return Ok(());
     }
     let local = Local::new(dir);
-    let pc = local
-        .paired()
-        .ok_or("no PC to wake: add one under Settings, Planner & AI")?;
-    let mac = wake::parse_mac(&pc.mac).ok_or("the PC's MAC address is not valid")?;
+    let mut computers = local.sleepers().into_iter();
+    let pc = computers.find(|c| c.name == *name).ok_or(format!(
+        "Trove no longer knows a computer called {name}. Add this machine again under + > Machines."
+    ))?;
+    let mac = wake::parse_mac(&pc.mac).ok_or(format!("{name}'s MAC address is not valid"))?;
     let _ = socket.send(Message::binary("Waking it")).await;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(90) {
@@ -152,9 +166,9 @@ async fn wake_up(
 
 async fn session(mut socket: WebSocket, dir: Arc<Path>, host: Host) {
     let mut result = Ok(());
-    if host.wake {
-        say(&mut socket, "Checking the PC...").await;
-        result = wake_up(&mut socket, &dir, &host.address).await;
+    if !host.computer.is_empty() {
+        say(&mut socket, &format!("Is {} awake?", host.computer)).await;
+        result = wake_up(&mut socket, &dir, &host).await;
     }
     if result.is_ok() {
         result = shell(&mut socket, &dir, &host).await;
@@ -240,7 +254,7 @@ struct Which {
 
 async fn list(db: Db, dir: Arc<Path>) -> Result<Json<Value>> {
     let mut hosts = vec![Host::this()];
-    hosts.extend(saved(&db)?);
+    hosts.extend(saved(&db, &dir)?);
     // What to add to a machine's authorized_keys.
     let key = std::fs::read_to_string(dir.join("ssh/id_ed25519.pub")).ok();
     Ok(Json(
@@ -254,8 +268,14 @@ async fn add(State(db): State<Db>, Json(host): Json<Host>) -> Result<impl IntoRe
     }
     let conn = db.lock();
     conn.execute(
-        "INSERT INTO hosts (name, user, address, wake) VALUES (?1, ?2, ?3, ?4)",
-        (host.name.trim(), &host.user, &host.address, host.wake),
+        "INSERT INTO hosts (name, user, address, wake, computer) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (
+            host.name.trim(),
+            &host.user,
+            &host.address,
+            !host.computer.is_empty(),
+            &host.computer,
+        ),
     )?;
     Ok(created(conn.last_insert_rowid()))
 }
@@ -267,7 +287,7 @@ async fn remove(State(db): State<Db>, Url(id): Url<i64>) -> Result<StatusCode> {
 fn host_routes() -> Router<Db> {
     Router::new()
         .route("/api/hosts/{id}", delete(remove))
-        .route("/api/hosts", axum::routing::post(add))
+        .route("/api/hosts", post(add))
 }
 
 #[derive(Deserialize)]
@@ -276,32 +296,36 @@ struct Mode {
     mode: String,
 }
 
-/// The PC's normal and special modes, such as one for large models.
-fn boot_routes(dir: &Path) -> Router<Db> {
-    let (read, switch) = (Local::new(dir), Arc::new(Local::new(dir)));
-    let read = Arc::new(read);
-    Router::new().route(
-        "/api/pc/boot",
-        get(move || {
-            let local = read.clone();
-            async move { Json(local.boot_modes().await) }
-        })
-        .post(move |Json(to): Json<Mode>| {
-            let local = switch.clone();
-            async move {
-                local.boot(&to.mode).await.map_err(Error::Bad)?;
-                Result::Ok(StatusCode::NO_CONTENT)
-            }
-        }),
-    )
+/// The computers that can be woken, and their modes.
+fn computer_routes(dir: &Path) -> Router<Db> {
+    let local = Arc::new(Local::new(dir));
+    let read = local.clone();
+    Router::new()
+        .route(
+            "/api/computers",
+            get(move || {
+                let local = read.clone();
+                async move { Json(local.computers().await) }
+            }),
+        )
+        .route(
+            "/api/computers/{name}/mode",
+            post(move |Url(name): Url<String>, Json(to): Json<Mode>| {
+                let local = local.clone();
+                async move {
+                    local.boot(&name, &to.mode).await.map_err(Error::Bad)?;
+                    Result::Ok(StatusCode::NO_CONTENT)
+                }
+            }),
+        )
 }
 
 pub fn routes(dir: &Path) -> Router<Db> {
-    let boot = boot_routes(dir);
+    let computers = computer_routes(dir);
     let dir: Arc<Path> = dir.into();
     let keys = dir.clone();
     Router::new()
-        .merge(boot)
+        .merge(computers)
         .route(
             "/api/terminal/hosts",
             get(move |State(db): State<Db>| list(db, keys.clone())),
@@ -317,26 +341,11 @@ pub fn routes(dir: &Path) -> Router<Db> {
                     if !ours(&headers) {
                         return StatusCode::FORBIDDEN.into_response();
                     }
-                    let found = if which.host == 0 {
-                        Some(Host::this())
-                    } else {
-                        let conn = db.lock();
-                        conn.query_row(
-                            "SELECT name, user, address, wake FROM hosts WHERE id = ?1",
-                            [which.host],
-                            |r| {
-                                Ok(Host {
-                                    id: which.host,
-                                    name: r.get(0)?,
-                                    user: r.get(1)?,
-                                    address: r.get(2)?,
-                                    wake: r.get(3)?,
-                                })
-                            },
-                        )
-                        .optional()
-                        .ok()
-                        .flatten()
+                    let found = match which.host {
+                        0 => Some(Host::this()),
+                        id => saved(&db, &dir)
+                            .ok()
+                            .and_then(|all| all.into_iter().find(|h| h.id == id)),
                     };
                     // Checked again: a restored export may hold anything.
                     match found.filter(Host::valid) {

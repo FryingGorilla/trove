@@ -1,5 +1,6 @@
-//! Models on the PC, reached through `trove agent` there. The PC is woken when
-//! you send a message, never just to show the page.
+//! Models on your computers, reached through `trove agent` there. One is woken
+//! when you send a message, never just to show the page.
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,15 @@ pub struct Local {
     /// The models the computers had when they were last awake.
     cache: PathBuf,
     http: reqwest::Client,
+}
+
+/// A computer that can restart into other modes, such as one for large models.
+#[derive(Serialize, Deserialize)]
+pub struct Computer {
+    #[serde(default)]
+    pub name: String,
+    pub modes: Vec<String>,
+    pub current: String,
 }
 
 pub struct Listing {
@@ -142,9 +152,9 @@ impl Local {
             .timeout(Duration::from_secs(2))
             .send()
             .await
-            .map_err(|_| "the PC does not answer".to_string())?;
+            .map_err(|_| format!("{} does not answer", pc.name))?;
         if !response.status().is_success() {
-            return Err(format!("the PC said {}", response.status()));
+            return Err(format!("{} said {}", pc.name, response.status()));
         }
         response.json().await.map_err(|e| e.to_string())
     }
@@ -161,7 +171,7 @@ impl Local {
                     provider: "local".into(),
                     model: id.into(),
                     name: id.rsplit('/').next().unwrap_or(id).into(),
-                    detail: "On the PC".into(),
+                    detail: format!("On {}", pc.name),
                     efforts: vec!["off".into(), "on".into()],
                     images: sees(m),
                     ..Model::default()
@@ -183,7 +193,6 @@ impl Local {
             match self.ask_models(host, false).await {
                 Ok(found) => models.extend(found.into_iter().map(|mut m| {
                     m.provider.clone_from(&provider);
-                    m.detail = format!("On {}", host.name);
                     m
                 })),
                 Err(why) => {
@@ -193,7 +202,7 @@ impl Local {
                         .cloned()
                         .collect();
                     notes.push(if had.is_empty() {
-                        format!("{}: {why}.", host.name)
+                        format!("{why}.")
                     } else if host.mac.is_empty() {
                         format!("{} does not answer.", host.name)
                     } else {
@@ -220,13 +229,14 @@ impl Local {
         }
     }
 
-    /// Wakes the PC if needed. Says whether it had to.
+    /// Wakes a computer if needed. Says whether it had to.
     async fn wake(&self, pc: &Host, sink: &Sink) -> Result<bool, String> {
         if self.ask_models(pc, false).await.is_ok() {
             return Ok(false);
         }
         let mac = wake::parse_mac(&pc.mac).ok_or(format!("{} does not answer", pc.name))?;
-        let _ = sink.send(Event::Status("Waking the PC…".into())).await;
+        let waking = format!("Waking {}…", pc.name);
+        let _ = sink.send(Event::Status(waking)).await;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(90) {
             wake::send(mac).map_err(|_| "could not send the wake signal")?;
@@ -235,15 +245,20 @@ impl Local {
                 return Ok(true);
             }
         }
-        Err("The PC did not wake, or its model server did not start.".into())
+        Err(format!(
+            "{} did not wake, or its model server did not start.",
+            pc.name
+        ))
     }
 
-    /// The paired PC: the one that can be woken.
-    pub fn paired(&self) -> Option<Host> {
-        self.hosts().into_iter().find(|h| !h.mac.is_empty())
+    /// The computers that can be woken.
+    pub fn sleepers(&self) -> Vec<Host> {
+        let mut hosts = self.hosts();
+        hosts.retain(|h| !h.mac.is_empty());
+        hosts
     }
 
-    /// Tells the PC's agent that we woke it, so that it may put it back to sleep.
+    /// Tells a computer's agent that we woke it, so that it may put it back to sleep.
     /// After a start from off it can take a moment to come up.
     pub async fn woke(&self, pc: &Host) {
         for _ in 0..10 {
@@ -254,37 +269,57 @@ impl Local {
         }
     }
 
-    /// The paired PC's modes and the one it is in. Remembered for when it is
-    /// off, when `current` is empty.
-    pub async fn boot_modes(&self) -> Value {
-        let kept = self.cache.with_file_name("boot-modes.json");
-        let found = async {
-            let pc = self.paired()?;
-            let response = self
+    /// The modes of each computer that can be woken, and the one it is in: empty
+    /// while it is off, when its modes are those it had last.
+    pub async fn computers(&self) -> Vec<Computer> {
+        let kept = self.cache.with_file_name("computers.json");
+        let mut known: HashMap<String, Vec<String>> = std::fs::read(&kept)
+            .ok()
+            .and_then(|t| serde_json::from_slice(&t).ok())
+            .unwrap_or_default();
+        let mut asked = tokio::task::JoinSet::new();
+        for (at, pc) in self.sleepers().into_iter().enumerate() {
+            let request = self
                 .http
                 .get(format!("{}/v1/boot", pc.url))
                 .bearer_auth(&pc.token)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .ok()?;
-            response.error_for_status().ok()?.json::<Value>().await.ok()
-        };
-        if let Some(found) = found.await {
-            let _ = std::fs::write(&kept, found.to_string());
-            return found;
+                .timeout(Duration::from_secs(2));
+            asked.spawn(async move {
+                let found = async {
+                    let response = request.send().await.ok()?.error_for_status().ok()?;
+                    response.json::<Computer>().await.ok()
+                };
+                (at, pc.name, found.await)
+            });
         }
-        let mut old: Value = std::fs::read(&kept)
-            .ok()
-            .and_then(|t| serde_json::from_slice(&t).ok())
-            .unwrap_or_else(|| json!({ "modes": [] }));
-        old["current"] = "".into();
-        old
+        let mut found = asked.join_all().await;
+        found.sort_by_key(|(at, ..)| *at);
+        let computers = found.into_iter().map(|(_, name, found)| match found {
+            Some(found) => Computer { name, ..found },
+            None => Computer {
+                modes: known.get(&name).cloned().unwrap_or_default(),
+                current: String::new(),
+                name,
+            },
+        });
+        let computers: Vec<Computer> = computers.collect();
+        known = computers
+            .iter()
+            .map(|c| (c.name.clone(), c.modes.clone()))
+            .collect();
+        if let Ok(text) = serde_json::to_vec(&known) {
+            let _ = std::fs::write(&kept, text);
+        }
+        computers
     }
 
-    /// Restarts the paired PC into `mode`, waking it first if need be.
-    pub async fn boot(&self, mode: &str) -> Result<(), String> {
-        let pc = self.paired().ok_or("no PC is paired")?;
+    /// Restarts a computer into `mode`, waking it first if need be.
+    pub async fn boot(&self, name: &str, mode: &str) -> Result<(), String> {
+        let pc = self
+            .sleepers()
+            .into_iter()
+            .find(|h| h.name == name)
+            .ok_or(format!("Trove knows no computer called {name}"))?;
         // Nobody listens to the progress.
         let (sink, _) = tokio::sync::mpsc::channel(1);
         let woke = self.wake(&pc, &sink).await?;
@@ -297,7 +332,7 @@ impl Local {
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|_| "the PC does not answer")?;
+            .map_err(|_| format!("{} does not answer", pc.name))?;
         if response.status().is_success() {
             // 202: it is restarting. If we woke it, the system that comes up
             // must hear that too, or it never goes back to sleep.
@@ -328,7 +363,7 @@ impl Local {
         let status = response.status();
         let why = response.text().await.unwrap_or_default();
         Err(match why.is_empty() {
-            true => format!("the PC said {status}: is its Trove up to date?"),
+            true => format!("{name} said {status}: is its Trove up to date?"),
             false => why,
         })
     }
@@ -435,9 +470,9 @@ impl Local {
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("the PC: {e}"))?;
+            .map_err(|e| format!("{}: {e}", pc.name))?;
         if !response.status().is_success() {
-            return Err(format!("the PC said {}", response.status()));
+            return Err(format!("{} said {}", pc.name, response.status()));
         }
         // Server-sent events, which may be cut anywhere.
         let mut pending = Vec::new();
@@ -486,7 +521,7 @@ impl Local {
                 }
             }
         }
-        Err("the PC closed the connection early".into())
+        Err(format!("{} closed the connection early", pc.name))
     }
 }
 

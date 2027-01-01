@@ -359,8 +359,7 @@ The Terminal tab is a shell on the server, as the user `trove` (`sudo` still ask
 for its password), or on any machine you save there. Trove logs in over SSH with
 its own key: setup lets it into the server, and each other machine lets it in
 only after you run the command the tab shows. Anyone with your Trove password
-gets those shells. Mark the PC that runs your local models to have it woken
-first.
+gets those shells. For a machine that sleeps, choose which computer to wake first.
 
 "+" opens another tab, on the server or a saved machine, and "⋯" has the text size
 and the terminal's text to copy from. Shells keep running while you look at other
@@ -375,11 +374,11 @@ and works in browsers that restrict those, such as LibreWolf.
 On NixOS, the key can also go into the configuration
 (`users.users.<name>.openssh.authorizedKeys.keys`).
 
-If the PC's NixOS configuration has specialisations (say, `specialisation.ai`),
-the Terminal tab offers them as "PC mode" next to Normal. Choosing one wakes the
-PC if need be and restarts it into that mode, once: the next ordinary boot is
-Normal again. It needs systemd-boot and the agent module above, and is refused
-while somebody is logged in on the PC.
+If a computer's NixOS configuration has specialisations (say, `specialisation.ai`),
+the power button in the Terminal tab lists them next to Normal, under that
+computer's name. Choosing one wakes that computer if need be and restarts it into
+that mode, once: the next ordinary boot is Normal again. It needs systemd-boot and
+the agent module above, and is refused while somebody is logged in there.
 
 ## Security
 

@@ -591,15 +591,44 @@ async fn saved_hosts() {
     let s = server();
     let u = "/api/hosts";
     for bad in [("-oProxyCommand=x", "pc"), ("me", "-v"), ("me", "a b")] {
-        let body = json!({"name": "x", "user": bad.0, "address": bad.1, "wake": false});
+        let body = json!({"name": "x", "user": bad.0, "address": bad.1});
         s.call("POST", u, &body.to_string(), 400).await;
     }
-    let pc = r#"{"name":"pc","user":"karl","address":"100.1.2.3","wake":true}"#;
-    s.call("POST", u, pc, 201).await;
+    // Two computers that can be woken, and one that is always on.
+    let at = "http://127.0.0.1:9";
+    let computers = json!([
+        {"name": "shelf", "url": at, "token": "", "mac": ""},
+        {"name": "desk", "url": at, "token": "", "mac": "0a:1b:2c:3d:4e:5f"},
+        {"name": "attic", "url": at, "token": "", "mac": "0a:1b:2c:3d:4e:60"}]);
+    s.call("PUT", "/api/ai/hosts", &computers.to_string(), 204)
+        .await;
+    let attic = r#"{"name":"Attic","user":"me","address":"100.1.2.3","computer":"attic"}"#;
+    s.call("POST", u, attic, 201).await;
+    // Saved when there was only one computer, which had no name here.
+    s.db.lock()
+        .execute_batch(
+            "INSERT INTO hosts (name, user, address, wake) VALUES
+             ('old', 'me', '100.1.2.4', 1), ('always on', 'me', '100.1.2.5', 0)",
+        )
+        .unwrap();
     let list = s.get("/api/terminal/hosts").await;
     assert_eq!(list["hosts"][0]["id"], 0);
-    assert_eq!(list["hosts"][1]["name"], "pc");
+    let wakes: Vec<_> = (0..4)
+        .map(|i| list["hosts"][i]["computer"].clone())
+        .collect();
+    assert_eq!(wakes, ["", "attic", "desk", ""]);
     s.call("DELETE", "/api/hosts/1", "", 204).await;
+
+    // Both can be restarted into other modes, when they have any.
+    let found = s.get("/api/computers").await;
+    assert_eq!(found[0]["name"], "desk");
+    assert_eq!(
+        found[1],
+        json!({"name": "attic", "modes": [], "current": ""})
+    );
+    assert_eq!(found.as_array().unwrap().len(), 2);
+    s.call("POST", "/api/computers/shelf/mode", r#"{"mode":"ai"}"#, 400)
+        .await;
 }
 
 #[tokio::test]

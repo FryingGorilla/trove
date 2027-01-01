@@ -207,7 +207,7 @@ export function zoom(by) {
 document.addEventListener('visibilitychange', () => {
   const session = current();
   if (document.visibilityState !== 'visible' || !place || session?.state !== 'lost') return;
-  if (!term.hosts.find((h) => h.id === session.host)?.wake) connect();
+  if (!term.hosts.find((h) => h.id === session.host)?.computer) connect();
 });
 
 /* Keys */

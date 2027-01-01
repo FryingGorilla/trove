@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { ClipboardPaste, Copy, Ellipsis, Minus, Monitor, Plus, Power, RotateCcw, Server, Settings2, TextSelect, Trash2, X } from '@lucide/svelte';
+  import { Check, ClipboardPaste, Copy, Ellipsis, Minus, Monitor, Plus, Power, RotateCcw, Server, Settings2, TextSelect, Trash2, X } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { close, connect, focus, loadHosts, open, paste, press, select, show, term, text, zoom } from '../lib/terminal.svelte.js';
 
@@ -34,7 +34,7 @@
   let menu = $state(null);
   function toggle(event, name) {
     const { left, bottom } = event.currentTarget.getBoundingClientRect();
-    menu = menu?.name === name ? null : { name, left: Math.max(8, Math.min(left, innerWidth - 17 * 15 - 8)), top: bottom + 4 };
+    menu = menu?.name === name ? null : { name, left: Math.max(8, Math.min(left, document.body.getBoundingClientRect().right - 17 * 15 - 8)), top: bottom + 4 };
   }
   function pick(action) {
     menu = null;
@@ -55,39 +55,46 @@
     close(session.id);
   }
 
-  /* The PC can restart into other modes, such as one for large models. */
-  let pc = $state({ modes: [], current: '' });
-  let switching = $state('');
-  const paired = $derived(term.hosts.find((h) => h.wake));
+  /* Computers that can be woken: { name, modes, current }. Some can restart into
+     other modes, such as one for large models. */
+  let computers = $state([]);
+  // What each is restarting into, by name.
+  const switching = $state({});
+  const several = $derived(computers.filter((c) => c.modes.length > 1));
+  // The one the open terminal is on, or the only one there is.
+  const here = $derived(several.find((c) => c.name === term.hosts.find((h) => h.id === active?.host)?.computer) ?? (several.length === 1 ? several[0] : null));
   const called = (mode) => (mode === 'ai' ? 'AI' : mode[0].toUpperCase() + mode.slice(1));
-  const loadModes = () => api('GET', 'pc/boot').then((found) => (pc = found), () => {});
+  const doing = (c) => (switching[c.name] ? `restarting into ${called(switching[c.name])}…` : c.current ? called(c.current) : 'off or asleep');
+  const loadModes = () => api('GET', 'computers').then((found) => (computers = found), () => {});
 
-  async function restart(mode) {
-    if (mode === pc.current || !confirm(`Restart the PC into ${called(mode)} mode? It wakes it first if needed.`)) return;
-    switching = mode;
+  async function restart(computer, mode) {
+    const { name, current } = computer;
+    if (mode === current || !confirm(`Restart ${name} into ${called(mode)} mode?${current ? ' Programs open on it are closed.' : ' It is woken first.'}`)) return;
+    switching[name] = mode;
     try {
-      await api('POST', 'pc/boot', { mode });
+      await api('POST', `computers/${encodeURIComponent(name)}/mode`, { mode });
       // The old system answers for a few more seconds, then the new one comes up.
-      for (let tries = 0; tries < 30 && pc.current !== mode; tries++) {
+      for (let tries = 0; tries < 30 && computers.find((c) => c.name === name)?.current !== mode; tries++) {
         await new Promise((done) => setTimeout(done, 5000));
         await loadModes();
       }
     } catch {
       // The page's error line says why.
     }
-    switching = '';
+    delete switching[name];
   }
 
   /* Machines, and the terminal's text to copy from */
   let sheet = $state('');
   let shown = $state('');
-  let host = $state({ name: '', user: '', address: '', wake: false });
+  const blank = { name: '', user: '', address: '', computer: '' };
+  let host = $state({ ...blank });
   let copied = $state('');
 
   async function add(event) {
     event.preventDefault();
     await api('POST', 'hosts', host);
-    host = { name: '', user: '', address: '', wake: false };
+    host = { ...blank };
     await loadHosts();
   }
 
@@ -147,10 +154,10 @@
     </div>
     <button class="tool" aria-label="New terminal" title="New terminal" aria-expanded={menu?.name === 'new'} onclick={(e) => toggle(e, 'new')}><Plus size={18} /></button>
     <span class="spacer"></span>
-    {#if paired && pc.modes.length > 1}
-      <button class="tool" aria-expanded={menu?.name === 'pc'} onclick={(e) => toggle(e, 'pc')}>
+    {#if several.length}
+      <button class="tool" aria-label="Computers" title="Computers" aria-expanded={menu?.name === 'computers'} onclick={(e) => toggle(e, 'computers')}>
         <Power size={16} />
-        <span class="wide-only">{switching ? `Restarting into ${called(switching)}…` : `PC: ${pc.current ? called(pc.current) : 'off or asleep'}`}</span>
+        <span class="wide-only">{here ? `${here.name}: ${doing(here)}` : 'Computers'}</span>
       </button>
     {/if}
     <button class="tool" aria-label="More" title="More" aria-expanded={menu?.name === 'more'} onclick={(e) => toggle(e, 'more')}><Ellipsis size={18} /></button>
@@ -186,18 +193,22 @@
           <button onclick={() => pick(() => open(item.id))}>
             {#if item.id}<Monitor size={17} />{:else}<Server size={17} />{/if}
             <span>{item.name}</span>
-            {#if item.wake}<small>wakes it first</small>{/if}
+            {#if item.computer}<small>{item.computer === item.name ? 'wakes it first' : `wakes ${item.computer}`}</small>{/if}
           </button>
         {/each}
         <hr />
         <button onclick={() => pick(() => (sheet = 'machines'))}><Settings2 size={17} /><span>Machines…</span></button>
-      {:else if menu.name === 'pc'}
-        <h2>PC mode</h2>
-        {#each pc.modes as mode (mode)}
-          <button aria-pressed={pc.current === mode} disabled={!!switching} onclick={() => pick(() => restart(mode))}>
-            <span>{called(mode)}</span>
-            {#if pc.current === mode}<small>now</small>{/if}
-          </button>
+      {:else if menu.name === 'computers'}
+        {#each several as computer, i (computer.name)}
+          {#if i}<hr />{/if}
+          <h2>{computer.name} <span>· {doing(computer)}</span></h2>
+          {#each computer.modes as mode (mode)}
+            {@const now = computer.current === mode}
+            <button aria-pressed={now} disabled={now || !!switching[computer.name]} onclick={() => pick(() => restart(computer, mode))}>
+              {#if now}<Check size={17} />{:else}<RotateCcw size={17} />{/if}
+              <span>{now ? `${called(mode)} mode` : `Restart into ${called(mode)} mode`}</span>
+            </button>
+          {/each}
         {/each}
       {:else}
         <div class="size">
@@ -227,7 +238,7 @@
         <ul>
           {#each term.hosts.slice(1) as item (item.id)}
             <li class="line">
-              <span class="text">{item.name}<br /><span class="muted">{item.user}@{item.address}{item.wake ? ' · woken first' : ''}</span></span>
+              <span class="text">{item.name}<br /><span class="muted">{item.user}@{item.address}{item.computer ? ` · wakes ${item.computer} first` : ''}</span></span>
               <button class="square ghost" onclick={() => remove(item)} aria-label="Remove {item.name}"><Trash2 size={16} /></button>
             </li>
           {:else}
@@ -241,7 +252,14 @@
             <label>User<input bind:value={host.user} autocapitalize="off" autocomplete="off" required /></label>
           </div>
           <label>Address or Tailscale name<input bind:value={host.address} autocapitalize="off" autocomplete="off" required /></label>
-          <label class="inline"><input type="checkbox" bind:checked={host.wake} />Wake it first: the computer that runs your local models</label>
+          {#if computers.length}
+            <label>Wake first
+              <select bind:value={host.computer}>
+                <option value="">Nothing, it is always on</option>
+                {#each computers as { name } (name)}<option value={name}>{name}</option>{/each}
+              </select>
+            </label>
+          {/if}
           <div class="row"><button class="primary"><Plus size={16} />Add</button></div>
         </form>
         <div>
@@ -481,6 +499,10 @@
     padding-inline: 0.6rem;
     border: 0;
     background: transparent;
+  }
+  /* The mode it is in already. */
+  .pop > button[aria-pressed='true'] {
+    opacity: 1;
   }
   .pop > button:hover:not(:disabled) {
     background: color-mix(in srgb, var(--fg) 8%, transparent);
