@@ -18,6 +18,7 @@
   let month = $state(null);
   const shownMonth = $derived(month ?? day.slice(0, 7));
   let width = $state(400);
+  const coarse = matchMedia('(pointer: coarse)').matches;
   const wide = $derived(width >= 700);
 
   const data = $derived(cache.calendar ?? { todos: [], events: [], habits: [], feeds: [], google: [], connected: false, planner: null });
@@ -125,19 +126,21 @@
       }),
   ]);
 
-  // Dragging a block moves it; its lower edge changes how long it is.
+  // Dragging a block moves it; its edges change when it starts and ends. A mouse
+  // drags at once. A finger rests on a block to lift it, since one that moves
+  // straight away is scrolling; the block it lifted keeps round handles, and
+  // follows at once from then on.
   let drag = $state(null);
+  let chosen = $state(null);
   let grid = $state();
   const SHORTEST = 24;
 
   // Side by side where they overlap, counting the height a short block really takes.
   const blocks = $derived.by(() => {
+    const list = timed.map((b) => ({ ...b })).sort((a, b) => a.from - b.from || b.to - a.to);
     // The block in hand lies over the rest, which keep still until it is let go.
-    const held = drag?.active && drag.moved ? timed.find((b) => b.key === drag.key) : null;
-    const list = timed
-      .filter((b) => b !== held)
-      .map((b) => ({ ...b }))
-      .sort((a, b) => a.from - b.from || b.to - a.to);
+    // It keeps its place in the page: a phone forgets a touch whose element moves.
+    const held = drag?.active && drag.moved ? list.find((b) => b.key === drag.key) : null;
     let group = [];
     let end = 0;
     const place = () => {
@@ -152,14 +155,20 @@
       group = [];
     };
     for (const b of list) {
+      if (b === held) continue;
       if (b.from >= end) place();
       group.push(b);
       end = Math.max(end, b.to, b.from + SHORTEST);
     }
     place();
-    if (held) list.push({ ...held, ...shifted(drag), dragged: true, column: 0, columns: 1 });
+    const top = { dragged: true, column: 0, columns: 1 };
+    if (held) Object.assign(held, shifted(drag), top);
+    else if (drag?.mode === 'place' && drag.start != null) list.push({ ...drag.block, from: drag.start, to: drag.start + drag.to, ...top });
     return list;
   });
+  // Where the handles go, and which times to show beside the day.
+  const handled = $derived(blocks.find((b) => b.key === chosen && !fixed(b.kind)));
+  const inHand = $derived(blocks.find((b) => b.dragged));
 
   const wake = $derived(data.planner ? minute(data.planner.wake) : 7 * 60);
   const sleep = $derived.by(() => {
@@ -203,45 +212,94 @@
 
   function shifted({ mode, from, to, by }) {
     if (mode === 'size') return { from, to: Math.min(24 * 60 - 1, Math.max(from + 15, to + by)) };
+    if (mode === 'start') return { from: Math.max(0, Math.min(to - 15, from + by)), to };
     const start = Math.min(24 * 60 - (to - from), Math.max(0, from + by));
     return { from: start, to: start + (to - from) };
   }
 
+  const quarter = (minutes) => Math.round(minutes / 15) * 15;
+  // The minute of the day at a height on the screen.
+  function minuteAt(y) {
+    const box = grid.getBoundingClientRect();
+    return (first + ((y - box.top) / box.height) * (last - first)) * 60;
+  }
+
   function press(event, block, mode) {
-    if (event.button > 0 || event.target.closest('input, button.act')) return;
+    if (event.button > 0 || event.target.closest('input, button.act, .mark')) return;
     event.stopPropagation();
-    drag = { key: block.key, block, mode, from: block.from, to: block.to, by: 0, x: event.clientX, y: event.clientY, active: false, moved: false };
+    const finger = event.pointerType !== 'mouse';
+    if (chosen !== block.key) chosen = null;
+    const { clientX: x, clientY: y } = event;
+    drag = { key: block.key, block, mode, finger, from: block.from, to: block.to, by: 0, x, y, px: x, py: y, grabbed: minuteAt(y), active: false, moved: false };
     if (fixed(block.kind)) return;
-    // A mouse drags at once; a finger must rest first, or it is scrolling.
-    if (event.pointerType === 'mouse') drag.active = true;
+    if (!finger || chosen) drag.active = true;
     else
       drag.timer = setTimeout(() => {
-        drag.active = true;
+        drag.active = drag.lifted = true;
+        if (mode !== 'place') chosen = drag.key;
         navigator.vibrate?.(15);
       }, 300);
   }
 
   function moved(event) {
     if (!drag) return;
-    const dy = event.clientY - drag.y;
-    if (Math.abs(dy) > 6 || Math.abs(event.clientX - drag.x) > 6) drag.moved = true;
-    if (!drag.active) {
-      if (drag.moved) cancel();
+    drag.px = event.clientX;
+    drag.py = event.clientY;
+    if (Math.abs(drag.py - drag.y) > 6 || Math.abs(drag.px - drag.x) > 6) drag.moved = true;
+    if (drag.active) follow();
+    else if (drag.moved) cancel();
+  }
+
+  // Onto the quarter hour that is nearest to the finger.
+  function follow() {
+    const { mode, from, to, px, py, grabbed } = drag;
+    if (mode === 'place') {
+      const box = grid.getBoundingClientRect();
+      const inside = px > box.left && px < box.right && py > box.top && py < box.bottom;
+      drag.start = inside && drag.moved ? Math.min(24 * 60 - to, Math.max(0, quarter(minuteAt(py) - to / 2))) : null;
       return;
     }
-    const perMinute = grid.offsetHeight / ((last - first) * 60);
-    // Onto the quarter hour.
-    const target = Math.round((drag.from + dy / perMinute) / 15) * 15;
-    const end = Math.round((drag.to + dy / perMinute) / 15) * 15;
-    drag.by = drag.mode === 'size' ? end - drag.to : target - drag.from;
+    const edge = mode === 'size' ? to : from;
+    drag.by = quarter(edge + minuteAt(py) - grabbed) - edge;
   }
+
+  // Near the end of what is shown the page goes along.
+  $effect(() => {
+    if (!drag?.active) return;
+    const card = grid.closest('.main');
+    const own = card.scrollHeight > card.clientHeight && getComputedStyle(card).overflowY === 'auto';
+    const box = own ? card : document.scrollingElement;
+    const menu = document.querySelector('nav.menu').getBoundingClientRect();
+    const end = own ? null : menu.top > innerHeight / 2 ? menu.top : innerHeight;
+    let frame;
+    const go = () => {
+      frame = requestAnimationFrame(go);
+      if (!drag?.moved) return;
+      const shown = own ? card.getBoundingClientRect() : { top: 0, bottom: end };
+      const over = Math.min(0, drag.py - shown.top - 64) || Math.max(0, drag.py - shown.bottom + 64);
+      const before = box.scrollTop;
+      if (over) box.scrollTop += Math.max(-10, Math.min(10, over / 5));
+      if (box.scrollTop !== before) follow();
+    };
+    go();
+    return () => cancelAnimationFrame(frame);
+  });
+
+  const open = (block) => (editing = { ...block, start: clock(block.from), length: block.to - block.from, date: day });
+  // A tap opens a block at its click, not before: a window that opened when the
+  // finger left would get that click itself, and close. One that ends a drag does nothing.
+  let dragged = false;
 
   async function release() {
     if (!drag) return;
     const was = drag;
     cancel();
-    if (!was.moved) editing = { ...was.block, start: clock(was.from), length: was.to - was.from, date: day };
-    else if (was.active && was.by) {
+    dragged = was.active && (was.moved || !!was.lifted);
+    if (was.mode === 'place') {
+      if (was.start == null) return;
+      if (was.finger) chosen = was.key;
+      await put(was.block, { title: was.block.title, date: day, start: clock(was.start), length: was.to });
+    } else if (was.active && was.moved && was.by) {
       const { from, to } = shifted(was);
       await put(was.block, { title: was.block.title, date: day, start: clock(from), length: to - from });
     }
@@ -347,16 +405,6 @@
     await saved();
   }
 
-  // Dropping a task from the list onto the timeline gives it that time.
-  async function dropped(event) {
-    event.preventDefault();
-    const todo = data.todos.find((t) => String(t.id) === event.dataTransfer.getData('text/plain'));
-    if (!todo) return;
-    const at = first * 60 + ((event.clientY - grid.getBoundingClientRect().top) / grid.offsetHeight) * (last - first) * 60;
-    const start = clock(Math.max(0, Math.round(at / 15) * 15));
-    await put({ ...todo, kind: 'task' }, { title: todo.title, date: day, start, length: todo.minutes || LENGTH });
-  }
-
   async function mark(habit, value) {
     await api('PUT', `habits/${habit.id}/days/${day}`, { value });
     await load();
@@ -396,7 +444,15 @@
   }
 </script>
 
-<svelte:window onpointermove={moved} onpointerup={release} onpointercancel={cancel} />
+<!-- A finger that rests asks Firefox for a menu, and the touch would end there. -->
+<svelte:window
+  onpointerdowncapture={() => (dragged = false)}
+  onpointerdown={() => (chosen = null)}
+  onpointermove={moved}
+  onpointerup={release}
+  onpointercancel={cancel}
+  oncontextmenu={(e) => drag?.finger && e.preventDefault()}
+/>
 
 <div class="calendar" bind:clientWidth={width}>
   <form class="card quickadd" onsubmit={add}>
@@ -466,10 +522,15 @@
 
     {#if untimed.length}
       <div class="card">
-        <h2>Any time <span>· drag onto the day</span></h2>
+        <h2>Any time <span>· {coarse ? 'hold, then drag onto the day' : 'drag onto the day'}</span></h2>
         <ul>
           {#each untimed as todo (todo.id)}
-            <li class="line" draggable="true" ondragstart={(e) => e.dataTransfer.setData('text/plain', String(todo.id))}>
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <li
+              class={['line', 'loose', { lifted: drag?.active && drag.key === `task${todo.id}` }]}
+              onpointerdown={(e) => press(e, { ...todo, kind: 'task', key: `task${todo.id}`, from: 0, to: todo.minutes || LENGTH }, 'place')}
+              onclickcapture={(e) => dragged && e.stopPropagation()}
+            >
               <input type="checkbox" class="pri{todo.priority}" checked={todo.done} onchange={() => tick(todo)} aria-label="Done: {todo.title}" />
               <button class={['text', { done: todo.done }]} onclick={() => (editing = { ...todo, kind: 'task', date: day, start: '', length: todo.minutes })}>{todo.title}</button>
               {#if todo.minutes}<span class="muted">{long(todo.minutes)}</span>{/if}
@@ -494,7 +555,7 @@
   <div class="card main">
     {#if problem}<p class="error" role="alert">{problem}</p>{/if}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="timeline" bind:this={grid} style:height="{(last - first) * HOUR}rem" ondragover={(e) => e.preventDefault()} ondrop={dropped}>
+    <div class="timeline" bind:this={grid} style:height="{(last - first) * HOUR}rem">
       {#each Array.from({ length: last - first }, (_, i) => first + i) as hour (hour)}
         <div class={['hour', { night: hour * 60 < wake || hour * 60 >= sleep }]} style:top="{(hour - first) * HOUR}rem" style:height="{HOUR}rem"><span class="muted">{clock(hour * 60)}</span></div>
       {/each}
@@ -502,7 +563,7 @@
         {#if day === today && now() >= first * 60 && now() <= last * 60}<div class="nowline" style:top="{((now() - first * 60) / 60) * HOUR}rem"></div>{/if}
         {#each blocks as block (block.key)}
           <div
-            class={['block', block.kind, { done: block.done, maybe: block.maybe, short: block.to - block.from < 45, dragged: block.dragged }]}
+            class={['block', block.kind, { done: block.done, maybe: block.maybe, short: block.to - block.from < 45, dragged: block.dragged, chosen: block === handled }]}
             style:--habit={block.kind === 'habit' ? COLORS[block.color] : null}
             style:top="{((block.from - first * 60) / 60) * HOUR}rem"
             style:height="{(Math.max(block.to - block.from, SHORTEST) / 60) * HOUR}rem"
@@ -513,7 +574,8 @@
             aria-label="{block.title}, {clock(block.from)} to {clock(block.to)}"
             title="{block.title} · {clock(block.from)}–{clock(block.to)}"
             onpointerdown={(e) => press(e, block, 'move')}
-            onkeydown={(e) => e.key === 'Enter' && (editing = { ...block, start: clock(block.from), length: block.to - block.from, date: day })}
+            onclick={(e) => dragged || e.target.closest('input, button') || open(block)}
+            onkeydown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(block)}
           >
             {#if block.kind === 'habit'}<HabitMark habit={block} {day} set={(value) => mark(block, value)} />{/if}
             {#if block.kind === 'task'}<input type="checkbox" class="pri{block.priority}" checked={block.done} onchange={() => tick(block)} aria-label="Done: {block.title}" />{/if}
@@ -521,11 +583,24 @@
             {#if !fixed(block.kind)}<i class="resize" onpointerdown={(e) => press(e, block, 'size')}></i>{/if}
           </div>
         {/each}
+        {#if handled}
+          {@const at = (minutes) => `${((minutes - first * 60) / 60) * HOUR}rem`}
+          <i class="handle start" style:top={at(handled.from)} style:left="{((handled.column + 1) / handled.columns) * 100}%" onpointerdown={(e) => press(e, handled, 'start')}></i>
+          <i class="handle end" style:top={at(handled.to)} style:left="{(handled.column / handled.columns) * 100}%" onpointerdown={(e) => press(e, handled, 'size')}></i>
+        {/if}
       </div>
+      {#if inHand}
+        <b class="at" style:top="{((inHand.from - first * 60) / 60) * HOUR}rem">{clock(inHand.from)}</b>
+        <b class="at" style:top="{((inHand.to - first * 60) / 60) * HOUR}rem">{clock(inHand.to)}</b>
+      {/if}
     </div>
-    <p class="muted">Drag to move, pull the lower edge to resize (on a phone, hold first). Tap to edit.{data.connected ? ' Changes go to Google Calendar.' : ''}</p>
+    <p class="muted">{coarse ? 'Hold a block to lift it, then move it or pull its round handles.' : 'Drag to move, pull the lower edge to resize.'} Tap to edit.{data.connected ? ' Changes go to Google Calendar.' : ''}</p>
   </div>
 </div>
+
+{#if drag?.mode === 'place' && drag.active && (drag.moved || drag.lifted) && drag.start == null}
+  <div class="carried" style:left="{drag.px}px" style:top="{drag.py}px">{drag.block.title}</div>
+{/if}
 
 {#if editing}
   <div class="modal" role="presentation" onclick={(e) => e.target === e.currentTarget && (editing = null)}>

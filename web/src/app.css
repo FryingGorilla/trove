@@ -389,9 +389,22 @@ progress { width: 100%; height: 0.6rem; }
 .block input { width: 0.95rem; height: 0.95rem; margin: 0.05rem 0 0; }
 .block .mark { flex: none; height: 1.1rem; min-width: 1.5rem; padding: 0; }
 .resize { position: absolute; inset: auto 0 0; height: 0.5rem; cursor: ns-resize; }
+/* A block lifted by a finger follows it at once, and so do its handles. */
+.block.chosen { z-index: 3; touch-action: none; outline: 2px solid var(--accent); outline-offset: -1px; }
+/* At the upper right and lower left, clear of the checkbox; the room for the finger lies mostly outside. */
+.handle { position: absolute; z-index: 4; width: 2.75rem; height: 2.75rem; touch-action: none; cursor: ns-resize; }
+.handle::after { content: ''; position: absolute; width: 1rem; height: 1rem; border: 3px solid var(--accent); border-radius: 50%; background: var(--surface); }
+.handle.start { margin: -2rem 0 0 -2.75rem; }
+.handle.start::after { top: 1.5rem; right: 0.75rem; }
+.handle.end { margin-top: -0.75rem; }
+.handle.end::after { top: 0.25rem; left: 0.75rem; }
+/* Over the hours at the side, which it replaces where they meet. */
+.at { position: absolute; left: 0; z-index: 2; margin-top: 1px; padding-right: 0.2rem; background: var(--surface); color: var(--accent); font-size: 0.7rem; }
+.loose { cursor: grab; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.loose.lifted { opacity: 0.45; }
+.carried { position: fixed; z-index: 30; max-width: 16rem; padding: 0.5rem 0.75rem; overflow: hidden; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 18px rgb(0 0 0 / 0.3); font-size: 0.85rem; text-overflow: ellipsis; white-space: nowrap; transform: translate(-50%, -140%); pointer-events: none; }
 .habitchip { color: var(--muted); }
 .habitchip.on { color: var(--habit); border-color: var(--habit); font-weight: 600; }
-.side li[draggable] { cursor: grab; }
 
 /* Inside a note */
 .embed { position: relative; max-width: 100%; margin: 0.25rem 0; }
