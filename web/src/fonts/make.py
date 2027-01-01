@@ -1,13 +1,20 @@
-"""Makes the terminal's font from JetBrains Mono. How to run it: README.md.
+"""Makes the terminal's fonts from JetBrains Mono and Nerd Fonts. How to run it:
+README.md.
 
 xterm draws a terminal from page elements, one line box per row, so arrows, boxes
 and blocks join up only if their shapes reach the edges of that box. The ones here
 go slightly past it, and the page cuts off the rest.
+
+Icons are as wide as two letters but count as one, since a space follows them. A
+font that said so would have each in an element of its own, whose other half the
+next letter's background then covers.
 """
 
 import sys
 from pathlib import Path
 
+from fontTools.pens.boundsPen import BoundsPen
+from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.subset import Options, Subsetter
 from fontTools.ttLib import TTFont
@@ -19,6 +26,9 @@ PAST = 34
 # Sideways, into the part of the prompt whose colour the shape continues.
 BACK = 40
 STROKE = 80
+# An icon's size, and the room before it. After it there is more: what it stands
+# for follows.
+ICON, GAP = 900, 90
 
 KEEP = [
     (0x20, 0x24F),  # Latin
@@ -159,20 +169,77 @@ def dots(font):
         add(font, code, pen.glyph())
 
 
-def rename(font, style):
+def rename(font, family, style, licence):
     names = font["name"]
     credit = names.getDebugName(0)
     names.names = []
     for number, text in {
         0: credit,
-        1: "Trove Mono",
+        1: family,
         2: style,
-        4: f"Trove Mono {style}",
-        6: f"TroveMono-{style}",
-        13: "This Font Software is licensed under the SIL Open Font License, Version 1.1.",
-        14: "https://openfontlicense.org",
+        4: f"{family} {style}",
+        6: f"{family.replace(' ', '')}-{style}",
+        13: licence[0],
+        14: licence[1],
     }.items():
         names.setName(text, number, 3, 1, 0x409)
+
+
+def place(code, box, size):
+    """Where an icon goes: how much to scale it, and how far to move it then."""
+    left, bottom, right, top = box
+    if 0xE0C0 <= code <= 0xE0D7:
+        # Flames, waves and the like, which end a part of the prompt: as tall as
+        # the row, and from the edge they belong to.
+        scale = (TOP - BOTTOM + 2 * PAST) / (top - bottom)
+        # Those for the left end reach back into the letter before.
+        leftward = code in (0xE0C2, 0xE0C3, 0xE0C5, 0xE0C7, 0xE0CA, 0xE0D4, 0xE0D7)
+        x = WIDTH - right * scale if leftward else -left * scale
+        return scale, x, BOTTOM - PAST - bottom * scale
+    # Signs that are no icons have only their own place.
+    room = ICON if code >= 0xE000 else WIDTH
+    scale = room / size
+    return scale, GAP * (room == ICON), MIDDLE - (bottom + top) / 2 * scale
+
+
+def icons(source, letters, target):
+    font = TTFont(source, recalcTimestamp=False)
+    have = TTFont(letters).getBestCmap()
+    options = Options(hinting=False, notdef_outline=True, layout_features=[])
+    subsetter = Subsetter(options)
+    subsetter.populate(unicodes=[c for c in font.getBestCmap() if c not in have])
+    subsetter.subset(font)
+    size, shapes, glyf = font["head"].unitsPerEm, font.getGlyphSet(), font["glyf"]
+    made = {}
+    for code, name in font.getBestCmap().items():
+        if name in made:
+            continue
+        bounds = BoundsPen(shapes)
+        shapes[name].draw(bounds)
+        pen = TTGlyphPen(None)
+        if bounds.bounds:
+            scale, x, y = place(code, bounds.bounds, size)
+            shapes[name].draw(TransformPen(pen, (scale, 0, 0, scale, x, y)))
+        made[name] = pen.glyph()
+    for name, glyph in made.items():
+        glyph.recalcBounds(glyf)
+        glyf[name] = glyph
+        font["hmtx"][name] = (WIDTH, getattr(glyph, "xMin", 0))
+    font["head"].unitsPerEm = 1000
+    for table, top, bottom in [
+        (font["hhea"], "ascent", "descent"),
+        (font["OS/2"], "sTypoAscender", "sTypoDescender"),
+    ]:
+        setattr(table, top, TOP)
+        setattr(table, bottom, BOTTOM)
+    font["OS/2"].usWinAscent, font["OS/2"].usWinDescent = TOP, -BOTTOM
+    rename(font, "Trove Symbols", "Regular", [
+        "MIT; each icon set keeps its own licence, listed at the address.",
+        "https://github.com/ryanoasis/nerd-fonts/blob/master/license-audit.md",
+    ])
+    font.flavor = "woff2"
+    font.save(target)
+    print(target, target.stat().st_size, len(made), "icons")
 
 
 def make(source, style, target):
@@ -184,7 +251,10 @@ def make(source, style, target):
     stretch(font)
     prompt_ends(font)
     dots(font)
-    rename(font, style)
+    rename(font, "Trove Mono", style, [
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1.",
+        "https://openfontlicense.org",
+    ])
     font.flavor = "woff2"
     font.save(target)
     print(target, target.stat().st_size)
@@ -194,3 +264,4 @@ if __name__ == "__main__":
     source, target = Path(sys.argv[1]), Path(__file__).parent
     for style in ("Regular", "Bold"):
         make(source / f"JetBrainsMonoNL-{style}.ttf", style, target / f"mono-{style.lower()}.woff2")
+    icons(Path(sys.argv[2]), target / "mono-regular.woff2", target / "symbols.woff2")

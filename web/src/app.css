@@ -31,7 +31,8 @@ html { scrollbar-gutter: stable; }
 /* For the terminal: see fonts/README.md. */
 @font-face { font-family: 'Trove Mono'; src: url('./fonts/mono-regular.woff2') format('woff2'); font-display: block; }
 @font-face { font-family: 'Trove Mono'; src: url('./fonts/mono-bold.woff2') format('woff2'); font-weight: bold; font-display: block; }
-@font-face { font-family: 'Trove Symbols'; src: url('./fonts/symbols.woff2') format('woff2'); font-display: block; }
+/* For every weight, or browsers thicken the icons in bold text themselves. */
+@font-face { font-family: 'Trove Symbols'; src: url('./fonts/symbols.woff2') format('woff2'); font-weight: 100 900; font-display: block; }
 body { min-height: 100dvh; margin: 0; background: var(--bg); color: var(--fg); }
 main { max-width: 42rem; margin: 0 auto; padding: 1.1rem 0.9rem calc(var(--nav) + 2.5rem); animation: appear 0.12s ease-out; }
 @keyframes appear { from { opacity: 0.4; } }
