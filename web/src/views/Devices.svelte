@@ -1,15 +1,16 @@
 <script>
   import { Copy, KeyRound, Plus, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
+  import { cache } from '../lib/cache.svelte.js';
   import { since } from '../lib/ago.js';
 
   let { refresh } = $props();
-  let devices = $state(null);
+  const devices = $derived(cache.devices);
   let name = $state('');
   let made = $state(null);
   let copied = $state(false);
 
-  const load = async () => (devices = await api('GET', 'devices'));
+  const load = async () => (cache.devices = await api('GET', 'devices'));
   $effect(() => {
     refresh;
     load().catch(() => {});

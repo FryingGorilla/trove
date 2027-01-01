@@ -57,10 +57,11 @@
 
 {#if part === 'general'}
   {#if window.TroveApp}
+    {@const tablet = navigator.userAgent.includes('TroveTablet')}
     <section class="card">
-      <h2>This phone</h2>
-      <p class="muted">The server it connects to, and which apps’ notifications go to the inbox.</p>
-      <button onclick={() => window.TroveApp.openSettings()}><Smartphone size={16} />Phone settings</button>
+      <h2>{tablet ? 'This tablet' : 'This phone'}</h2>
+      <p class="muted">{tablet ? 'Brightness, sound, Wi-Fi, when the screen goes dark, and the pattern.' : 'The server it connects to, and which apps’ notifications go to the inbox.'}</p>
+      <button onclick={() => window.TroveApp.openSettings()}><Smartphone size={16} />{tablet ? 'Tablet settings' : 'Phone settings'}</button>
     </section>
   {/if}
   <section class="card">

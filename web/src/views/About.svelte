@@ -1,15 +1,16 @@
 <script>
   import { Info } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
+  import { cache } from '../lib/cache.svelte.js';
   import { local } from '../lib/zone.js';
 
   let { refresh } = $props();
 
-  let about = $state(null);
+  const about = $derived(cache.version);
 
   $effect(() => {
     refresh;
-    api('GET', 'version').then((a) => (about = a), () => {});
+    api('GET', 'version').then((a) => (cache.version = a), () => {});
   });
 
   // "1a2b3c4 2026-12-30": the commit and its day.

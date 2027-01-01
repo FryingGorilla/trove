@@ -2,16 +2,14 @@
   // What models may do without asking, and who checks in "auto".
   import { Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
+  import { cache, loadApprovals as load } from '../lib/cache.svelte.js';
   import ModelPicker from './ModelPicker.svelte';
 
   let { refresh } = $props();
-  let rules = $state(null);
-  let reviewer = $state(null);
+  const rules = $derived(cache.approvals?.rules);
+  const reviewer = $derived(cache.approvals?.reviewer);
   let problem = $state('');
 
-  async function load() {
-    [rules, reviewer] = await Promise.all([api('GET', 'ai/rules'), api('GET', 'ai/reviewer')]);
-  }
   $effect(() => {
     refresh;
     load().catch(() => {});

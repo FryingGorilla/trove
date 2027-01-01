@@ -1,15 +1,16 @@
 <script>
   import { Copy, ExternalLink, KeyRound, Lock, SquareTerminal, Upload } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
+  import { cache } from '../lib/cache.svelte.js';
   import { run } from '../lib/terminal.svelte.js';
 
   let { refresh } = $props();
 
-  let vault = $state(null);
+  const vault = $derived(cache.vault);
   let token = $state('');
   let copied = $state(false);
 
-  const load = () => api('GET', 'vault').then((v) => (vault = v), () => {});
+  const load = () => api('GET', 'vault').then((v) => (cache.vault = v), () => {});
 
   $effect(() => {
     refresh;

@@ -1,13 +1,15 @@
 <script>
   import { Cpu, Plus, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
+  import { cache } from '../lib/cache.svelte.js';
 
   let { refresh } = $props();
-  let hosts = $state(null);
+  const form = (found) => found.map((h) => ({ ...h, token: '' }));
+  let hosts = $state(cache.hosts && form(cache.hosts));
   let said = $state('');
 
   async function load() {
-    hosts = (await api('GET', 'ai/hosts')).map((h) => ({ ...h, token: '' }));
+    hosts = form((cache.hosts = await api('GET', 'ai/hosts')));
   }
   $effect(() => {
     refresh;

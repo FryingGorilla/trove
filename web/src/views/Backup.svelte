@@ -2,20 +2,22 @@
   import { local } from '../lib/zone.js';
   import { CloudUpload, Play, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
+  import { cache } from '../lib/cache.svelte.js';
 
   let { refresh } = $props();
 
-  let backup = $state(null);
-  let form = $state({ kind: 'mega', folder: 'trove-backup', encrypt: true, files: true, daily: true, user: '', password: '', address: '', conf: '', phrase: '', code: '' });
+  const backup = $derived(cache.backup);
+  function kept(b) {
+    if (!b?.configured) return {};
+    const { kind, folder, encrypt, files, daily } = b.settings;
+    return { kind, folder, encrypt, files, daily };
+  }
+  let form = $state({ kind: 'mega', folder: 'trove-backup', encrypt: true, files: true, daily: true, user: '', password: '', address: '', conf: '', phrase: '', code: '', ...kept(cache.backup) });
   let said = $state('');
   let busy = $state(false);
 
   async function load() {
-    backup = await api('GET', 'backup');
-    if (backup.configured) {
-      const { kind, folder, encrypt, files, daily } = backup.settings;
-      Object.assign(form, { kind, folder, encrypt, files, daily });
-    }
+    Object.assign(form, kept((cache.backup = await api('GET', 'backup'))));
   }
   $effect(() => {
     refresh;

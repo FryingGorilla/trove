@@ -94,10 +94,37 @@
     if (document.visibilityState !== 'visible') return;
     today = iso(wall());
     refresh++;
+    renew(4000);
   }
+
+  // A page may stay open for days. It loads a newer Trove by itself as you come
+  // back to it, or once it has lain untouched for a while, unless you were in the
+  // middle of something.
+  const mine = new URL(import.meta.url).pathname;
+  const inUse = () =>
+    ['terminal', 'chat'].includes(tab) ||
+    document.querySelector('.modal, .shade') ||
+    [...document.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea, [contenteditable=true]')].some((e) => (e.value ?? e.textContent).trim());
+  async function renew(within) {
+    const asked = Date.now();
+    const page = await fetch('/').then((r) => r.text(), () => '');
+    const newer = page.includes('/assets/') && mine.startsWith('/assets/') && !page.includes(mine);
+    if (newer && Date.now() - asked < within && !inUse()) location.reload();
+  }
+  let touched = Date.now();
+  $effect(() => {
+    const timer = setInterval(() => document.visibilityState === 'visible' && Date.now() - touched > 60_000 && renew(20_000), 120_000);
+    return () => clearInterval(timer);
+  });
 </script>
 
-<svelte:window onhashchange={moved} onkeydown={(e) => e.key === 'Escape' && (more = false)} />
+<svelte:window
+  onhashchange={moved}
+  onpointerdowncapture={() => (touched = Date.now())}
+  onkeydowncapture={() => (touched = Date.now())}
+  onscrollcapture={() => (touched = Date.now())}
+  onkeydown={(e) => e.key === 'Escape' && (more = false)}
+/>
 <svelte:document onvisibilitychange={wake} />
 
 {#if session.signedIn === false}

@@ -6,7 +6,7 @@ import { follow } from './theme.svelte.js';
 
 // What was last loaded, so that changing tabs shows it at once instead of an
 // empty page. null means not loaded yet, which is not the same as empty.
-export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, pairing: null, brief: null, attention: {} });
+export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, pairing: null, brief: null, attention: {}, hosts: null, approvals: null, devices: null, vault: null, backup: null, version: null });
 
 export async function loadGoogle() {
   await api('GET', 'google').then((g) => (cache.google = g), () => {});
@@ -45,6 +45,11 @@ export const loadPending = () =>
     ([changes, computers]) => ((cache.pending = changes), (cache.pairing = computers)),
     () => {},
   );
+
+export const loadApprovals = async () => {
+  const [rules, reviewer] = await Promise.all([api('GET', 'ai/rules'), api('GET', 'ai/reviewer')]);
+  cache.approvals = { rules, reviewer };
+};
 
 // What waits for you, by page: the menu's dots.
 export const loadAttention = () =>
@@ -85,6 +90,13 @@ export function prefetch() {
   get('feeds', 'feeds');
   get('accounts', 'ai/accounts');
   get('errors', 'errors');
+  get('devices', 'devices');
+  get('hosts', 'ai/hosts');
+  get('vault', 'vault');
+  get('backup', 'backup');
+  get('version', 'version');
+  api('GET', 'status?hours=24').then((s) => (cache.status ??= { ...s, hours: 24 }), () => {});
+  loadApprovals().catch(() => {});
   loadGoogle();
   api('GET', 'prefs/appearance').then((a) => follow(a.theme), () => {});
 }
