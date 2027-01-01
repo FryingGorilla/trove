@@ -9,7 +9,7 @@ use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
 #[folder = "web/dist"]
-struct Files;
+pub struct Files;
 
 async fn file(uri: Uri) -> Response {
     let path = match uri.path().trim_start_matches('/') {

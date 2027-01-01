@@ -1,9 +1,9 @@
 <script>
-  import { CalendarOff, Check, ExternalLink, Eye, EyeOff, KeyRound, ListPlus, RefreshCw, Sparkles, Trash2 } from '@lucide/svelte';
+  import { CalendarOff, Check, ExternalLink, Eye, EyeOff, KeyRound, ListPlus, Puzzle, RefreshCw, Sparkles, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { format } from '../lib/dates.js';
-  import { ago } from '../lib/ago.js';
+  import { since } from '../lib/ago.js';
   import * as prefs from '../lib/prefs.js';
   import ModelPicker from './ModelPicker.svelte';
 
@@ -134,9 +134,25 @@
   }
 
   async function forget() {
+    if (!confirm('Sign Trove out of Stuudium? The add-on stops working too, until you add it again.')) return;
     await api('PUT', 'school/stuudium', { cookie: '' });
     await load();
   }
+
+  // The add-on is for desktop browsers of Firefox's family.
+  const takesAddons = /Firefox/.test(navigator.userAgent) && !/Android|Mobile/.test(navigator.userAgent);
+  const seen = $derived(school?.addon && Date.parse(`${school.addon.replace(' ', 'T')}Z`) / 1000);
+  // It reports to Trove as soon as it is in.
+  let adding = $state(false);
+  async function waitForAddon() {
+    adding = true;
+    for (let tries = 0; tries < 60 && adding && !(school?.addon && !school.signed_out); tries++) {
+      await new Promise((done) => setTimeout(done, 3000));
+      await load().catch(() => {});
+    }
+    adding = false;
+  }
+  $effect(() => () => (adding = false));
 
   async function addTask(work, i) {
     await api('POST', 'todos', { title: `${work.subject}: ${work.text}`.slice(0, 200), due: work.due, list: 'school' });
@@ -164,7 +180,9 @@
 </div>
 
 {#if problem}<p class="error" role="alert">{problem}</p>{/if}
-{#each Object.entries(school?.errors ?? {}) as [source, why] (source)}<p class="error">{why.startsWith(source) ? why : `${source}: ${why}`}</p>{/each}
+{#each Object.entries(school?.errors ?? {}) as [source, why] (source)}
+  <p class="error">{why.startsWith(source) ? why : `${source}: ${why}`}{#if source === 'Stuudium' && school.signed_out}. {school.addon ? 'Sign in to Stuudium in your browser and Trove follows by itself.' : 'See Stuudium below.'}{/if}</p>
+{/each}
 
 {#if nextOff && settings?.class}
   <p class="muted icon"><CalendarOff size={15} />{nextOff.from <= today ? `No school: ${nextOff.name} until ${short(nextOff.to)}` : `${nextOff.name} from ${short(nextOff.from)}`}</p>
@@ -269,7 +287,7 @@
 
 {#if school?.stuudium?.homework?.length || school?.stuudium?.grades?.length}
   <section class="card">
-    <h2>Homework <span>· from Stuudium {ago(school.stuudium.fetched)} ago</span></h2>
+    <h2>Homework <span>· from Stuudium {since(school.stuudium.fetched)}</span></h2>
     <ul>
       {#each school.stuudium.homework as work, i (i)}
         <li class="line">
@@ -314,30 +332,44 @@
 {/if}
 
 {#if settings}
-  <details class="card" open={Boolean(school.errors?.Stuudium)}>
+  <details class="card" open={Boolean(school.errors?.Stuudium) || adding}>
     <summary class="icon"><KeyRound size={16} />Stuudium
-      {#if school.errors?.Stuudium}<span class="badge bad">needs you</span>
+      {#if school.errors?.Stuudium || (school.addon && school.signed_out)}<span class="badge bad">needs you</span>
       {:else if school.cookie_set && school.stuudium.fetched}<span class="badge good">connected</span>{/if}
     </summary>
-    <form class="sheet" onsubmit={saveCookie}>
-      {#if school.cookie_set && school.renews === true}
-        <p class="muted">Trove signs itself back in when the session runs out.</p>
-      {:else if school.cookie_set && school.renews === false}
-        <p class="error">These cookies cannot renew themselves: when the session runs out you will have to paste again. See the first step below.</p>
+    <div class="sheet">
+      {#if school.addon}
+        <p>{school.signed_out ? 'Trove has no sign-in right now. Sign in to Stuudium in the browser with the add-on, and Trove follows within seconds.' : 'The add-on in your browser keeps Trove signed in.'}</p>
+        {#if Date.now() / 1000 - seen > 3 * 3600}<p class="muted">The add-on was last heard from {since(seen)}.</p>{/if}
+      {:else}
+        <p>An add-on for LibreWolf can keep Trove signed in: whenever Trove needs it, it hands over that browser's sign-in to Stuudium. There is nothing to copy.</p>
+        {#if takesAddons}
+          <div class="row"><a class="button primary" href="/api/school/addon.xpi?at={encodeURIComponent(location.origin)}" onclick={waitForAddon}><Puzzle size={16} />Add it to this browser</a></div>
+          {#if adding}<p class="muted" role="status">Say yes to both of your browser's questions. Then it connects by itself.</p>{/if}
+        {:else}
+          <p class="muted">To add it, open this page in LibreWolf on your computer.</p>
+        {/if}
       {/if}
+      <p class="muted">When you sign in to Stuudium, tick <strong>“Logi mind tulevikus automaatselt sisse”</strong>, or you will have to sign in there again each time it ends the session. Stuudium offers it once you have signed in from that browser on a few different days.</p>
+      {#if !school.addon && school.cookie_set && !school.signed_out && school.renews !== null}
+        <p class={school.renews ? 'muted' : 'error'}>{school.renews ? 'The cookies you pasted renew themselves: Trove signs itself back in when the session runs out.' : 'The cookies you pasted cannot renew themselves: they work until Stuudium ends the session.'}</p>
+      {/if}
+      <details>
+        <summary class="muted">Paste the cookies yourself, or choose another school</summary>
+        <form class="sheet" onsubmit={saveCookie}>
+          <ol class="muted steps">
+            <li>Sign in to Stuudium in your usual browser.</li>
+            <li>Open the developer tools → Network, tick “Preserve log”, and go to <code>{host || 'htg.ope.ee'}/auth/</code></li>
+            <li>Click that first request and copy its whole “Cookie” request header here.</li>
+          </ol>
+          <label class="field">Your school's Stuudium<input bind:value={host} placeholder="htg.ope.ee" autocapitalize="off" /></label>
+          <label class="field">Cookie<textarea rows="3" bind:value={cookie} placeholder={school.cookie_set ? 'kept; paste to replace' : '_stdmss=…; __stclid=…; …'} autocomplete="off"></textarea></label>
+          <div class="row"><button class="primary" disabled={busy}>Save and fetch</button></div>
+        </form>
+      </details>
       <p class="muted">Stuudium has no personal API, so Trove reads your pages the way your browser does, with its cookies. They are kept on your server and sent only to Stuudium.</p>
-      <ol class="muted steps">
-        <li>Sign in to Stuudium in your usual browser with <strong>“Logi mind tulevikus automaatselt sisse”</strong> ticked. Stuudium offers it once you have signed in from that browser on a few different days.</li>
-        <li>Open the developer tools → Network, tick “Preserve log”, and go to <code>htg.ope.ee/auth/</code></li>
-        <li>Click that first request and copy its whole “Cookie” request header here.</li>
-      </ol>
-      <label class="field">Your school's Stuudium<input bind:value={host} placeholder="htg.ope.ee" autocapitalize="off" /></label>
-      <label class="field">Cookie<textarea rows="3" bind:value={cookie} placeholder={school.cookie_set ? 'kept; paste to replace' : '_stdmss=…; __stclid=…; …'} autocomplete="off"></textarea></label>
-      <div class="row">
-        <button class="primary" disabled={busy}>Save and fetch</button>
-        {#if school.cookie_set}<button type="button" class="danger" onclick={forget}>Forget the cookie</button>{/if}
-      </div>
-    </form>
+      {#if school.cookie_set || school.addon}<div class="row"><button class="danger" onclick={forget}>Sign Trove out of Stuudium</button></div>{/if}
+    </div>
   </details>
 
   <details class="card">

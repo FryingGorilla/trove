@@ -244,14 +244,23 @@ messages and calendar. New homework becomes a task with its due day (switch it
 off under the timetable); a task you delete is not made again. Pick a model under "What concerns you" and it hides the
 calendar entries meant for others and adds each new infoleht's dates; ones that
 may not be yours are shown but not counted as busy. Stuudium has no personal API,
-so Trove reads the pages with
-the cookie from your signed-in browser. Check that the school's terms allow it,
-and expect to paste a fresh cookie when it runs out.
+so Trove reads the pages with the cookies of your signed-in browser. Check that
+the school's terms allow it.
 
-If you tick “Logi mind tulevikus automaatselt sisse” when you sign in (Stuudium
-offers it once you have signed in from that browser on a few different days) and
-paste the whole Cookie header, Trove signs itself back in when Stuudium ends the
-session. It does not sign in with your password: that is behind a CAPTCHA.
+An add-on for LibreWolf keeps Trove signed in: School > Stuudium > "Add it to this
+browser". When Trove has no sign-in that works, the add-on hands over that
+browser's. If that has run out too, it visits Stuudium for a new one, which works
+if you ticked “Logi mind tulevikus automaatselt sisse” when you signed in
+(Stuudium offers it once you have signed in from that browser on a few different
+days). Its token opens nothing else in Trove. The add-on is unsigned: the browser
+needs `xpinstall.signatures.required` set to false, which ordinary Firefox ignores.
+
+Or paste the whole Cookie header yourself, in the same place. Trove then signs
+itself back in for as long as those cookies allow.
+
+Trove never signs in with your password, Smart-ID or ID-card. Stuudium checks for
+robots there, and a card wants its PIN each time: kept on a server, that PIN would
+open far more than Stuudium.
 
 ## Files
 

@@ -10,6 +10,13 @@ export function ago(at) {
   return new Date(at * 1000).toLocaleDateString(undefined, local({ day: 'numeric', month: 'short' }));
 }
 
+// The same in a sentence: "just now", "5 min ago", "on 3 Jan".
+export function since(at) {
+  const time = ago(at);
+  if (time === 'now') return 'just now';
+  return / (min|h|d)$/.test(time) ? `${time} ago` : `on ${time}`;
+}
+
 export function size(bytes) {
   const units = ['B', 'kB', 'MB', 'GB', 'TB'];
   let i = 0;

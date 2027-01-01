@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "Trove for Stuudium",
+  "version": "1.0",
+  "description": "While you are signed in to Stuudium in this browser, your Trove is too.",
+  "icons": { "192": "icon.png" },
+  "permissions": ["alarms", "cookies"],
+  "background": { "scripts": ["trove.js", "background.js"] },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "stuudium@trove",
+      "data_collection_permissions": { "required": ["authenticationInfo"] }
+    }
+  }
+}

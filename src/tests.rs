@@ -411,6 +411,39 @@ async fn browsers_keep_what_cannot_change() {
 }
 
 #[tokio::test]
+async fn the_addon_opens_one_door() {
+    let s = server();
+    let (file, door) = (
+        "/api/school/addon.xpi?at=https://trove",
+        "/api/school/stuudium",
+    );
+    // It is made for the Trove that it comes from, and only for you.
+    s.send("GET", file, "", 400, &[("host", "elsewhere")]).await;
+    s.send("GET", file, "", 401, &[("host", "trove"), ("cookie", "")])
+        .await;
+    let token = async || {
+        let made = s.send("GET", file, "", 200, &[("host", "trove")]).await;
+        assert!(made.starts_with("PK") && made.contains(r#""https://trove/*""#));
+        let (_, rest) = made.split_once(r#""token":""#).unwrap();
+        format!("Bearer {}", rest.split('"').next().unwrap())
+    };
+    let first = token().await;
+    let second = token().await;
+    let with = |token: &'static str| [("cookie", ""), ("authorization", token)];
+    // A browser asks twice: the one it did not use is gone.
+    let (first, second) = (first.leak(), second.leak());
+    s.send("GET", door, "", 401, &with(first)).await;
+    let answer = s.send("GET", door, "", 200, &with(second)).await;
+    assert_eq!(answer, r#"{"needed":true}"#);
+    for other in ["/api/school", "/api/todos", "/api/devices", "/dav/", file] {
+        s.send("GET", other, "", 401, &with(second)).await;
+    }
+    // Signing Trove out of Stuudium takes the token back.
+    s.call("PUT", door, r#"{"cookie":""}"#, 200).await;
+    s.send("GET", door, "", 401, &with(second)).await;
+}
+
+#[tokio::test]
 async fn terminal_needs_our_page_and_a_session() {
     let s = server();
     s.send("GET", "/api/terminal", "", 401, &[("cookie", "")])

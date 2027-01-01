@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,6 +39,8 @@ pub const MODULE: Module = Module {
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
             created TEXT NOT NULL DEFAULT (datetime('now')),
             seen TEXT NOT NULL DEFAULT '')",
+        // The one path a token opens; empty for all of them.
+        "ALTER TABLE devices ADD COLUMN scope TEXT NOT NULL DEFAULT ''",
     ],
     tables: &[],
     routes,
@@ -138,7 +141,7 @@ fn app_token(headers: &HeaderMap) -> Option<String> {
     plain.split_once(':').map(|(_, password)| password.into())
 }
 
-fn known_device(db: &Db, headers: &HeaderMap) -> bool {
+fn known_device(db: &Db, headers: &HeaderMap, path: &str) -> bool {
     let Some(token) = app_token(headers) else {
         return false;
     };
@@ -146,8 +149,8 @@ fn known_device(db: &Db, headers: &HeaderMap) -> bool {
     let digest = digest(&token);
     let known = conn
         .query_row(
-            "SELECT count(*) > 0 FROM devices WHERE token = ?1",
-            [&digest],
+            "SELECT count(*) > 0 FROM devices WHERE token = ?1 AND scope IN ('', ?2)",
+            [&digest, path],
             |r| r.get(0),
         )
         .unwrap_or(false);
@@ -170,7 +173,7 @@ pub async fn require(State(db): State<Db>, request: Request, next: Next) -> Resp
     let dav = path == "/dav" || path.starts_with("/dav/");
     if dav {
         // Only tokens: a browser must not reach the files with its cookie.
-        if !known_device(&db, headers) {
+        if !known_device(&db, headers, path) {
             return (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Basic realm=\"Trove\"")],
@@ -183,7 +186,7 @@ pub async fn require(State(db): State<Db>, request: Request, next: Next) -> Resp
         // A computer asking to be paired: it only leaves a note for you.
         && !(path == "/api/pair" && request.method() == Method::POST)
         && !signed_in(&db, headers)
-        && !known_device(&db, headers)
+        && !known_device(&db, headers, path)
     {
         return (StatusCode::UNAUTHORIZED, "sign in first").into_response();
     }
@@ -251,6 +254,35 @@ async fn remove_device(
         db.lock()
             .execute("DELETE FROM devices WHERE id = ?1", [id])?,
     )
+}
+
+/// A new token that opens only `path`. Those made for it and never used are
+/// dropped: a browser asks for an add-on's file more than once.
+pub fn limited_token(db: &Db, name: &str, path: &str) -> Result<String> {
+    let token = random_hex().map_err(Error::Internal)?;
+    let conn = db.lock();
+    conn.execute("DELETE FROM devices WHERE scope = ?1 AND seen = ''", [path])?;
+    conn.execute(
+        "INSERT INTO devices (name, token, scope) VALUES (?1, ?2, ?3)",
+        (name, digest(&token), path),
+    )?;
+    Ok(token)
+}
+
+/// When a token that opens only `path` was last used, if one ever was.
+pub fn last_seen(conn: &Connection, path: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT max(seen) FROM devices WHERE scope = ?1 AND seen != ''",
+        [path],
+        |r| r.get(0),
+    )
+    .unwrap_or_default()
+}
+
+/// Takes back the tokens that open only `path`.
+pub fn drop_limited(conn: &Connection, path: &str) -> Result<()> {
+    conn.execute("DELETE FROM devices WHERE scope = ?1", [path])?;
+    Ok(())
 }
 
 /// Starts a session and returns its token. Only the token's hash is stored.

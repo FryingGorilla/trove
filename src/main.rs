@@ -2,6 +2,7 @@
 //!
 //! It listens on localhost only: publish it with `tailscale serve`, so that only
 //! your own devices can reach it. Signing in is required on top of that.
+mod addon;
 mod agent;
 mod ai;
 mod attention;
@@ -134,6 +135,7 @@ fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
         .merge(weather::routes(&weather))
         .merge(today::routes(&weather, &google))
         .merge(attention::routes())
+        .merge(addon::routes())
         .merge(pair::routes(dir))
         .merge(vault::routes(dir))
         .merge(version::routes())

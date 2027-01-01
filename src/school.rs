@@ -2,15 +2,16 @@
 //! Gymnasium's public pages, and homework, grades and messages from Stuudium.
 //!
 //! Stuudium has no API for personal use, so its pages are read as your browser
-//! would, with the cookies you paste in. They are sent only to *.ope.ee. Signing
-//! in with a password is behind a bot check, so Trove never does that: it renews
-//! its session the way the browser does, with "log me in automatically".
+//! would, with your browser's cookies: its add-on (`addon.rs`) hands them over, or
+//! you paste them in. They are sent only to *.ope.ee. Every other way in wants you
+//! there, for a PIN or a check for robots, so Trove never tries: it renews its
+//! session the way the browser does, with "log me in automatically".
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::TimeZone as _;
 use chrono::{Datelike, Days, NaiveDate};
@@ -24,15 +25,16 @@ use crate::ai::{Choice, download};
 use crate::error::{Error, Result};
 use crate::prefs::{Section, get_section, keep_secret, secret};
 use crate::store::{Db, Module};
-use crate::{calendar, day, inbox};
+use crate::{addon, auth, calendar, day, inbox};
 
 const SITE: &str = "https://www.htg.tartu.ee";
 /// The school's Stuudium, when no other is given.
 const STUUDIUM: &str = "htg.ope.ee";
 /// The cookie that lasts one sign-in.
 const SESSION: &str = "_stdmss";
-const SIGNED_OUT: &str = "Stuudium signed Trove out. Paste the cookies again, having ticked \
-    “Logi mind tulevikus automaatselt sisse” when you signed in";
+const SIGNED_OUT: &str = "Stuudium signed Trove out";
+/// The browser that handed them over may not be yours alone.
+const SOMEBODY_ELSE: &str = "Stuudium in your browser belongs to somebody else now";
 
 pub const MODULE: Module = Module {
     name: "school",
@@ -1048,19 +1050,26 @@ fn keep_opening_posts(messages: &mut [inbox::New], from: i64) {
     }
 }
 
-async fn stuudium(db: &Db, host: &str) -> std::result::Result<(), String> {
+async fn stuudium(db: &Db, site: &str) -> std::result::Result<(), String> {
     let cookie = secret(&db.lock(), "stuudium.cookie");
     if cookie.is_empty() {
         return Ok(());
     }
-    let mut session = Session::new(&format!("https://{host}"), &cookie)?;
+    let mut session = Session::new(site, &cookie)?;
     let result = async {
+        // Your browser helps out when they run out: no need to try it now.
         let (known, _): (Option<bool>, _) = cached(&db.lock(), "renews");
-        if known.is_none() {
+        let helped = auth::last_seen(&db.lock(), addon::DOOR).is_some();
+        if known.is_none() && !helped {
             keep(db, "renews", &session.renews().await?)?;
         }
         let home = session.get("/", false).await?;
         let id = student(&home).ok_or("no student found: is the cookie still good?")?;
+        let (before, _): (String, _) = cached(&db.lock(), "student");
+        if !before.is_empty() && before != id {
+            return Err(SOMEBODY_ELSE.into());
+        }
+        keep(db, "student", &id)?;
         let page = session.get(&format!("/grades/student/{id}"), false).await?;
         let marks = grades(&page);
         keep(db, "stuudium", &marks)?;
@@ -1103,8 +1112,15 @@ async fn stuudium(db: &Db, host: &str) -> std::result::Result<(), String> {
     .await;
     // The cookies are renewed as they are used. Signed out, the old ones stay:
     // it may have been Stuudium's moment of trouble, not the session's end.
-    if !matches!(&result, Err(why) if why == SIGNED_OUT) {
-        let _ = keep_secret(&db.lock(), "stuudium.cookie", &session.header());
+    let cookies = match &result {
+        Err(why) if why == SIGNED_OUT => cookie.clone(),
+        Err(why) if why == SOMEBODY_ELSE => String::new(),
+        _ => session.header(),
+    };
+    let conn = db.lock();
+    // Unless new ones came while this was fetching.
+    if secret(&conn, "stuudium.cookie") == cookie {
+        let _ = keep_secret(&conn, "stuudium.cookie", &cookies);
     }
     result
 }
@@ -1134,11 +1150,10 @@ async fn refresh(db: &Db, force: bool) {
             errors.insert("Infoleht", why);
         }
     }
-    let host = match settings.stuudium.is_empty() {
-        true => STUUDIUM,
-        false => &settings.stuudium,
-    };
-    if cookie_set && let Err(why) = stuudium(db, host).await {
+    // The one that tests pretend has no certificate.
+    let scheme = if cfg!(test) { "http" } else { "https" };
+    let site = format!("{scheme}://{}", host(&db.lock()));
+    if cookie_set && let Err(why) = stuudium(db, &site).await {
         errors.insert("Stuudium", why);
     }
     for (source, why) in &errors {
@@ -1183,12 +1198,29 @@ pub fn days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate
     out
 }
 
-/// Why the school page needs you, if it does: only you can sign in again.
+/// Your school's Stuudium.
+pub fn host(conn: &Connection) -> String {
+    let settings: Settings = get_section(conn);
+    match settings.stuudium.is_empty() {
+        true => STUUDIUM.into(),
+        false => settings.stuudium,
+    }
+}
+
+/// Whether Trove has no sign-in that works.
+fn signed_out(conn: &Connection) -> bool {
+    secret(conn, "stuudium.cookie").is_empty()
+        || errors(conn)
+            .get("Stuudium")
+            .is_some_and(|w| w == SIGNED_OUT)
+}
+
+/// Why the school page needs you, if it does: only you can sign in again. Without
+/// a sign-in and an add-on to bring one, you are not using Stuudium here.
 pub fn needs_you(conn: &Connection) -> Option<String> {
-    errors(conn)
-        .get("Stuudium")
-        .filter(|why| *why == SIGNED_OUT)
-        .map(|_| "Stuudium signed Trove out".into())
+    let used =
+        !secret(conn, "stuudium.cookie").is_empty() || auth::last_seen(conn, addon::DOOR).is_some();
+    (used && signed_out(conn)).then(|| SIGNED_OUT.into())
 }
 
 /// What went wrong the last time, by source.
@@ -1483,6 +1515,8 @@ fn show_all(conn: &Connection) -> Value {
                 work
             }).collect::<Vec<_>>() },
         "cookie_set": !secret(conn, "stuudium.cookie").is_empty(),
+        "signed_out": signed_out(conn),
+        "addon": auth::last_seen(conn, addon::DOOR),
         "renews": cached::<Option<bool>>(conn, "renews").0,
         "errors": errors,
     })
@@ -1542,9 +1576,17 @@ async fn events(State(db): State<Db>, Query(range): Query<Range>) -> Result<Json
 #[serde(deny_unknown_fields)]
 struct Cookie {
     cookie: String,
+    /// By the add-on, not by you.
+    #[serde(default)]
+    handed: bool,
 }
 
-async fn sign_in(State(db): State<Db>, Json(c): Json<Cookie>) -> Result<StatusCode> {
+/// What the add-on asks: whether to hand over your browser's sign-in.
+async fn needed(State(db): State<Db>) -> Json<Value> {
+    Json(json!({ "needed": signed_out(&db.lock()) }))
+}
+
+async fn sign_in(State(db): State<Db>, Json(c): Json<Cookie>) -> Result<Json<Value>> {
     let found = cookies(&c.cookie);
     let signs_in = found.contains_key(SESSION) || found.contains_key("__stclid");
     if !c.cookie.trim().is_empty() && !signs_in {
@@ -1557,13 +1599,28 @@ async fn sign_in(State(db): State<Db>, Json(c): Json<Cookie>) -> Result<StatusCo
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ");
-    let conn = db.lock();
-    keep_secret(&conn, "stuudium.cookie", &kept)?;
-    conn.execute(
-        "DELETE FROM school_cache WHERE key IN ('stuudium', 'errors', 'renews')",
-        [],
-    )?;
-    Ok(StatusCode::NO_CONTENT)
+    if c.handed {
+        // One that works is not replaced.
+        if signed_out(&db.lock()) {
+            keep_secret(&db.lock(), "stuudium.cookie", &kept)?;
+            refresh(&db, false).await;
+        }
+        return Ok(needed(State(db)).await);
+    }
+    {
+        let conn = db.lock();
+        keep_secret(&conn, "stuudium.cookie", &kept)?;
+        // It may be another account.
+        conn.execute(
+            "DELETE FROM school_cache WHERE key IN ('stuudium', 'errors', 'renews', 'student')",
+            [],
+        )?;
+        if kept.is_empty() {
+            // Or the add-on would bring it right back.
+            auth::drop_limited(&conn, addon::DOOR)?;
+        }
+    }
+    Ok(needed(State(db)).await)
 }
 
 fn routes() -> Router<Db> {
@@ -1572,7 +1629,7 @@ fn routes() -> Router<Db> {
         .route("/api/school/refresh", post(now))
         .route("/api/school/events", get(events))
         .route("/api/school/choose", post(choose))
-        .route("/api/school/stuudium", put(sign_in))
+        .route(addon::DOOR, get(needed).put(sign_in))
 }
 
 #[cfg(test)]
@@ -1888,5 +1945,44 @@ mod tests {
         let mut session = Session::new(&site, "_stdmss=live").unwrap();
         assert!(!session.renews().await.unwrap());
         assert_eq!(session.cookies["_stdmss"], "live");
+    }
+    #[tokio::test]
+    async fn the_addon_brings_your_sign_in() {
+        let site = pretend().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let settings = Settings {
+            stuudium: site.replace("http://", ""),
+            ..Settings::default()
+        };
+        db.lock()
+            .execute(
+                "INSERT INTO prefs VALUES ('school', ?1)",
+                [serde_json::to_string(&settings).unwrap()],
+            )
+            .unwrap();
+        let hand = async |cookie: &str| {
+            let handed = Cookie {
+                cookie: cookie.into(),
+                handed: true,
+            };
+            let answer = sign_in(State(db.clone()), Json(handed)).await.unwrap();
+            answer.0["needed"] == true
+        };
+        let kept = || secret(&db.lock(), "stuudium.cookie");
+
+        assert!(needs_you(&db.lock()).is_none(), "not in use yet");
+        assert!(hand("_stdmss=stale").await, "no good: another is needed");
+        assert!(needs_you(&db.lock()).is_some());
+        assert!(!hand("_stdmss=live").await);
+        assert!(needs_you(&db.lock()).is_none());
+        // One that works is not replaced.
+        assert!(!hand("_stdmss=other").await);
+        assert_eq!(kept(), "_stdmss=live");
+
+        // Somebody else signed in there: nothing of theirs is fetched or kept.
+        keep(&db, "student", &"7").unwrap();
+        assert_eq!(stuudium(&db, &site).await.unwrap_err(), SOMEBODY_ELSE);
+        assert_eq!(kept(), "");
     }
 }

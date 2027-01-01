@@ -1,7 +1,7 @@
 <script>
   import { Copy, KeyRound, Plus, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
-  import { ago } from '../lib/ago.js';
+  import { since } from '../lib/ago.js';
 
   let { refresh } = $props();
   let devices = $state(null);
@@ -34,7 +34,7 @@
     copied = true;
   }
 
-  const seen = (d) => (d.seen ? `used ${ago(Date.parse(`${d.seen.replace(' ', 'T')}Z`) / 1000)} ago` : 'not used yet');
+  const seen = (d) => (d.seen ? `used ${since(Date.parse(`${d.seen.replace(' ', 'T')}Z`) / 1000)}` : 'not used yet');
 </script>
 
 <h2><KeyRound size={14} /> Devices and apps</h2>

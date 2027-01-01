@@ -67,7 +67,7 @@ button, .button { cursor: pointer; text-decoration: none; display: inline-flex; 
 button:hover:not(:disabled), .button:hover { border-color: color-mix(in srgb, var(--fg) 28%, var(--line)); }
 button:disabled { opacity: 0.45; cursor: default; }
 button[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); }
-button.primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #0f0f10); }
+button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #0f0f10); }
 button.ghost, button.quiet { border-color: transparent; background: transparent; }
 button.quiet { color: var(--muted); font-size: 0.875rem; padding-inline: 0.5rem; }
 button.danger { color: var(--warn); }
