@@ -64,8 +64,12 @@ input:not([type]), input[type='search'] { width: 100%; }
 textarea { width: 100%; height: auto; min-height: 5rem; padding: 0.5rem 0.75rem; resize: vertical; }
 input[type='checkbox'] { width: 1.15rem; height: 1.15rem; padding: 0; margin: 0 0.25rem; flex: none; }
 button, .button { cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; white-space: nowrap; }
-button:hover:not(:disabled), .button:hover { border-color: color-mix(in srgb, var(--fg) 28%, var(--line)); }
+/* On a touchscreen this would stay on whatever was touched last. */
+@media (hover: hover) { button:hover:not(:disabled), .button:hover { border-color: color-mix(in srgb, var(--fg) 28%, var(--line)); } }
 button:disabled { opacity: 0.45; cursor: default; }
+/* Phones would mark what you touch with a blue box. */
+:root { -webkit-tap-highlight-color: transparent; }
+:is(a, button, summary):active:not(:disabled) { opacity: 0.6; }
 button[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); }
 button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #0f0f10); }
 button.ghost, button.quiet { border-color: transparent; background: transparent; }
@@ -486,7 +490,7 @@ progress { width: 100%; height: 0.6rem; }
 .pri2 { --pri: #d97706; }
 .pri3 { --pri: #dc2626; }
 input[type='checkbox'].tick { appearance: none; -webkit-appearance: none; width: 1.3rem; height: 1.3rem; border: 2px solid var(--pri, color-mix(in srgb, var(--muted) 65%, transparent)); border-radius: 50%; background: color-mix(in srgb, var(--pri, transparent) 12%, transparent); cursor: pointer; }
-input[type='checkbox'].tick:hover { background-color: color-mix(in srgb, var(--pri, var(--muted)) 25%, transparent); }
+@media (hover: hover) { input[type='checkbox'].tick:hover { background-color: color-mix(in srgb, var(--pri, var(--muted)) 25%, transparent); } }
 input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); background: var(--pri, var(--accent)) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.4l2.9 2.9 5.9-6.6'/%3E%3C/svg%3E") center / 100% no-repeat; }
 .flag { display: inline-flex; align-items: center; gap: 0.2rem; color: var(--pri); }
 .text.task { display: flex; flex-direction: column; align-items: flex-start; white-space: normal; height: auto; min-width: 0; }

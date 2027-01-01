@@ -370,9 +370,15 @@
     color: var(--muted);
     font-size: 0.85rem;
   }
-  .tool:is(:hover, [aria-expanded='true']) {
+  .tool[aria-expanded='true'] {
     background: color-mix(in srgb, var(--fg) 9%, transparent);
     color: var(--fg);
+  }
+  @media (hover: hover) {
+    .tool:hover {
+      background: color-mix(in srgb, var(--fg) 9%, transparent);
+      color: var(--fg);
+    }
   }
   @media (max-width: 40rem) {
     .wide-only {
