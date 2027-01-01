@@ -1,44 +1,62 @@
-// The one terminal. It outlives its tab, so a running command survives a look
-// elsewhere.
+// The terminals, one for each tab. They outlive the page that shows them, so a
+// running command survives a look elsewhere.
+//
+// They are drawn with page elements. WebGL would be a little faster, but browsers
+// that resist fingerprinting (LibreWolf) misreport the size of a pixel, and it
+// then draws the letters where nobody sees them.
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { api } from './api.svelte.js';
 
-export const term = $state({ closed: false, ctrl: false, host: 0, hosts: [], key: null });
+const touch = matchMedia('(pointer: coarse)').matches;
 
-let screen = null;
-let fit;
-let host;
-let socket;
+export const term = $state({
+  // { id, host, name, state, title }; the state is "connecting", "open", "lost"
+  // (the connection broke) or "ended" (the shell did).
+  sessions: [],
+  active: 0,
+  // Held for the next key, from the row of extra keys.
+  ctrl: false,
+  alt: false,
+  hosts: [],
+  key: null,
+  size: Number(localStorage.getItem('terminal-size')) || (touch ? 12 : 14),
+});
 
-const send = (message) => socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
+// What else a session has: { screen, fit, box, socket, waiting }.
+const live = new Map();
+// Where the page shows them, while it is open.
+let place = null;
 
-export function keys(data) {
-  // The next letter after Ctrl becomes its control code.
-  if (term.ctrl && data.length === 1) {
-    data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 31);
-    term.ctrl = false;
-  }
-  send({ keys: data });
-  screen.focus();
-}
+const current = () => term.sessions.find((s) => s.id === term.active);
+const send = ({ socket }, message) => socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
 
-// A command another page wants typed in this server's shell. It is not run:
-// you read it and press Enter.
-let waiting = '';
-const type = () => {
-  if (waiting && term.host === 0) send({ keys: waiting });
-  waiting = '';
+const LOOK = {
+  cursorBlink: true,
+  scrollback: 3000,
+  theme: {
+    background: '#0f0f10', foreground: '#ededed', cursor: '#60a5fa', cursorAccent: '#0f0f10', selectionBackground: '#2b4a7a',
+    black: '#2c2c30', red: '#f87171', green: '#4ade80', yellow: '#fbbf24', blue: '#60a5fa', magenta: '#c297ff', cyan: '#22d3ee', white: '#d4d4d8',
+    brightBlack: '#8b8b94', brightRed: '#fca5a5', brightGreen: '#86efac', brightYellow: '#fde047', brightBlue: '#93c5fd', brightMagenta: '#d8b4fe', brightCyan: '#67e8f9', brightWhite: '#fafafa',
+  },
 };
 
-export function run(command) {
-  waiting = command;
-  location.hash = 'terminal';
-  if (!screen) return;
-  if (term.host !== 0) choose(0);
-  else if (socket?.readyState === WebSocket.OPEN) type();
-  else connect();
+// xterm measures a letter once, so the font has to be there first. The big one
+// with the icons follows when it has arrived.
+const LETTERS = '"Trove Mono", monospace';
+const ICONS = '"Trove Mono", "Trove Symbols", monospace';
+let family = LETTERS;
+let fonts;
+function loadFonts() {
+  const load = (font, text) => document.fonts.load(font, text).catch(() => {});
+  fonts ??= Promise.all([load('14px "Trove Mono"'), load('bold 14px "Trove Mono"')]).then(() => {
+    load('14px "Trove Symbols"', '\uf015').then(() => {
+      family = ICONS;
+      for (const { screen } of live.values()) screen.options.fontFamily = family;
+    });
+  });
+  return fonts;
 }
 
 export async function loadHosts() {
@@ -47,91 +65,271 @@ export async function loadHosts() {
   term.key = found.key;
 }
 
-export function choose(id) {
-  term.host = id;
-  connect();
+// Opens a tab. `command` is typed in it but not run: you read it and press Enter.
+let last = 0;
+export async function open(host = 0, command = '') {
+  const id = ++last;
+  const name = term.hosts.find((h) => h.id === host)?.name ?? 'This server';
+  const same = term.sessions.filter((s) => s.host === host).map((s) => s.number);
+  const number = Math.max(0, ...same) + 1;
+  term.sessions.push({ id, host, name, number, state: 'connecting', title: '' });
+  term.active = id;
+  await loadFonts();
+  const session = term.sessions.find((s) => s.id === id);
+  if (!session) return;
+
+  const screen = new Terminal({ ...LOOK, fontFamily: family, fontSize: term.size });
+  const box = document.createElement('div');
+  const it = { screen, fit: new FitAddon(), box, socket: null, waiting: command };
+  live.set(id, it);
+  box.style.height = '100%';
+  screen.loadAddon(it.fit);
+  screen.onData((data) => typed(session, it, data));
+  screen.onResize(({ cols, rows }) => send(it, { size: [cols, rows] }));
+  screen.onTitleChange((title) => (session.title = title));
+  screen.attachCustomKeyEventHandler((event) => copies(event, screen));
+  if (touch) swipes(it);
+  front();
+  connect(id);
 }
 
-export function connect() {
-  term.closed = false;
-  if (socket) {
-    socket.onclose = socket.onmessage = null;
-    socket.close();
-  }
-  screen.reset();
-  socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/terminal?host=${term.host}`);
+// Types a command another page wants run on this server.
+export function run(command) {
+  open(0, command);
+  location.hash = 'terminal';
+}
+
+function hangUp(it) {
+  if (!it.socket) return;
+  it.socket.onopen = it.socket.onmessage = it.socket.onclose = null;
+  it.socket.close();
+}
+
+// Leaves whatever a program had switched on when it was cut off: its own screen,
+// the mouse, colours.
+function tidy(screen) {
+  // Once everything that came before is drawn.
+  screen.write('', () => {
+    // Anywhere else this would move the cursor to where it once was.
+    const own = screen.buffer.active.type === 'alternate' ? '\x1b[?1049l' : '';
+    screen.write(`${own}\x1b[!p\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[0m\r\n`);
+  });
+}
+
+export function connect(id = term.active) {
+  const session = term.sessions.find((s) => s.id === id);
+  const it = live.get(id);
+  if (!session || !it) return;
+  hangUp(it);
+  session.state = 'connecting';
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const socket = new WebSocket(`${scheme}://${location.host}/api/terminal?host=${session.host}`);
+  it.socket = socket;
   socket.binaryType = 'arraybuffer';
   socket.onopen = () => {
-    send({ size: [screen.cols, screen.rows] });
-    // Once the shell has had a moment to say hello.
-    if (waiting) setTimeout(type, 1500);
+    session.state = 'open';
+    send(it, { size: [it.screen.cols, it.screen.rows] });
   };
-  socket.onmessage = (event) => screen.write(new Uint8Array(event.data));
-  socket.onclose = () => {
-    term.closed = true;
-    screen.write('\r\n[disconnected]\r\n');
+  let quiet;
+  socket.onmessage = (event) => {
+    it.screen.write(new Uint8Array(event.data));
+    if (!it.waiting) return;
+    // Once the shell has said hello.
+    clearTimeout(quiet);
+    quiet = setTimeout(() => {
+      send(it, { keys: it.waiting });
+      it.waiting = '';
+    }, 500);
+  };
+  socket.onclose = (event) => {
+    session.state = event.wasClean ? 'ended' : 'lost';
+    tidy(it.screen);
   };
 }
 
-// LibreWolf and others scramble what a page reads back from a canvas, which the
-// WebGL renderer makes its letters from.
-function readable() {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 4;
-  const paint = canvas.getContext('2d', { willReadFrequently: true });
-  paint.fillStyle = '#102030';
-  paint.fillRect(0, 0, 4, 4);
-  return paint.getImageData(0, 0, 4, 4).data.every((v, i) => v === [16, 32, 48, 255][i % 4]);
+// Puts the active terminal into the page.
+function front() {
+  const it = live.get(term.active);
+  if (!place || !it) return;
+  place.replaceChildren(it.box);
+  if (!it.screen.element) it.screen.open(it.box);
+  it.fit.fit();
+  focus();
 }
 
-// The WebGL renderer draws the arrows and boxes of a prompt to the full height
-// of a line. Without WebGL, xterm's own page elements do.
-async function draw(screen) {
-  try {
-    if (!readable()) throw new Error('scrambled canvas');
-    const { WebglAddon } = await import('@xterm/addon-webgl');
-    const webgl = new WebglAddon();
-    webgl.onContextLoss(() => webgl.dispose());
-    screen.loadAddon(webgl);
-  } catch {}
-  // Fetched only now; what was drawn before it arrived is drawn again.
-  await document.fonts.load('13px "Trove Symbols"', '\ue0b0').catch(() => {});
-  screen.clearTextureAtlas();
-  screen.refresh(0, screen.rows - 1);
+// Not on a phone, where that would bring up its keyboard.
+export function focus() {
+  if (!touch) live.get(term.active)?.screen.focus();
 }
 
-// Puts the terminal into `box`. Returns how to take it out again.
+export function select(id) {
+  term.active = id;
+  front();
+}
+
+export function close(id) {
+  const at = term.sessions.findIndex((s) => s.id === id);
+  const it = live.get(id);
+  term.sessions.splice(at, 1);
+  if (it) {
+    hangUp(it);
+    it.screen.dispose();
+    it.box.remove();
+    live.delete(id);
+  }
+  if (term.active === id) select((term.sessions[at] ?? term.sessions.at(-1))?.id ?? 0);
+}
+
+// Shows the terminals in `box`. Returns how to take them out again.
 export function show(box) {
-  const first = !screen;
-  if (first) {
-    screen = new Terminal({
-      cursorBlink: true,
-      fontSize: 13,
-      // Icons in shell prompts come from the last but one: browsers do not look
-      // for them in the fonts you have installed.
-      fontFamily: 'ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", "Trove Symbols", monospace',
-      theme: { background: '#111111', foreground: '#ededed' },
-    });
-    fit = new FitAddon();
-    screen.loadAddon(fit);
-    screen.onData(keys);
-    screen.onResize(({ cols, rows }) => send({ size: [cols, rows] }));
-    host = document.createElement('div');
-    host.style.height = '100%';
-  }
-  box.append(host);
-  if (first) {
-    screen.open(host);
-    draw(screen);
-  }
+  place = box;
+  if (term.sessions.length) front();
+  else open();
   // Also runs when the phone keyboard opens or the window changes.
-  const watch = new ResizeObserver(() => fit.fit());
+  const watch = new ResizeObserver(() => live.get(term.active)?.fit.fit());
   watch.observe(box);
-  fit.fit();
-  if (first) connect();
-  screen.focus();
   return () => {
     watch.disconnect();
-    host.remove();
+    box.replaceChildren();
+    place = null;
   };
+}
+
+export function zoom(by) {
+  term.size = Math.min(24, Math.max(9, term.size + by));
+  localStorage.setItem('terminal-size', term.size);
+  for (const { screen } of live.values()) screen.options.fontSize = term.size;
+  live.get(term.active)?.fit.fit();
+}
+
+// A phone that slept comes back to a broken connection. Not for a computer that
+// this would wake.
+document.addEventListener('visibilitychange', () => {
+  const session = current();
+  if (document.visibilityState !== 'visible' || !place || session?.state !== 'lost') return;
+  if (!term.hosts.find((h) => h.id === session.host)?.wake) connect();
+});
+
+/* Keys */
+
+function typed(session, it, data) {
+  if (session.state === 'lost' || session.state === 'ended') {
+    if (data === '\r') connect(session.id);
+    return;
+  }
+  if (data.length === 1 && (term.ctrl || term.alt)) {
+    // A letter with Ctrl becomes its control code; Alt sends Escape before it.
+    if (term.ctrl && /[ -~]/.test(data)) data = String.fromCharCode(data.toUpperCase().charCodeAt(0) & 31);
+    if (term.alt) data = `\x1b${data}`;
+    term.ctrl = term.alt = false;
+  }
+  send(it, { keys: data });
+}
+
+const MOVES = { up: 'A', down: 'B', right: 'C', left: 'D', home: 'H', end: 'F' };
+
+// One of the extra keys: a name from above, or what it types.
+export function press(key) {
+  const session = current();
+  const it = live.get(term.active);
+  if (!it) return;
+  if (!MOVES[key]) return typed(session, it, key);
+  const held = 1 + (term.alt ? 2 : 0) + (term.ctrl ? 4 : 0);
+  term.ctrl = term.alt = false;
+  // Full-screen programs ask for arrows of their own.
+  const start = it.screen.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[';
+  typed(session, it, (held > 1 ? `\x1b[1;${held}` : start) + MOVES[key]);
+}
+
+// Ctrl+C copies what is selected and otherwise interrupts, as usual. With Shift
+// it only ever copies, and does not open the browser's own tools.
+function copies(event, screen) {
+  if (event.type !== 'keydown' || !event.ctrlKey || event.altKey || event.key.toLowerCase() !== 'c') return true;
+  const selected = screen.getSelection();
+  if (!selected && !event.shiftKey) return true;
+  event.preventDefault();
+  if (selected) navigator.clipboard?.writeText(selected);
+  screen.clearSelection();
+  return false;
+}
+
+export async function paste() {
+  const it = live.get(term.active);
+  // The Android app and some browsers do not let a page read the clipboard.
+  const text = await Promise.resolve(navigator.clipboard?.readText()).catch(() => undefined);
+  const wanted = text ?? prompt('Paste here:');
+  if (wanted) it?.screen.paste(wanted);
+}
+
+// Everything the active terminal still has, as text.
+export function text() {
+  const buffer = live.get(term.active)?.screen.buffer.active;
+  let all = '';
+  for (let i = 0; i < (buffer?.length ?? 0); i++) {
+    // A line too long for the window goes on in the next row.
+    const goesOn = buffer.getLine(i + 1)?.isWrapped;
+    all += buffer.getLine(i).translateToString(!goesOn) + (goesOn ? '' : '\n');
+  }
+  return all.trim();
+}
+
+/* Touch: xterm itself only knows the mouse wheel. */
+
+function scroll({ screen }, lines, { clientX, clientY }) {
+  const mouse = screen.modes.mouseTrackingMode !== 'none';
+  if (!mouse && screen.buffer.active.type === 'normal') return screen.scrollLines(lines);
+  // A full-screen program scrolls itself: with the wheel if it listens to the
+  // mouse, else with the arrows.
+  for (let i = 0; i < Math.abs(lines); i++) {
+    if (!mouse) press(lines < 0 ? 'up' : 'down');
+    else screen.element.querySelector('.xterm-screen').dispatchEvent(new WheelEvent('wheel', { deltaY: Math.sign(lines) * 100, clientX, clientY, bubbles: true, cancelable: true }));
+  }
+}
+
+function swipes(it) {
+  let at = null;
+  let speed = 0;
+  let rest = 0;
+  let moved = false;
+  let gliding;
+
+  const by = (pixels) => {
+    const row = it.box.clientHeight / it.screen.rows;
+    rest += pixels;
+    const lines = Math.trunc(rest / row);
+    rest -= lines * row;
+    if (lines) scroll(it, lines, at);
+  };
+  const glide = () => {
+    speed *= 0.95;
+    if (Math.abs(speed) < 0.05) return;
+    by(speed * 16);
+    gliding = requestAnimationFrame(glide);
+  };
+  it.box.addEventListener('touchstart', (event) => {
+    cancelAnimationFrame(gliding);
+    const { clientX, clientY } = event.touches[0];
+    at = { clientX, clientY, time: event.timeStamp, from: clientY };
+    speed = rest = 0;
+    moved = false;
+  }, { passive: true });
+  it.box.addEventListener('touchmove', (event) => {
+    const { clientX, clientY } = event.touches[0];
+    // A finger is never quite still.
+    if (!moved && Math.abs(clientY - at.from) < 8) return;
+    moved = true;
+    const pixels = at.clientY - clientY;
+    speed = 0.7 * (pixels / Math.max(1, event.timeStamp - at.time)) + 0.3 * speed;
+    at = { ...at, clientX, clientY, time: event.timeStamp };
+    by(pixels);
+  }, { passive: true });
+  it.box.addEventListener('touchend', (event) => {
+    if (moved) {
+      if (event.timeStamp - at.time < 60) glide();
+      return;
+    }
+    // Brings the keyboard up, also when it was only hidden before.
+    it.screen.blur();
+    it.screen.focus();
+  });
 }

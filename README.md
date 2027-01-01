@@ -133,9 +133,9 @@ which the model reads your tasks, calendar and habits and proposes times.
 A timed event of twelve hours or more, such as "Dad away 6:00-23:59" in a family
 calendar, is listed with the day but takes none of your time.
 
-LibreWolf and other browsers that resist fingerprinting claim to be in UTC and
-scramble canvases. Trove then shows times in the zone your other devices left on
-the server, or asks for yours, and the terminal draws without WebGL.
+LibreWolf and other browsers that resist fingerprinting claim to be in UTC. Trove
+then shows times in the zone your other devices left on the server, or asks for
+yours.
 
 ### Google Calendar, read and written
 
@@ -306,6 +306,16 @@ its own key: setup lets it into the server, and each other machine lets it in
 only after you run the command the tab shows. Anyone with your Trove password
 gets those shells. Mark the PC that runs your local models to have it woken
 first.
+
+"+" opens another tab, on the server or a saved machine, and "⋯" has the text size
+and the terminal's text to copy from. Shells keep running while you look at other
+parts of Trove, not after you reload or close the page. When one has ended or the
+connection broke, Enter starts it again. With a mouse, Ctrl+C copies what is
+selected and otherwise interrupts. On a phone, swipe to scroll, tap for the
+keyboard, and use the rows of extra keys: Ctrl and Alt hold for the next key.
+
+It is drawn with ordinary page elements, so it needs neither WebGL nor a canvas
+and works in browsers that restrict those, such as LibreWolf.
 
 On NixOS, the key can also go into the configuration
 (`users.users.<name>.openssh.authorizedKeys.keys`).

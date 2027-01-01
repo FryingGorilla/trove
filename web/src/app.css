@@ -28,6 +28,9 @@ html { scrollbar-gutter: stable; }
 :root[data-theme='light'] { color-scheme: light; }
 :root[data-theme='dark'] { color-scheme: dark; }
 * { box-sizing: border-box; }
+/* For the terminal: see fonts/README.md. */
+@font-face { font-family: 'Trove Mono'; src: url('./fonts/mono-regular.woff2') format('woff2'); font-display: block; }
+@font-face { font-family: 'Trove Mono'; src: url('./fonts/mono-bold.woff2') format('woff2'); font-weight: bold; font-display: block; }
 @font-face { font-family: 'Trove Symbols'; src: url('./fonts/symbols.woff2') format('woff2'); font-display: block; }
 body { min-height: 100dvh; margin: 0; background: var(--bg); color: var(--fg); }
 main { max-width: 42rem; margin: 0 auto; padding: 1.1rem 0.9rem calc(var(--nav) + 2.5rem); animation: appear 0.12s ease-out; }
@@ -40,6 +43,8 @@ h1, h2, h3 { line-height: 1.35; }
 h3 { margin: var(--gap) 0 0.4rem; font-size: 0.9rem; }
 h2.warn, .error { color: var(--warn); }
 p { margin: 0.6rem 0; }
+/* Gives way to any other rule: menus and buttons are links too. */
+:where(a) { color: var(--accent); }
 ul { list-style: none; margin: 0; padding: 0; }
 li { border-bottom: 1px solid var(--line); padding: 0.45rem 0; }
 li:last-child { border-bottom: 0; }
@@ -238,22 +243,6 @@ progress { width: 100%; height: 0.6rem; }
 .legend .trove::before { background: var(--trove); }
 .legend .other::before { background: var(--accent); }
 .legend .rest::before { background: color-mix(in srgb, var(--fg) 14%, transparent); }
-
-/* Terminal: the whole screen beside the menu. */
-.term-page { position: fixed; inset: 0 0 calc(var(--nav) + env(safe-area-inset-bottom)); display: flex; flex-direction: column; background: #111111; color: #ededed; }
-@media (min-width: 52rem) { .term-page { left: 12rem; } }
-.hosts { display: flex; gap: 0.25rem; padding: 0.25rem; flex: none; }
-.hosts select { flex: 1; min-width: 0; }
-.hosts select, .hosts button, .keys button { background: #111111; border-color: #2a2a2a; color: #ededed; }
-.manage { flex: 1; overflow-y: auto; padding: 0.5rem 1rem; background: var(--bg); color: var(--fg); }
-.manage pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; border: 1px solid var(--line); border-radius: 6px; padding: 0.5rem; }
-.manage label { flex-basis: 100%; }
-.screen[hidden] { display: none; }
-.screen { flex: 1; min-height: 0; padding: 0.5rem; overflow: hidden; }
-.keys { display: flex; overflow-x: auto; gap: 0.25rem; padding: 0.25rem; flex: none; }
-.keys button { flex: 1 0 2.75rem; padding: 0; font-size: 0.85rem; }
-/* The general textarea style must not reach xterm's hidden input. */
-.xterm textarea { min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; }
 
 /* Sign-in codes */
 .code-big { font: 600 1.25rem ui-monospace, monospace; letter-spacing: 0.08em; user-select: all; }

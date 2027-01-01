@@ -151,15 +151,22 @@ async fn wake_up(
 }
 
 async fn session(mut socket: WebSocket, dir: Arc<Path>, host: Host) {
+    let mut result = Ok(());
     if host.wake {
         say(&mut socket, "Checking the PC...").await;
-        if let Err(why) = wake_up(&mut socket, &dir, &host.address).await {
-            say(&mut socket, &why).await;
-            return;
-        }
+        result = wake_up(&mut socket, &dir, &host.address).await;
     }
-    if let Err(why) = shell(&mut socket, &dir, &host).await {
+    if result.is_ok() {
+        result = shell(&mut socket, &dir, &host).await;
+    }
+    if let Err(why) = result {
         say(&mut socket, &why).await;
+    }
+    // So that the page can tell an ending from a broken connection. Hanging up
+    // before it has answered would look like one.
+    if socket.send(Message::Close(None)).await.is_ok() {
+        let answer = async { while let Some(Ok(_)) = socket.recv().await {} };
+        let _ = timeout(Duration::from_secs(5), answer).await;
     }
 }
 

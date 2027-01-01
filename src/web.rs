@@ -53,6 +53,8 @@ async fn guard(request: Request, next: Next) -> Response {
     // A picture from a chat never changes, so the browser may keep it.
     let picture = path.starts_with("/api/inbox/media/");
     let file = picture || path.starts_with("/dav") || path == "/api/files/raw";
+    // These have their content's hash in their name.
+    let asset = path.starts_with("/assets/");
     let mut response = if same_origin(request.method(), request.headers()) {
         next.run(request).await
     } else {
@@ -71,10 +73,10 @@ async fn guard(request: Request, next: Next) -> Response {
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (
             header::CACHE_CONTROL,
-            if picture && response.status().is_success() {
-                "private, max-age=86400"
-            } else {
-                "no-cache"
+            match response.status().is_success() {
+                true if picture => "private, max-age=86400",
+                true if asset => "public, max-age=31536000, immutable",
+                _ => "no-cache",
             },
         ),
     ] {

@@ -387,6 +387,30 @@ async fn saved_chats() {
 }
 
 #[tokio::test]
+async fn browsers_keep_what_cannot_change() {
+    let s = server();
+    let kept = async |path: &str| {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let answer = s.router.clone().oneshot(request).await.unwrap();
+        answer.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    let page = s.call("GET", "/", "", 200).await;
+    let (_, rest) = page.split_once("src=\"/assets/").unwrap();
+    let script = rest.split('"').next().unwrap();
+    assert!(
+        kept(&format!("/assets/{script}"))
+            .await
+            .contains("immutable")
+    );
+    // The page itself may change with every update, and a missing file may come.
+    assert_eq!(kept("/").await, "no-cache");
+    assert_eq!(kept("/assets/none.js").await, "no-cache");
+}
+
+#[tokio::test]
 async fn terminal_needs_our_page_and_a_session() {
     let s = server();
     s.send("GET", "/api/terminal", "", 401, &[("cookie", "")])
