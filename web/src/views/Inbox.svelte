@@ -1,4 +1,10 @@
+<script module>
+  // When the sources were last asked. Opening the page does it, if it is a while ago.
+  let looked = 0;
+</script>
+
 <script>
+  import { untrack } from 'svelte';
   import { CalendarPlus, Check, CheckCheck, ListPlus, Mail, RefreshCw, Sparkles, X } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
@@ -61,6 +67,11 @@
   const spanName = (days) => SPANS.find((s) => s[0] === days)?.[1] ?? `Past ${days} days`;
   const needs = (t) => t.label === 'reply' || t.label === 'important';
   const waiting = $derived((inbox?.threads ?? []).filter((t) => needs(t) && !muted.includes(t.app)));
+  // What a conversation suggests is offered with it; the rest below the summary.
+  const proposals = $derived(digest?.proposals ?? []);
+  const offered = (t) => proposals.filter((p) => p.thread === t.id);
+  const others = $derived(proposals.filter((p) => !waiting.some((t) => t.id === p.thread)));
+  const date = (p) => [p.day && format(p.day, { weekday: 'short', day: 'numeric', month: 'short' }), p.start].filter(Boolean).join(' ');
 
   async function run(name, work) {
     busy = name;
@@ -74,7 +85,29 @@
     busy = '';
   }
 
-  const fetchMail = () => run('mail', () => api('POST', 'inbox/refresh'));
+  let looking = $state(false);
+  // Mail and Stuudium; chats come by themselves.
+  async function look(quiet) {
+    if (looking) return;
+    looking = true;
+    looked = Date.now();
+    try {
+      // By itself it does so silently: nobody asked.
+      if (quiet) await fetch('/api/inbox/refresh', { method: 'POST' });
+      else {
+        problem = '';
+        await api('POST', 'inbox/refresh');
+      }
+      await load();
+    } catch (error) {
+      if (!quiet) problem = error.message;
+    }
+    looking = false;
+  }
+  $effect(() => {
+    refresh;
+    if (Date.now() - looked > 120_000) untrack(() => look(true));
+  });
   const sumUp = () => run('digest', () => api('POST', 'inbox/digest'));
   const markRead = () => run('seen', () => api('POST', 'inbox/seen', { upto: inbox.newest }));
   const setSettings = (fields) => run('settings', () => prefs.set('inbox', fields));
@@ -92,6 +125,9 @@
     }
     added = `Added “${title}” to your ${kind === 'event' ? 'calendar' : 'tasks'}.`;
     await dismiss(proposal);
+    // With that in your plan, nothing is left to do there, unless they wait for an answer.
+    const from = waiting.find((t) => t.id === proposal.thread);
+    if (from?.label === 'important' && !offered(from).length) await handle(from);
   }
 
   async function saveMail(event) {
@@ -130,6 +166,15 @@
 
 <svelte:window onhashchange={() => location.hash.startsWith('#inbox') && (openId = fromHash())} />
 
+{#snippet offer(p)}
+  <div class="offer">
+    <button class="small" onclick={() => accept(p)} disabled={busy === 'proposal'} title={p.kind === 'event' ? 'Add to your calendar' : 'Add to your tasks'}>
+      {#if p.kind === 'event'}<CalendarPlus size={15} />{:else}<ListPlus size={15} />{/if}<span class="clip">{p.title}</span>{#if date(p)}<span class="muted">{p.kind === 'task' ? 'by ' : ''}{date(p)}</span>{/if}
+    </button>
+    <button class="small quiet" onclick={() => dismiss(p)} aria-label="Not in my plan: {p.title}" title="Not in my plan"><X size={15} /></button>
+  </div>
+{/snippet}
+
 <div class={['inbox', { reading: !!current }]}>
   <div class="column">
     <div class="row actions">
@@ -137,7 +182,7 @@
       <select class="span" aria-label="How far back" value={String(span)} onchange={(e) => setSettings({ days: +e.currentTarget.value })} disabled={!!busy}>
         {#each SPANS as [days, name] (days)}<option value={String(days)}>{name}</option>{/each}
       </select>
-      {#if inbox?.mail}<button onclick={fetchMail} disabled={!!busy}><RefreshCw size={16} />{busy === 'mail' ? 'Checking…' : 'Check mail'}</button>{/if}
+      {#if inbox?.mail || inbox?.stuudium}<button onclick={() => look()} disabled={looking} title="Look for new mail and Stuudium messages"><span class={['turning', { on: looking }]}><RefreshCw size={16} /></span>{looking ? 'Looking…' : 'Refresh'}</button>{/if}
       {#if unseen}<button class="quiet" onclick={markRead}><CheckCheck size={16} />Mark {unseen} read</button>{/if}
     </div>
 
@@ -149,41 +194,40 @@
         <h2>Needs you <span>· {waiting.length}</span></h2>
         <ul>
           {#each waiting as t (t.id)}
-            <li class="line">
-              <a href="#inbox/t/{encodeURIComponent(t.id)}">
-                <strong>{t.name}</strong>
-                {#if t.why}<span>{t.why}</span>{/if}
-                <span class="muted small-print">{LABELS[t.label]} · {t.app} · {ago(t.at)}</span>
-              </a>
-              <button class="small quiet" onclick={() => handle(t)} aria-label="Done with {t.name}"><Check size={15} />Done</button>
+            <li>
+              <div class="line">
+                <a href="#inbox/t/{encodeURIComponent(t.id)}">
+                  <strong>{t.name}</strong>
+                  {#if t.why}<span>{t.why}</span>{/if}
+                  <span class="muted small-print">{LABELS[t.label]} · {t.app} · {ago(t.at)}</span>
+                </a>
+                <button class="small quiet" onclick={() => handle(t)} aria-label="Done with {t.name}"><Check size={15} />Done</button>
+              </div>
+              {#each offered(t) as p (`${p.title}:${p.day}`)}{@render offer(p)}{/each}
             </li>
           {/each}
         </ul>
       </section>
     {/if}
 
-    {#if digest?.summary || digest?.proposals?.length}
-      <details class="card digest" open={Date.now() / 1000 - digest.at < 600 || !!digest.proposals.length}>
+    {#if added}<p class="muted" role="status">{added}</p>{/if}
+
+    {#if others.length}
+      <section class="card">
+        <h2>Put in your plan?</h2>
+        <ul>
+          {#each others as p (`${p.title}:${p.day}`)}<li class="other">{@render offer(p)}{#if p.reason}<span class="muted small-print">{p.reason}</span>{/if}</li>{/each}
+        </ul>
+      </section>
+    {/if}
+
+    {#if digest?.summary}
+      <!-- What needs you says it already, so then this stays closed. -->
+      <details class="card digest" open={!waiting.length && Date.now() / 1000 - digest.at < 600}>
         <summary class="icon"><Sparkles size={16} />{spanName(digest.days || span)} <span class="muted">· {ago(digest.at)}</span></summary>
         <div class="md">{@html render(digest.summary)}</div>
-        {#if digest.proposals?.length}
-          <h3>Put in your plan?</h3>
-          <ul>
-            {#each digest.proposals as p (`${p.title}:${p.day}`)}
-              <li class="proposal">
-                <span>{p.title}</span>
-                <span class="muted small-print">{p.kind}{p.day ? ` · ${format(p.day, { weekday: 'short', day: 'numeric', month: 'short' })}` : ''}{p.start ? ` ${p.start}` : ''}{p.reason ? ` · ${p.reason}` : ''}</span>
-                <span class="row">
-                  <button class="small" onclick={() => accept(p)}>{#if p.kind === 'event'}<CalendarPlus size={15} />{:else}<ListPlus size={15} />{/if}Add</button>
-                  <button class="small quiet" onclick={() => dismiss(p)}><X size={15} />No</button>
-                </span>
-              </li>
-            {/each}
-          </ul>
-        {/if}
       </details>
     {/if}
-    {#if added}<p class="muted" role="status">{added}</p>{/if}
 
     {#if inbox?.apps?.length > 1}
       <div class="filters" role="group" aria-label="Show">
@@ -282,6 +326,12 @@
   .actions {
     margin-top: 0;
   }
+  .turning {
+    display: inline-flex;
+  }
+  .turning.on {
+    animation: turn 0.9s linear infinite;
+  }
   summary {
     cursor: pointer;
   }
@@ -300,16 +350,34 @@
     text-decoration: none;
     overflow-wrap: anywhere;
   }
-  .needs button {
+  .needs .line > button {
     flex: none;
+  }
+  .offer {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    min-width: 0;
+    margin-block: 0.5rem 0.35rem;
+  }
+  .offer > :first-child {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .offer .clip {
+    width: auto;
+    color: var(--fg);
+  }
+  .offer .muted {
+    flex: none;
+  }
+  .other {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
   }
   .small-print {
     font-size: 0.78rem;
-  }
-  .proposal {
-    display: grid;
-    gap: 0.25rem;
-    overflow-wrap: anywhere;
   }
   .noise {
     opacity: 0.55;

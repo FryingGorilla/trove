@@ -722,7 +722,7 @@ fn student(page: &str) -> Option<String> {
 
 /// One of Stuudium's posts or comments as a message. Each post is its own
 /// conversation.
-fn message(u: &Value, zone: chrono_tz::Tz) -> Option<inbox::New> {
+fn message(u: &Value, me: &Me, zone: chrono_tz::Tz) -> Option<inbox::New> {
     let text = |v: &Value| {
         let html = v.as_str().unwrap_or_default();
         words(Html::parse_fragment(html).root_element())
@@ -750,9 +750,13 @@ fn message(u: &Value, zone: chrono_tz::Tz) -> Option<inbox::New> {
         .find_map(|field| u[*field].as_str())
         .and_then(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok())
         .and_then(|t| zone.from_local_datetime(&t).earliest());
+    let sender = format!("{} {}", name("first"), name("last"))
+        .trim()
+        .to_string();
     Some(inbox::New {
         app: "Stuudium".into(),
-        sender: format!("{} {}", name("first"), name("last")).trim().into(),
+        mine: !sender.is_empty() && sender == me.name,
+        sender,
         title: text(&u["title_formatted"]),
         text: text(&u["body_formatted"]),
         key: match &comment {
@@ -761,12 +765,11 @@ fn message(u: &Value, zone: chrono_tz::Tz) -> Option<inbox::New> {
         },
         thread: format!("stuudium:{post}"),
         seen: u["post_is_read"] == true,
-        mine: false,
         at: at.map(|t| t.timestamp()),
     })
 }
 
-/// Who you are on Stuudium, to tell your own replies.
+/// Who you are on Stuudium, to tell what you wrote yourself.
 struct Me {
     guid: String,
     name: String,
@@ -881,22 +884,32 @@ fn commented(update: &Value) -> bool {
         || !update["comment_id"].is_null()
 }
 
-/// The replies to these posts. Opening them so does not mark them read.
+/// How far the replies of each post have been read: its thread, and the time of
+/// what last happened to it.
+type Read = BTreeMap<String, String>;
+
+/// The replies to these posts, each with what last happened to it. One nothing
+/// has happened to since it was `read` stays closed. Opening them so does not
+/// mark them read on Stuudium.
 async fn all_replies(
     session: &mut Session,
     api: &str,
-    posts: &[inbox::New],
+    posts: &[(inbox::New, String)],
+    read: &mut Read,
     me: &Me,
     zone: chrono_tz::Tz,
 ) -> Vec<inbox::New> {
     let mut opened = BTreeSet::new();
     let mut found = Vec::new();
-    for post in posts {
+    for (post, last) in posts {
         let id = post.thread.trim_start_matches("stuudium:");
         if opened.len() == OPENED {
             break;
         }
-        if !id.chars().all(|c| c.is_ascii_alphanumeric()) || !opened.insert(id) {
+        if read.get(&post.thread) == Some(last)
+            || !id.chars().all(|c| c.is_ascii_alphanumeric())
+            || !opened.insert(id)
+        {
             continue;
         }
         let url = format!(
@@ -924,18 +937,19 @@ async fn all_replies(
         {
             pages.insert(0, page_html(more));
         }
-        let read: Vec<inbox::New> = pages
+        let said: Vec<inbox::New> = pages
             .iter()
             .flat_map(|page| replies(page, post, me, zone))
             .collect();
         // Only posts with replies are opened: none found means read wrongly.
-        if read.is_empty() {
+        if said.is_empty() {
             crate::log::error(
                 "school",
                 &format!("Stuudium: could not read a post's replies; it answered {answered}"),
             );
         }
-        found.extend(read);
+        read.insert(post.thread.clone(), last.clone());
+        found.extend(said);
     }
     found
 }
@@ -946,6 +960,7 @@ async fn messages(
     session: &mut Session,
     zone: chrono_tz::Tz,
     since: i64,
+    read: &mut Read,
 ) -> std::result::Result<Vec<inbox::New>, String> {
     let mut config = Value::Null;
     for attempt in 0..2 {
@@ -967,6 +982,15 @@ async fn messages(
         .as_str()
         .filter(|g| g.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         .ok_or("not signed in to Stuudium's messages")?;
+    let name = |end: &str| {
+        config["user"][format!("name_{end}")]
+            .as_str()
+            .unwrap_or_default()
+    };
+    let me = Me {
+        guid: user.into(),
+        name: format!("{} {}", name("first"), name("last")).trim().into(),
+    };
     let api = config["api_url"].as_str().unwrap_or("/suhtlus/api/");
     let since = zone
         .timestamp_opt(since, 0)
@@ -995,14 +1019,14 @@ async fn messages(
             let mut recent = false;
             let mut fresh = false;
             for update in updates {
-                let Some(message) = message(update, zone) else {
+                let Some(message) = message(update, &me, zone) else {
                     continue;
                 };
                 fresh |= had.insert(message.key.clone());
                 let new = activity(update) >= since.as_str();
                 recent |= new;
                 if commented(update) && (new || channel == "a/unread") {
-                    talked.push(message.clone());
+                    talked.push((message.clone(), activity(update).to_string()));
                 }
                 found.push(message);
             }
@@ -1019,18 +1043,7 @@ async fn messages(
             older = format!("&before_post_time={before}&last_seen_post_id={post}");
         }
     }
-    let name = |end: &str| config["user"][format!("name_{end}")].as_str();
-    let me = Me {
-        guid: user.into(),
-        name: format!(
-            "{} {}",
-            name("first").unwrap_or_default(),
-            name("last").unwrap_or_default()
-        )
-        .trim()
-        .into(),
-    };
-    let replies = all_replies(session, api, &talked, &me, zone).await;
+    let replies = all_replies(session, api, &talked, read, &me, zone).await;
     found.extend(replies);
     Ok(found)
 }
@@ -1050,13 +1063,42 @@ fn keep_opening_posts(messages: &mut [inbox::New], from: i64) {
     }
 }
 
-async fn stuudium(db: &Db, site: &str) -> std::result::Result<(), String> {
+/// What is new among Stuudium's messages goes to the inbox.
+async fn read_messages(db: &Db, session: &mut Session) -> std::result::Result<(), String> {
+    let (zone, since, mut read) = {
+        let conn = db.lock();
+        let zone = calendar::settings(&conn)
+            .ok()
+            .and_then(|s| s.zone.parse().ok())
+            .unwrap_or(chrono_tz::Europe::Tallinn);
+        let (mut read, _): (Read, _) = cached(&conn, "read");
+        // Of what is gone from the inbox, the replies are wanted again.
+        let there = inbox::threads_of(&conn, "Stuudium").unwrap_or_default();
+        read.retain(|thread, _| there.contains(thread));
+        let since = chrono::Utc::now().timestamp() - inbox::window(&conn);
+        (zone, since, read)
+    };
+    let mut new = messages(session, zone, since, &mut read).await?;
+    keep_opening_posts(&mut new, inbox::kept_from(&db.lock()));
+    inbox::add(db, new).map_err(|_| "cannot keep the messages".to_string())?;
+    keep(db, "read", &read)
+}
+
+/// Stuudium is asked by one at a time: each answer may renew the cookies.
+static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Fetches all there is from Stuudium, or the messages alone.
+async fn stuudium(db: &Db, site: &str, messages_only: bool) -> std::result::Result<(), String> {
+    let _one = ASKING.lock().await;
     let cookie = secret(&db.lock(), "stuudium.cookie");
     if cookie.is_empty() {
         return Ok(());
     }
     let mut session = Session::new(site, &cookie)?;
     let result = async {
+        if messages_only {
+            return read_messages(db, &mut session).await;
+        }
         // Your browser helps out when they run out: no need to try it now.
         let (known, _): (Option<bool>, _) = cached(&db.lock(), "renews");
         let helped = auth::last_seen(&db.lock(), addon::DOOR).is_some();
@@ -1081,14 +1123,7 @@ async fn stuudium(db: &Db, site: &str) -> std::result::Result<(), String> {
             homework_tasks(db, &marks.homework, &today)
                 .map_err(|_| "cannot make tasks of the homework".to_string())?;
         }
-        let zone = calendar::settings(&db.lock())
-            .ok()
-            .and_then(|s| s.zone.parse().ok())
-            .unwrap_or(chrono_tz::Europe::Tallinn);
-        let since = chrono::Utc::now().timestamp() - inbox::window(&db.lock());
-        let mut new = messages(&mut session, zone, since).await?;
-        keep_opening_posts(&mut new, inbox::kept_from(&db.lock()));
-        inbox::add(db, new).map_err(|_| "cannot keep the messages".to_string())?;
+        read_messages(db, &mut session).await?;
         // As the web calendar asks for it. Much over two months, it answers null.
         let today = calendar::now(&db.lock()).date();
         let from = today.checked_sub_days(Days::new(7)).unwrap_or(today);
@@ -1125,6 +1160,33 @@ async fn stuudium(db: &Db, site: &str) -> std::result::Result<(), String> {
     result
 }
 
+fn site(db: &Db) -> String {
+    // The one that tests pretend has no certificate.
+    let scheme = if cfg!(test) { "http" } else { "https" };
+    format!("{scheme}://{}", host(&db.lock()))
+}
+
+pub fn has_stuudium(conn: &Connection) -> bool {
+    !secret(conn, "stuudium.cookie").is_empty()
+}
+
+/// Stuudium's new messages, between the times that everything is fetched.
+pub async fn new_messages(db: &Db) -> std::result::Result<(), String> {
+    let result = stuudium(db, &site(db), true).await;
+    // Signed out, or in again: the school page and the add-on go by that.
+    let mut errors = errors(&db.lock());
+    let out = result.as_ref().is_err_and(|why| why == SIGNED_OUT);
+    let said = errors.get("Stuudium").is_some_and(|why| why == SIGNED_OUT);
+    if out && !said {
+        errors.insert("Stuudium".into(), SIGNED_OUT.into());
+        keep(db, "errors", &errors)?;
+    } else if result.is_ok() && said {
+        errors.remove("Stuudium");
+        keep(db, "errors", &errors)?;
+    }
+    result
+}
+
 /// Fetches what is configured and older than it may be.
 async fn refresh(db: &Db, force: bool) {
     let settings: Settings = get_section(&db.lock());
@@ -1150,10 +1212,7 @@ async fn refresh(db: &Db, force: bool) {
             errors.insert("Infoleht", why);
         }
     }
-    // The one that tests pretend has no certificate.
-    let scheme = if cfg!(test) { "http" } else { "https" };
-    let site = format!("{scheme}://{}", host(&db.lock()));
-    if cookie_set && let Err(why) = stuudium(db, &site).await {
+    if cookie_set && let Err(why) = stuudium(db, &site(db), false).await {
         errors.insert("Stuudium", why);
     }
     for (source, why) in &errors {
@@ -1775,7 +1834,11 @@ mod tests {
             "title_formatted": "Trip", "body_formatted": "<p>Bring <b>boots</b></p>",
             "user_name_first": "Mari", "user_name_last": "Tamm", "post_is_read": true,
             "created_at": "2027-01-04 10:00:00", "content_created_at": "2027-01-04 10:00:00" });
-        let m = message(&post, zone).unwrap();
+        let me = Me {
+            guid: "me-1".into(),
+            name: "Jaan Ise".into(),
+        };
+        let m = message(&post, &me, zone).unwrap();
         assert_eq!(
             (m.sender.as_str(), m.text.as_str()),
             ("Mari Tamm", "Bring boots")
@@ -1786,11 +1849,14 @@ mod tests {
         post["comment_id"] = 3.into();
         post["comment_user_name_first"] = "Jaan".into();
         post["post_is_read"] = false.into();
-        let c = message(&post, zone).unwrap();
+        let c = message(&post, &me, zone).unwrap();
         assert_eq!(
-            (c.sender.as_str(), c.key.as_str()),
-            ("Jaan", "stuudium:7:3")
+            (c.sender.as_str(), c.key.as_str(), c.mine),
+            ("Jaan", "stuudium:7:3", false)
         );
+        // Your own, as you sent it to yourself.
+        post["comment_user_name_last"] = "Ise".into();
+        assert!(message(&post, &me, zone).unwrap().mine);
         assert_eq!((c.thread.as_str(), c.seen), ("stuudium:7", false));
     }
 
@@ -1922,13 +1988,104 @@ mod tests {
             };
             signed_in
         };
-        let app = Router::new()
-            .route("/", get(home))
-            .route("/auth/", get(auth));
+        serve(
+            Router::new()
+                .route("/", get(home))
+                .route("/auth/", get(auth)),
+        )
+        .await
+    }
+
+    async fn serve(app: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         address
+    }
+
+    /// A post to yourself with two replies of your own comes through, and is
+    /// opened again only when something happened to it.
+    #[tokio::test]
+    async fn your_own_post_and_its_replies() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        // How many replies there are, and how often the post was opened.
+        let (said, opened) = (Arc::new(AtomicUsize::new(2)), Arc::new(AtomicUsize::new(0)));
+        let (count, count2, seen) = (said.clone(), said.clone(), opened.clone());
+        let time = |n: usize| {
+            (chrono::Utc::now() + chrono::TimeDelta::hours(2))
+                .format("%Y-%m-%d")
+                .to_string()
+                + &format!(" 00:0{n}:00")
+        };
+        let list = move || {
+            let n = count.load(SeqCst);
+            async move {
+                Json(
+                    serde_json::json!({ "has_older": false, "updates": [{ "post_id": 27,
+                    "comment_id": null, "comment_count": n, "title_formatted": "tere",
+                    "body_formatted": "<p>mulle</p>", "user_name_first": "Jaan",
+                    "user_name_last": "Ise", "post_is_read": true,
+                    "created_at": time(0), "last_activity_at": time(n) }] }),
+                )
+            }
+        };
+        let post = move || {
+            seen.fetch_add(1, SeqCst);
+            let n = count2.load(SeqCst);
+            async move {
+                (1..=n)
+                    .map(|i| {
+                        format!(
+                            r#"<div class="post-comment" data-comment-id="{i}">
+                            <a data-suhtlus-user-card="me-1/s">Jaan Ise</a>
+                            <span data-t="x|{}"></span><div class="comment-body">{i}{i}{i}</div></div>"#,
+                            time(i)
+                        )
+                    })
+                    .collect::<String>()
+            }
+        };
+        let config = r#"<meta name="suhtlus:config" content='{"authed":true,"user":{"guid":"me-1","name_first":"Jaan","name_last":"Ise"}}'>"#;
+        let site = serve(
+            Router::new()
+                .route("/suhtlus/", get(async move || axum::response::Html(config)))
+                .route(
+                    "/suhtlus/api/channels/updates/a/unread",
+                    get(async || Json(serde_json::json!({ "updates": [] }))),
+                )
+                .route("/suhtlus/api/channels/updates/a/inbox", get(list))
+                .route("/suhtlus/api/posts/get/27", get(post)),
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        keep_secret(&db.lock(), "stuudium.cookie", "_stdmss=live").unwrap();
+        let texts = || -> Vec<(String, bool)> {
+            db.lock()
+                .prepare("SELECT text, mine FROM inbox ORDER BY at, id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let all = |words: &[&str]| -> Vec<(String, bool)> {
+            words.iter().map(|w| (w.to_string(), true)).collect()
+        };
+        for _ in 0..2 {
+            stuudium(&db, &site, true).await.unwrap();
+            assert_eq!(texts(), all(&["mulle", "111", "222"]));
+        }
+        assert_eq!(opened.load(SeqCst), 1, "nothing new: it stays closed");
+        said.store(3, SeqCst);
+        stuudium(&db, &site, true).await.unwrap();
+        assert_eq!(texts().len(), 4);
+        assert_eq!(opened.load(SeqCst), 2);
+        // Cleared from the inbox, its replies come again.
+        db.lock().execute("DELETE FROM inbox", []).unwrap();
+        stuudium(&db, &site, true).await.unwrap();
+        assert_eq!(texts().len(), 4);
     }
 
     #[tokio::test]
@@ -1982,7 +2139,10 @@ mod tests {
 
         // Somebody else signed in there: nothing of theirs is fetched or kept.
         keep(&db, "student", &"7").unwrap();
-        assert_eq!(stuudium(&db, &site).await.unwrap_err(), SOMEBODY_ELSE);
+        assert_eq!(
+            stuudium(&db, &site, false).await.unwrap_err(),
+            SOMEBODY_ELSE
+        );
         assert_eq!(kept(), "");
     }
 }
