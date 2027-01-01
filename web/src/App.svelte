@@ -94,35 +94,45 @@
     if (document.visibilityState !== 'visible') return;
     today = iso(wall());
     refresh++;
-    renew(4000);
+    renew(Date.now());
   }
 
-  // A page may stay open for days. It loads a newer Trove by itself as you come
-  // back to it, or once it has lain untouched for a while, unless you were in the
-  // middle of something.
-  const mine = new URL(import.meta.url).pathname;
+  // A page may stay open for days. It looks for a newer Trove as you come back to
+  // it and once a minute, and loads it when nothing was touched for a minute, or
+  // since you came back: never under your finger, nor in the middle of something.
+  const mine = document.querySelector('script[src^="/assets/"]')?.getAttribute('src');
   const inUse = () =>
     ['terminal', 'chat'].includes(tab) ||
     document.querySelector('.modal, .shade') ||
     [...document.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea, [contenteditable=true]')].some((e) => (e.value ?? e.textContent).trim());
-  async function renew(within) {
-    const asked = Date.now();
-    const page = await fetch('/').then((r) => r.text(), () => '');
-    const newer = page.includes('/assets/') && mine.startsWith('/assets/') && !page.includes(mine);
-    if (newer && Date.now() - asked < within && !inUse()) location.reload();
-  }
+  let newer = false;
   let touched = Date.now();
+  async function renew(quiet) {
+    if (!newer) {
+      const page = await fetch('/').then((r) => r.text(), () => '');
+      newer = !!mine && page.includes('/assets/') && !page.includes(mine);
+    }
+    if (newer && touched < quiet && !inUse()) location.reload();
+  }
   $effect(() => {
-    const timer = setInterval(() => document.visibilityState === 'visible' && Date.now() - touched > 60_000 && renew(20_000), 120_000);
+    const timer = setInterval(() => document.visibilityState === 'visible' && renew(Date.now() - 60_000), 60_000);
     return () => clearInterval(timer);
   });
+
+  // What has the focus is framed for those who move it with the keyboard. Browsers
+  // go by any key, and some tablets have sensors that count as keyboards.
+  function used(event) {
+    touched = Date.now();
+    if (event.key === 'Tab') document.documentElement.dataset.keys = '';
+    else if (event.type === 'pointerdown') delete document.documentElement.dataset.keys;
+  }
 </script>
 
 <svelte:window
   onhashchange={moved}
-  onpointerdowncapture={() => (touched = Date.now())}
-  onkeydowncapture={() => (touched = Date.now())}
-  onscrollcapture={() => (touched = Date.now())}
+  onpointerdowncapture={used}
+  onkeydowncapture={used}
+  onwheelcapture={used}
   onkeydown={(e) => e.key === 'Escape' && (more = false)}
 />
 <svelte:document onvisibilitychange={wake} />

@@ -67,8 +67,10 @@ button, .button { cursor: pointer; text-decoration: none; display: inline-flex; 
 /* On a touchscreen this would stay on whatever was touched last. */
 @media (hover: hover) { button:hover:not(:disabled), .button:hover { border-color: color-mix(in srgb, var(--fg) 28%, var(--line)); } }
 button:disabled { opacity: 0.45; cursor: default; }
-/* Phones would mark what you touch with a blue box. */
-:root { -webkit-tap-highlight-color: transparent; }
+/* Phones would mark what you touch with a blue box, and let you carry a link away. */
+* { -webkit-tap-highlight-color: transparent; }
+a, a img { -webkit-user-drag: none; }
+button, .button, nav.menu, .monthbar, .month { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 :is(a, button, summary):active:not(:disabled) { opacity: 0.6; }
 button[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); }
 button.primary, .button.primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #0f0f10); }
@@ -83,7 +85,9 @@ button.small, .button.small { height: 2.1rem; padding-inline: 0.7rem; font-size:
 .field { display: grid; gap: 0.35rem; font-size: 0.8rem; color: var(--muted); }
 .field > input:not([type='checkbox']), .field > select, .field > textarea { width: 100%; color: var(--fg); font-size: 0.95rem; }
 button.square, .button.square { width: var(--control); padding: 0; flex: none; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Only what you type into, and what the Tab key moved to (see App.svelte). */
+:focus-visible { outline: none; }
+:is(input:not([type='checkbox'], [type='radio']), textarea):focus-visible, [data-keys] :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 svg.lucide { flex: none; }
 
 .segment { display: inline-flex; max-width: 100%; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }

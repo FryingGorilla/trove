@@ -21,10 +21,21 @@ export function report(message) {
   }).catch(() => {});
 }
 
+// A new version of Trove takes its place within seconds. Until then whatever is in
+// front of it answers that nobody is there: what only asks, asks again.
+async function ask(url, options) {
+  for (let wait = 500; ; wait *= 2) {
+    const res = await fetch(url, options);
+    const away = [502, 503, 504].includes(res.status);
+    if (!away || options.method !== 'GET' || wait > 8000) return [res, away];
+    await new Promise((done) => setTimeout(done, wait));
+  }
+}
+
 export async function request(method, path, body, signal) {
-  let res;
+  let res, away;
   try {
-    res = await fetch(`/api/${path}`, {
+    [res, away] = await ask(`/api/${path}`, {
       method,
       signal,
       headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
@@ -41,7 +52,7 @@ export async function request(method, path, body, signal) {
     throw new Error('signed out');
   }
   if (!res.ok) {
-    status.error = (await res.text()).trim() || res.statusText;
+    status.error = away ? 'Trove is not answering. If it is just being updated, try again in a moment.' : (await res.text()).trim() || res.statusText;
     throw new Error(status.error);
   }
   status.error = '';
