@@ -197,11 +197,12 @@ func (w *Way) ready() {
 	say(Report{State: "ready", Server: name})
 }
 
-// machines are those that are on, the ones called after Trove first.
+// machines are all there are, the ones called after Trove first. Tailscale may
+// list one as off that still answers, so those are asked as well.
 func machines(status *ipnstate.Status) []string {
 	var names []string
 	for _, peer := range status.Peer {
-		if name := strings.TrimSuffix(peer.DNSName, "."); name != "" && peer.Online {
+		if name := strings.TrimSuffix(peer.DNSName, "."); name != "" {
 			names = append(names, name)
 		}
 	}
@@ -215,28 +216,52 @@ func machines(status *ipnstate.Status) []string {
 	return names
 }
 
-// ask returns the address of the first machine that serves Trove.
+// ask returns the address of the first machine that serves Trove. Machines
+// that are off never answer, so once one does, those before it have a second.
 func (w *Way) ask(ctx context.Context, names []string) string {
 	ctx, done := context.WithTimeout(ctx, 12*time.Second)
 	defer done()
 	client := &http.Client{Transport: &http.Transport{DialContext: w.dial, TLSHandshakeTimeout: 8 * time.Second, DisableKeepAlives: true}}
-	answers := make([]chan string, len(names))
+	found := make([]string, len(names))
+	type answer struct {
+		place   int
+		address string
+	}
+	answers := make(chan answer, len(names))
 	for i, name := range names {
-		answers[i] = make(chan string, 1)
 		go func() {
 			// Tailscale hides what passes either way, so one without a
 			// certificate will do.
 			for _, address := range []string{"https://" + name, "http://" + name} {
 				if trove(ctx, client, address) {
-					answers[i] <- address
+					answers <- answer{i, address}
 					return
 				}
 			}
-			answers[i] <- ""
+			answers <- answer{i, ""}
 		}()
 	}
-	for _, answer := range answers {
-		if address := <-answer; address != "" {
+	var late <-chan time.Time
+	for range names {
+		select {
+		case a := <-answers:
+			found[a.place] = a.address
+			if a.address != "" && late == nil {
+				late = time.After(time.Second)
+			}
+			if a.place == 0 && a.address != "" {
+				return a.address
+			}
+		case <-late:
+			return first(found)
+		}
+	}
+	return first(found)
+}
+
+func first(found []string) string {
+	for _, address := range found {
+		if address != "" {
 			return address
 		}
 	}

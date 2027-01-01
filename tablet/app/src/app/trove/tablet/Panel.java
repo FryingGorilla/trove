@@ -98,7 +98,7 @@ final class Panel extends FrameLayout {
         column.addView(head, Look.wide());
 
         LinearLayout light = Look.row(activity);
-        Slide bright = new Slide(activity, look, R.drawable.ic_sun, "Brightness", brightness(), this::brighten);
+        Slide bright = new Slide(activity, look, "Brightness", brightness(), this::brighten, R.drawable.ic_sun);
         light.addView(bright, Look.rest());
         TextView self = look.title(activity, "Auto", 14);
         self.setGravity(Gravity.CENTER);
@@ -114,9 +114,9 @@ final class Panel extends FrameLayout {
 
         AudioManager audio = activity.getSystemService(AudioManager.class);
         int loudest = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-        volume = new Slide(activity, look, R.drawable.ic_volume_2, "Volume",
-                audio.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) loudest,
-                (to, done) -> audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(to * loudest), 0));
+        volume = new Slide(activity, look, "Volume", audio.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) loudest,
+                (to, done) -> audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(to * loudest), 0),
+                R.drawable.ic_volume_x, R.drawable.ic_volume, R.drawable.ic_volume_1, R.drawable.ic_volume_2);
         column.addView(volume, Look.below(Look.wide(), 10));
 
         column.addView(row(R.drawable.ic_wifi, "Wi-Fi", network = look.text(activity, wifi(), 15, look.muted),
@@ -130,6 +130,11 @@ final class Panel extends FrameLayout {
             turn(!turns());
             turning.setText(turns() ? "On" : "Off");
         }), Look.wide());
+        TextView resting = look.text(activity, minutes(rests()), 15, look.muted);
+        View times = times(resting);
+        column.addView(row(R.drawable.ic_moon, "Screen goes dark after", resting,
+                v -> times.setVisibility(times.getVisibility() == GONE ? VISIBLE : GONE)), Look.wide());
+        column.addView(times, Look.below(Look.wide(), 4));
         column.addView(row(R.drawable.ic_grip, "New pattern", null, v -> {
             close();
             asked.pattern();
@@ -174,6 +179,36 @@ final class Panel extends FrameLayout {
             row.addView(now, Look.after(Look.tight(), 12));
         }
         return row;
+    }
+
+    // Minutes without a touch until the screen goes dark; 0 is never.
+    private static final int[] REST = {1, 2, 5, 15, 0};
+
+    private static String minutes(int after) {
+        return after == 0 ? "Never" : after + " min";
+    }
+
+    private int rests() {
+        int after = Tablet.setting(activity, Settings.System.SCREEN_OFF_TIMEOUT, 120_000);
+        return after == Integer.MAX_VALUE ? 0 : after / 60_000;
+    }
+
+    private View times(TextView now) {
+        LinearLayout times = Look.row(activity);
+        times.setPadding(0, 0, 0, Look.dp(8));
+        times.setVisibility(GONE);
+        for (int after : REST) {
+            TextView one = look.title(activity, minutes(after), 14);
+            one.setGravity(Gravity.CENTER);
+            chip(one, after == rests());
+            one.setOnClickListener(v -> {
+                Tablet.set(activity, Settings.System.SCREEN_OFF_TIMEOUT, after == 0 ? Integer.MAX_VALUE : after * 60_000);
+                for (int i = 0; i < REST.length; i++) chip((TextView) times.getChildAt(i), REST[i] == after);
+                now.setText(minutes(after));
+            });
+            times.addView(one, Look.after(new LinearLayout.LayoutParams(0, Look.dp(44), 1), after == REST[0] ? 0 : 8));
+        }
+        return times;
     }
 
     /** A button that asks once more before it acts. */

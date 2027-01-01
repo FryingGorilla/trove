@@ -198,7 +198,7 @@ public final class Home extends Activity implements Web.Told, Rest.Told, Panel.A
             case "ready":
                 Store.set(this, "found", true);
                 openTrove();
-                return;
+                break;
             case "missing":
                 say("missing", () -> Setup.page(this, look, R.drawable.ic_wifi_off, "No Trove in sight",
                         "This tablet is in your tailnet, but no machine there answers as Trove. It keeps looking.", null));
@@ -211,14 +211,18 @@ public final class Home extends Activity implements Web.Told, Rest.Told, Panel.A
                 return;
             default:
         }
-        if (web.shown()) return;
-        if (online) {
-            say("connecting", () -> Setup.page(this, look, 0, "Trove", "Connecting\u2026", null));
-        } else if (waited()) {
+        if (web.shown()) {
+            notice(null);
+        } else if (!online && waited()) {
             say("wifi", () -> Setup.page(this, look, R.drawable.ic_wifi, "Choose your Wi-Fi", "",
                     Setup.card(this, look, new Networks(this, look))));
-        } else {
+        } else if (!online) {
             say("waiting", () -> Setup.page(this, look, 0, "Trove", "Waiting for Wi-Fi\u2026", null));
+        } else if (web.failed()) {
+            say("out", () -> Setup.page(this, look, 0, "Trove is out of reach",
+                    "It is tried again every few seconds. Is the machine it runs on switched on?", null));
+        } else {
+            say("connecting", () -> Setup.page(this, look, 0, "Trove", "Connecting\u2026", null));
         }
     }
 
@@ -233,14 +237,18 @@ public final class Home extends Activity implements Web.Told, Rest.Told, Panel.A
         notice(shown.get());
     }
 
-    // Web.Told
-
-    @Override
-    public void notice(View what) {
+    private void notice(View what) {
         if (notice != null) middle.removeView(notice);
         notice = what;
         if (what == null) noticed = null;
         else middle.addView(what, FULL);
+    }
+
+    // Web.Told
+
+    @Override
+    public void fetched() {
+        update();
     }
 
     @Override

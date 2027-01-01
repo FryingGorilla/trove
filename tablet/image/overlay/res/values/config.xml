@@ -47,8 +47,8 @@
         <item>250</item><item>500</item><item>1000</item><item>2500</item><item>6000</item>
     </integer-array>
     <array name="config_autoBrightnessDisplayValuesNits">
-        <item>10.0</item><item>20.0</item><item>36.0</item><item>55.0</item><item>75.0</item><item>100.0</item>
-        <item>140.0</item><item>195.0</item><item>270.0</item><item>360.0</item><item>430.0</item>
+        <item>18.0</item><item>45.0</item><item>85.0</item><item>115.0</item><item>140.0</item><item>170.0</item>
+        <item>210.0</item><item>265.0</item><item>335.0</item><item>400.0</item><item>430.0</item>
     </array>
     <integer name="config_autoBrightnessBrighteningLightDebounce">2000</integer>
     <integer name="config_autoBrightnessDarkeningLightDebounce">4000</integer>

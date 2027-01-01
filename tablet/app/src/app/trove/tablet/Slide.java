@@ -20,17 +20,19 @@ final class Slide extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path shape = new Path();
     private final Look look;
-    private final Drawable icon;
+    private final Drawable[] icons;
     private final Moved moved;
     private float value;
     private float from = -1, began;
 
-    Slide(Context c, Look look, int icon, String name, float value, Moved moved) {
+    /** With several icons the first is for nothing at all, the others share the rest. */
+    Slide(Context c, Look look, String name, float value, Moved moved, int... icons) {
         super(c);
         this.look = look;
         this.moved = moved;
         this.value = value;
-        this.icon = c.getDrawable(icon).mutate();
+        this.icons = new Drawable[icons.length];
+        for (int i = 0; i < icons.length; i++) this.icons[i] = c.getDrawable(icons[i]).mutate();
         setContentDescription(name);
     }
 
@@ -94,6 +96,8 @@ final class Slide extends View {
         paint.setColor(look.dark ? 0xFFEDEDED : look.accent);
         canvas.drawRect(0, 0, edge, getHeight(), paint);
         int size = Look.dp(20), left = Look.dp(16), top = (getHeight() - size) / 2;
+        // Sound has fifteen steps: less than half of one is silence.
+        Drawable icon = icons[value < 1 / 30f ? 0 : (int) Math.ceil(value * (icons.length - 1))];
         boolean over = edge > left + size / 2f;
         icon.setTint(over ? look.dark ? 0xFF19191B : 0xFFFFFFFF : look.fg);
         icon.setBounds(left, top, left + size, top + size);

@@ -4,7 +4,6 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -44,8 +43,8 @@ final class Web extends FrameLayout {
 
         void settings();
 
-        /** Shows, or takes away, what is said instead of Trove. */
-        void notice(View what);
+        /** The page is there now, or could not be fetched. */
+        void fetched();
 
         /** Shows, or closes, what was opened from Trove. */
         void page(View what);
@@ -69,7 +68,8 @@ final class Web extends FrameLayout {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable retry = this::open, doubt = this::stuck;
     private WebView view;
-    private boolean failed, shown, resting, asking;
+    // Nothing came of the last try; what loads now is an error; Trove has been here.
+    private boolean failed, error, shown, resting, asking;
     private Look look = Look.DARK;
     private int anew;
 
@@ -104,7 +104,7 @@ final class Web extends FrameLayout {
 
     void open() {
         main.removeCallbacks(retry);
-        failed = false;
+        error = false;
         view.loadUrl(Net.ADDRESS + "/" + (shown && view.getUrl() != null && view.getUrl().contains("#")
                 ? view.getUrl().substring(view.getUrl().indexOf('#')) : ""));
         check();
@@ -140,7 +140,11 @@ final class Web extends FrameLayout {
     }
 
     boolean shown() {
-        return shown;
+        return shown && !failed;
+    }
+
+    boolean failed() {
+        return failed;
     }
 
     void look(Look look) {
@@ -223,22 +227,18 @@ final class Web extends FrameLayout {
         }
 
         @Override
-        public void onPageStarted(WebView view, String url, Bitmap icon) {
-            failed = false;
-        }
-
-        @Override
         public void onPageCommitVisible(WebView view, String url) {
-            if (failed) return;
-            view.evaluateJavascript(ASK, null);
+            if (!error) view.evaluateJavascript(ASK, null);
         }
 
+        // An error is a page too, and comes here after it was reported below.
         @Override
         public void onPageFinished(WebView view, String url) {
-            if (failed) return;
+            if (error) return;
+            failed = false;
             shown = true;
             view.evaluateJavascript(ASK, null);
-            told.notice(null);
+            told.fetched();
         }
 
         @Override
@@ -258,14 +258,12 @@ final class Web extends FrameLayout {
         }
     }
 
-    /** Trove did not answer: said once, tried again until it does. */
+    /** Trove did not answer: tried again until it does. */
     private void missing() {
-        failed = true;
-        Look look = Look.DARK;
-        told.notice(Setup.page(activity, look, 0, "Trove is out of reach",
-                "It is tried again every few seconds. Is the machine it runs on switched on?", null));
+        failed = error = true;
         main.removeCallbacks(retry);
         main.postDelayed(retry, 4000);
+        told.fetched();
     }
 
     private final class Chrome extends WebChromeClient {
