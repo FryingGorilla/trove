@@ -735,10 +735,14 @@ fn message(u: &Value, me: &Me, zone: chrono_tz::Tz) -> Option<inbox::New> {
     let post = id(&u["post_id"])?;
     let comment = id(&u["comment_id"]);
     let who = match comment {
-        Some(_) => "comment_user_name",
-        None => "user_name",
+        Some(_) => "comment_user",
+        None => "user",
     };
-    let name = |end: &str| text(&u[format!("{who}_{end}").as_str()]);
+    let name = |end: &str| text(&u[format!("{who}_name_{end}").as_str()]);
+    // The school and a number there, as in "htg-123".
+    let guid = id(&u[format!("{who}_id").as_str()])
+        .zip(u[format!("{who}_client").as_str()].as_str())
+        .map(|(number, school)| format!("{school}-{number}"));
     // A post's entry in the list carries the time of its latest activity as the
     // content's: the post itself goes by when it was made.
     let fields = match comment {
@@ -755,7 +759,7 @@ fn message(u: &Value, me: &Me, zone: chrono_tz::Tz) -> Option<inbox::New> {
         .to_string();
     Some(inbox::New {
         app: "Stuudium".into(),
-        mine: !sender.is_empty() && sender == me.name,
+        mine: guid.is_some_and(|g| g == me.guid) || (!sender.is_empty() && sender == me.name),
         sender,
         title: text(&u["title_formatted"]),
         text: text(&u["body_formatted"]),
@@ -767,6 +771,16 @@ fn message(u: &Value, me: &Me, zone: chrono_tz::Tz) -> Option<inbox::New> {
         seen: u["post_is_read"] == true,
         at: at.map(|t| t.timestamp()),
     })
+}
+
+fn words_of(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Your own name as Stuudium has it, so that a model does not take you for
+/// somebody else. Empty if it is not known.
+pub fn own_name(conn: &Connection) -> String {
+    secret(conn, "stuudium.name")
 }
 
 /// Who you are on Stuudium, to tell what you wrote yourself.
@@ -961,7 +975,7 @@ async fn messages(
     zone: chrono_tz::Tz,
     since: i64,
     read: &mut Read,
-) -> std::result::Result<Vec<inbox::New>, String> {
+) -> std::result::Result<(Vec<inbox::New>, Me), String> {
     let mut config = Value::Null;
     for attempt in 0..2 {
         let page = session.get("/suhtlus/", false).await?;
@@ -989,7 +1003,7 @@ async fn messages(
     };
     let me = Me {
         guid: user.into(),
-        name: format!("{} {}", name("first"), name("last")).trim().into(),
+        name: words_of(&format!("{} {}", name("first"), name("last"))),
     };
     let api = config["api_url"].as_str().unwrap_or("/suhtlus/api/");
     let since = zone
@@ -1045,7 +1059,7 @@ async fn messages(
     }
     let replies = all_replies(session, api, &talked, read, &me, zone).await;
     found.extend(replies);
-    Ok(found)
+    Ok((found, me))
 }
 
 /// A post too old to be kept, with replies that are not, stays as their start.
@@ -1078,7 +1092,8 @@ async fn read_messages(db: &Db, session: &mut Session) -> std::result::Result<()
         let since = chrono::Utc::now().timestamp() - inbox::window(&conn);
         (zone, since, read)
     };
-    let mut new = messages(session, zone, since, &mut read).await?;
+    let (mut new, me) = messages(session, zone, since, &mut read).await?;
+    let _ = keep_secret(&db.lock(), "stuudium.name", &me.name);
     keep_opening_posts(&mut new, inbox::kept_from(&db.lock()));
     inbox::add(db, new).map_err(|_| "cannot keep the messages".to_string())?;
     keep(db, "read", &read)
@@ -1857,6 +1872,12 @@ mod tests {
         // Your own, as you sent it to yourself.
         post["comment_user_name_last"] = "Ise".into();
         assert!(message(&post, &me, zone).unwrap().mine);
+        // By number, however the name is written.
+        post["comment_user_name_first"] = "J.".into();
+        assert!(!message(&post, &me, zone).unwrap().mine);
+        post["comment_user_client"] = "me".into();
+        post["comment_user_id"] = "1".into();
+        assert!(message(&post, &me, zone).unwrap().mine);
         assert_eq!((c.thread.as_str(), c.seen), ("stuudium:7", false));
     }
 
@@ -2082,6 +2103,14 @@ mod tests {
         stuudium(&db, &site, true).await.unwrap();
         assert_eq!(texts().len(), 4);
         assert_eq!(opened.load(SeqCst), 2);
+        assert_eq!(own_name(&db.lock()), "Jaan Ise");
+        // One that was taken for somebody else's is put right.
+        let wrong = "UPDATE inbox SET mine = 0, seen = 0 WHERE key = 'stuudium:27'";
+        assert_eq!(db.lock().execute(wrong, []).unwrap(), 1);
+        assert_eq!(inbox::unread(&db.lock(), 9).unwrap().len(), 1);
+        stuudium(&db, &site, true).await.unwrap();
+        assert_eq!(texts()[0], ("mulle".into(), true));
+        assert!(inbox::unread(&db.lock(), 9).unwrap().is_empty());
         // Cleared from the inbox, its replies come again.
         db.lock().execute("DELETE FROM inbox", []).unwrap();
         stuudium(&db, &site, true).await.unwrap();
