@@ -8,7 +8,9 @@
   <div class="ask" role="alertdialog" aria-label={ask.title}>
     <p class="icon"><ShieldQuestion size={18} /><strong>{ask.title}?</strong></p>
     {#if ask.reason}<p>{ask.reason}</p>{/if}
-    {#if ask.detail}
+    {#if ask.detail.startsWith('$ ')}
+      <pre>{ask.detail}</pre>
+    {:else if ask.detail}
       <ul class="muted">
         {#each ask.detail.split('\n') as line, i (i)}<li>{line}</li>{/each}
       </ul>
@@ -24,7 +26,18 @@
 {/each}
 
 <style>
+  pre {
+    max-height: 14rem;
+    margin: 0 0 0.6rem;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 0.8rem;
+    line-height: 1.5;
+    color: var(--muted);
+  }
   .always {
+    padding-inline: 0.25rem;
     max-width: 100%;
     height: auto;
     min-height: 2rem;

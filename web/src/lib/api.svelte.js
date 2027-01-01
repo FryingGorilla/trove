@@ -55,7 +55,8 @@ export async function request(method, path, body, signal) {
   }
   if (!res.ok) {
     status.error = away ? 'Trove is not answering. If it is just being updated, try again in a moment.' : (await res.text()).trim() || res.statusText;
-    throw new Error(status.error);
+    // Without a status, Trove itself has not said no.
+    throw Object.assign(new Error(status.error), away ? {} : { status: res.status });
   }
   status.error = '';
   return res;

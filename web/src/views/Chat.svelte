@@ -1,11 +1,13 @@
 <script>
-  import { tick } from 'svelte';
-  import { Brain, Check, Copy, Database, FileText, Globe, History, MessageCircleDashed, PencilLine, RotateCcw, SlidersHorizontal, SquarePen, Trash2, Wrench, X } from '@lucide/svelte';
-  import { change, chat, choose, edit, fresh, loadChats, loadModels, removeMessage, retry, settings } from '../lib/chat.svelte.js';
-  import { render } from '../lib/markdown.js';
+  import { tick, untrack } from 'svelte';
+  import { Brain, Check, Copy, Database, FileText, FolderOpen, Globe, History, MessageCircleDashed, PencilLine, RotateCcw, SlidersHorizontal, SquarePen, SquareTerminal, Trash2, X } from '@lucide/svelte';
+  import { catchUp, change, chat, choose, edit, fresh, loadModels, open, removeMessage, retry, seen, settings } from '../lib/chat.svelte.js';
+  import { address } from '../lib/workspace.js';
   import Ask from './Ask.svelte';
+  import ChatFiles from './ChatFiles.svelte';
   import ChatList from './ChatList.svelte';
   import Composer from './Composer.svelte';
+  import Reply from './Reply.svelte';
 
   let { refresh } = $props();
 
@@ -13,20 +15,36 @@
   // Follow the reply only while the reader is at the bottom.
   let following = true;
   let choosing = $state(false); // what it may do
-  let listing = $state(false); // the earlier chats, over this one
+  let listing = $state(''); // over this chat: "chats" or "files"
   let picked = $state(-1); // the message that shows what can be done with it
   let copied = $state(-1);
 
+  // "#chat/12", as from a notification, opens that one.
+  async function go() {
+    const id = +location.hash.split('/')[1];
+    if (!id) return catchUp();
+    history.replaceState(null, '', '#chat');
+    if (id !== chat.id || !chat.busy) await open(id);
+  }
   $effect(() => {
     refresh;
     loadModels().catch(() => {});
-    loadChats().catch(() => {});
+    untrack(go).catch(() => {});
+  });
+  // What you look at counts as seen.
+  $effect(() => {
+    chat.shown = true;
+    untrack(seen);
+    return () => (chat.shown = false);
   });
 
   $effect(() => {
     chat.messages.at(-1)?.content;
     chat.messages.length;
+    chat.messages.at(-1)?.steps?.length;
+    chat.messages.at(-1)?.files?.length;
     chat.note;
+    chat.asks.length;
     if (following) tick().then(() => end?.scrollIntoView({ block: 'end' }));
   });
 
@@ -55,10 +73,12 @@
     ['write', 'Change', PencilLine],
   ];
   const effort = $derived(current?.efforts.includes(chosen.effort) ? chosen.effort : '');
+  // Only once there can be something in its folder.
+  const worked = $derived(chat.folder && chat.messages.some((m) => m.files?.some((f) => f.path) || m.steps?.some((s) => s.detail)));
 
   function start(temporary) {
     fresh(temporary);
-    listing = false;
+    listing = '';
     picked = -1;
   }
 
@@ -73,7 +93,7 @@
   async function tapped(event, i) {
     const button = event.target.closest('[data-copy]');
     if (!button) {
-      if (!event.target.closest('a, button') && getSelection().isCollapsed) picked = picked === i ? -1 : i;
+      if (!event.target.closest('a, button, details, .file') && getSelection().isCollapsed) picked = picked === i ? -1 : i;
       return;
     }
     await navigator.clipboard.writeText(button.closest('figure').querySelector('code').textContent);
@@ -82,7 +102,7 @@
   }
 </script>
 
-<svelte:window onscroll={scrolled} onkeydown={(e) => e.key === 'Escape' && (listing = false)} />
+<svelte:window onscroll={scrolled} onhashchange={() => go().catch(() => {})} onkeydown={(e) => e.key === 'Escape' && (listing = '')} />
 
 <div class="top">
   <div class="bar">
@@ -95,7 +115,8 @@
       {/each}
     </select>
     {#if chat.messages.length}
-      <button type="button" class="named" onclick={() => (listing = true)} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>Chats</span></button>
+      {#if worked}<button type="button" class="named" onclick={() => (listing = 'files')} aria-label="Files in this chat" title="Files in this chat"><FolderOpen size={18} /><span>Files</span></button>{/if}
+      <button type="button" class="named" onclick={() => (listing = 'chats')} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>Chats</span></button>
       <button type="button" class="named" onclick={() => start(false)} aria-label="New chat" title="New chat"><SquarePen size={18} /><span>New chat</span></button>
     {:else}
       <button type="button" class={{ on: chat.temporary }} onclick={() => start(!chat.temporary)} aria-pressed={chat.temporary} title="A chat that is not kept"><MessageCircleDashed size={18} />Temporary</button>
@@ -103,7 +124,7 @@
   </div>
   <button type="button" class="quiet may" aria-expanded={choosing} onclick={() => (choosing = !choosing)}>
     <SlidersHorizontal size={14} />
-    <span class="clip">thinking {effort || 'auto'} · web {SAY[chosen.internet]} · read {SAY[chosen.data]} · change {SAY[chosen.write]}</span>
+    <span>{[effort && `thinking ${effort}`, `web ${SAY[chosen.internet]}`, `read ${SAY[chosen.data]}`, `change ${SAY[chosen.write]}`, chat.works && `scripts ${chosen.scripts ? 'on' : 'off'}`].filter(Boolean).join(' · ')}</span>
   </button>
   {#if choosing}
     <div class="options">
@@ -122,6 +143,16 @@
           </select>
         </label>
       {/each}
+      {#if chat.works}
+        <label class="wide">
+          <SquareTerminal size={16} /><span class="muted">Run scripts and make files</span>
+          <select value={chosen.scripts ? 'on' : 'off'} onchange={(e) => change({ scripts: e.currentTarget.value === 'on' })}>
+            <option>on</option>
+            <option>off</option>
+          </select>
+        </label>
+        <p class="muted wide">It works in a closed-off place on the server, without asking. Nothing of yours is in there but what you attach, and it gets on the internet only as set above.</p>
+      {/if}
     </div>
   {/if}
 </div>
@@ -138,17 +169,16 @@
       <div class={['turn', mine ? 'from-me' : 'from-model', { shown: picked === i || (last && !mine) }]} onclick={(e) => tapped(e, i)}>
         {#if mine}
           {#each message.files?.filter((f) => f.mime.startsWith('image/')) ?? [] as file}<img class="sent" src="data:{file.mime};base64,{file.data}" alt={file.name} />{/each}
-          {#each message.files?.filter((f) => !f.mime.startsWith('image/')) ?? [] as file}<span class="chip sent"><FileText size={14} /><span class="clip">{file.name}</span></span>{/each}
+          {#each message.files?.filter((f) => !f.mime.startsWith('image/')) ?? [] as file}
+            {#if file.path && chat.folder}
+              <a class="chip sent" href={address(chat.folder, file)} target="_blank" rel="noopener noreferrer"><FileText size={14} /><span class="clip">{file.name}</span></a>
+            {:else}
+              <span class="chip sent"><FileText size={14} /><span class="clip">{file.name}</span></span>
+            {/if}
+          {/each}
           {#if message.content}<div class="mine">{message.content}</div>{/if}
         {:else}
-          <div class="reply">
-            {#each message.tools ?? [] as tool}<p class="muted icon"><Wrench size={14} />{tool}</p>{/each}
-            <div class="md">{@html render(message.content)}</div>
-            {#if chat.busy && last}
-              <p class="muted pulse" role="status">{chat.note || (message.content ? '●' : 'Thinking…')}</p>
-            {/if}
-            {#if message.error}<p class="error" role="alert">{message.error}</p>{/if}
-          </div>
+          <div class="reply"><Reply {message} writing={chat.busy && last} /></div>
         {/if}
         {#if !chat.busy}
           <div class="acts">
@@ -176,10 +206,10 @@
 <div bind:this={end} class="end"></div>
 
 {#if listing}
-  <div class="modal" role="presentation" onclick={(e) => e.target === e.currentTarget && (listing = false)}>
-    <div class="card window" role="dialog" aria-label="Earlier chats">
-      <ChatList onopen={() => (listing = false)} />
-      <button type="button" onclick={() => (listing = false)}><X size={16} />Close</button>
+  <div class="modal" role="presentation" onclick={(e) => e.target === e.currentTarget && (listing = '')}>
+    <div class="card window" role="dialog" aria-label={listing === 'files' ? 'Files in this chat' : 'Earlier chats'}>
+      {#if listing === 'files'}<ChatFiles folder={chat.folder} />{:else}<ChatList onopen={() => (listing = '')} />{/if}
+      <button type="button" onclick={() => (listing = '')}><X size={16} />Close</button>
     </div>
   </div>
 {/if}
@@ -201,10 +231,25 @@
   }
   .may {
     max-width: 100%;
-    height: 2rem;
+    height: auto;
+    min-height: 2rem;
     margin-top: 0.3rem;
     padding-inline: 0.25rem;
     justify-content: flex-start;
+    text-align: left;
+    white-space: normal;
+    font-size: 0.8rem;
+  }
+  .wide {
+    grid-column: 1 / -1;
+  }
+  label.wide select {
+    flex: none;
+    width: 4.5rem;
+    margin-left: auto;
+  }
+  p.wide {
+    margin: 0 0.25rem 0.25rem;
     font-size: 0.8rem;
   }
   .talk {
@@ -232,6 +277,10 @@
   }
   .sent .clip {
     width: auto;
+  }
+  a.sent {
+    color: inherit;
+    text-decoration: none;
   }
   /* Its room is always there, so nothing moves when it shows. */
   .acts {

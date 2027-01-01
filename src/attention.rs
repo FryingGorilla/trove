@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::error::Result;
 use crate::prefs::secret;
 use crate::store::Db;
-use crate::{inbox, pair, school};
+use crate::{ai, inbox, pair, school};
 
 fn count(n: usize, one: &str, many: &str) -> Option<String> {
     match n {
@@ -53,6 +53,22 @@ fn found(conn: &Connection) -> Result<Map<String, Value>> {
 
     let school: Vec<String> = school::needs_you(conn).into_iter().collect();
 
+    let waiting = |unseen: u8| {
+        let sql = "SELECT count(*) FROM chats WHERE unseen = ?1";
+        conn.query_row(sql, [unseen], |r| r.get::<_, i64>(0))
+    };
+    let asks = count(
+        waiting(ai::ASKS)? as usize,
+        "chat needs your yes or no",
+        "chats need your yes or no",
+    );
+    let ready = count(
+        waiting(ai::READY)? as usize,
+        "answer is ready",
+        "answers are ready",
+    );
+    let chat: Vec<String> = asks.into_iter().chain(ready).collect();
+
     let mut settings = Vec::new();
     let backup: Value = serde_json::from_str(&secret(conn, "backup.status")).unwrap_or_default();
     if backup["state"] == "failed" {
@@ -70,6 +86,7 @@ fn found(conn: &Connection) -> Result<Map<String, Value>> {
         ("home", home),
         ("inbox", messages),
         ("school", school),
+        ("chat", chat),
         ("settings", settings),
     ] {
         if !why.is_empty() {

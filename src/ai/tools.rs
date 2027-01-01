@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::permit::{self, Rule};
-use super::{Ai, Choice};
+use super::work::Work;
+use super::{Ai, Asked, Attachment, Choice};
 use super::{Event, Sink, write};
 use crate::calendar;
 use crate::google::Google;
@@ -68,6 +69,24 @@ pub struct Tools {
     pub reviewer: Option<(Arc<Ai>, Choice)>,
     /// Running a change that was put aside: exactly this was approved.
     pub approved: Option<String>,
+    /// Where it may run commands and keep files, if it may.
+    pub work: Option<Work>,
+}
+
+/// What a tool gives back to the model.
+#[derive(Debug)]
+pub struct Said {
+    pub text: String,
+    pub picture: Option<Attachment>,
+}
+
+impl From<String> for Said {
+    fn from(text: String) -> Said {
+        Said {
+            text,
+            picture: None,
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -87,6 +106,9 @@ struct Question<'a> {
     /// For a change that can wait: the tool call that makes it.
     later: Option<(&'a str, &'a Value)>,
 }
+
+/// How long a question waits for the person.
+const PATIENCE: Duration = Duration::from_secs(1800);
 
 /// Said to a model whose change was put aside.
 const PUT_ASIDE: &str = "Not done yet: it waits for the user's approval on their front page. \
@@ -236,7 +258,7 @@ pub fn memory_schema() -> Value {
 pub const FETCH_ABOUT: &str = "Fetch a public web page over http or https and return its text.";
 
 impl Tools {
-    /// Asks the person, and waits. No answer in five minutes is a no.
+    /// Asks the person, and waits: they may be away. No answer is a no.
     async fn wait(&self, question: &mut Question<'_>) -> bool {
         let Ok(id) = crate::auth::random_hex() else {
             return false;
@@ -244,21 +266,18 @@ impl Tools {
         let (reply, answer) = oneshot::channel();
         let rules = std::mem::take(&mut question.rules);
         let always: Vec<&str> = rules.iter().map(|r| r.says.as_str()).collect();
-        let event = Event::Ask {
+        let event = Event::Ask(Asked {
             id: id.clone(),
             title: question.title.into(),
             reason: question.reason.chars().take(300).collect(),
             detail: question.detail.chars().take(3000).collect(),
             always: always.join(" and "),
-        };
+        });
         self.approvals.waiting().insert(id.clone(), (reply, rules));
         let asked = self.sink.send(event).await.is_ok();
-        let allowed = asked
-            && matches!(
-                tokio::time::timeout(Duration::from_secs(300), answer).await,
-                Ok(Ok(true))
-            );
+        let allowed = asked && matches!(tokio::time::timeout(PATIENCE, answer).await, Ok(Ok(true)));
         self.approvals.waiting().remove(&id);
+        let _ = self.sink.send(Event::Answered(id)).await;
         allowed
     }
 
@@ -327,31 +346,50 @@ impl Tools {
         self.may(self.internet, question).await == Verdict::Yes
     }
 
+    /// Letting a command in the workspace onto the internet.
+    pub(super) async fn web_from_workspace(&self, title: &str, command: &str) -> bool {
+        let question = Question {
+            title: "Use the internet in its workspace",
+            reason: title,
+            detail: &format!("$ {}", command.trim()),
+            rules: vec![rule("web:workspace", "using the internet in the workspace")],
+            later: None,
+        };
+        self.may(self.internet, question).await == Verdict::Yes
+    }
+
     /// Our own tools a model is offered: name, description, input. `fetching`
     /// says whether it has no web access of its own.
-    pub fn offered(&self, fetching: bool) -> Vec<(&'static str, &'static str, Value)> {
-        let mut tools = Vec::new();
+    pub fn offered(&self, fetching: bool) -> Vec<(&'static str, String, Value)> {
+        let mut tools = self.work.as_ref().map(Work::offered).unwrap_or_default();
         if self.data != Access::Deny {
-            tools.push(("trove_data", DATA_ABOUT, data_schema()));
+            tools.push(("trove_data", DATA_ABOUT.into(), data_schema()));
         }
         if self.write != Access::Deny {
-            tools.push(("trove_write", WRITE_ABOUT, write::schema()));
+            tools.push(("trove_write", WRITE_ABOUT.into(), write::schema()));
         }
         if self.data != Access::Deny || self.write != Access::Deny {
-            tools.push(("trove_settings", SETTINGS_ABOUT, settings_schema()));
+            tools.push(("trove_settings", SETTINGS_ABOUT.into(), settings_schema()));
         }
         let memory = memory::settings(&self.db.lock());
         if self.remember && memory.is_ok_and(|m| m.enabled && m.change != Changing::Deny) {
-            tools.push(("trove_memory", MEMORY_ABOUT, memory_schema()));
+            tools.push(("trove_memory", MEMORY_ABOUT.into(), memory_schema()));
         }
         if fetching {
-            tools.push(("web_fetch", FETCH_ABOUT, fetch_schema()));
+            tools.push(("web_fetch", FETCH_ABOUT.into(), fetch_schema()));
         }
         tools
     }
 
-    /// Runs one of our own tools. The text goes back to the model.
-    pub async fn run(&self, name: &str, input: &Value) -> Result<String, String> {
+    /// Runs one of our own tools, for the model to go on with what it gives back.
+    pub async fn run(&self, name: &str, input: &Value) -> Result<Said, String> {
+        match self.work(name, input).await {
+            Some(done) => done,
+            None => self.ours(name, input).await.map(Said::from),
+        }
+    }
+
+    async fn ours(&self, name: &str, input: &Value) -> Result<String, String> {
         let reason = input["reason"].as_str().unwrap_or_default();
         match name {
             "trove_data" => {
@@ -708,7 +746,7 @@ impl Tools {
     }
 
     pub async fn note(&self, text: String) {
-        let _ = self.sink.send(Event::Tool(text)).await;
+        let _ = self.sink.send(Event::did(text)).await;
     }
 }
 
@@ -787,6 +825,18 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
+/// Where a host is, if all of that is on the public internet.
+pub async fn public_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| e.to_string())?
+        .collect();
+    if found.is_empty() || !found.iter().all(|a| public(a.ip())) {
+        return Err("not a public address".into());
+    }
+    Ok(found)
+}
+
 /// Downloads a public address, up to `limit` bytes.
 pub async fn download(url: &str, limit: usize) -> Result<(reqwest::StatusCode, String), String> {
     let mut url = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
@@ -797,13 +847,7 @@ pub async fn download(url: &str, limit: usize) -> Result<(reqwest::StatusCode, S
         let host = url.host_str().ok_or("no host")?.to_string();
         let port = url.port_or_known_default().ok_or("no port")?;
         let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((bare, port))
-            .await
-            .map_err(|e| e.to_string())?
-            .collect();
-        if addresses.is_empty() || !addresses.iter().all(|a| public(a.ip())) {
-            return Err("not a public address".into());
-        }
+        let addresses = public_addresses(bare, port).await?;
         // Connect to exactly the address that was checked.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())

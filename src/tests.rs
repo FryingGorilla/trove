@@ -386,6 +386,124 @@ async fn saved_chats() {
     s.call("POST", "/api/ai/chat", flag, 400).await;
 }
 
+/// A Claude that says one thing, waits for the file `go`, and says another.
+const SLOW: &str = r#"#!/bin/sh
+read -r asked
+echo '{"event":{"type":"message_start"}}'
+echo '{"event":{"delta":{"text":"One."}}}'
+while [ ! -e go ]; do sleep 0.02; done
+echo '{"event":{"type":"message_start"}}'
+echo '{"event":{"delta":{"text":"Two."}}}'
+echo '{"type":"result","is_error":false}'
+"#;
+
+#[tokio::test]
+async fn a_reply_goes_on_without_the_page() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio_stream::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let claude = dir.path().join("claude");
+    std::fs::write(&claude, SLOW).unwrap();
+    std::fs::set_permissions(&claude, PermissionsExt::from_mode(0o755)).unwrap();
+    let (router, db, services) = crate::app(dir.path()).unwrap();
+    crate::auth::set_password(&db, "me", "correct horse").unwrap();
+    let Ok(token) = crate::auth::start_session(&db, 1) else {
+        panic!("no session");
+    };
+    let cookie = format!("trove_session={token}");
+    let go = dir.path().join("ai/go");
+    let s = Server {
+        router,
+        cookie,
+        db,
+        _dir: dir,
+    };
+    // A page that asks, hears the beginning and is gone.
+    let ask = async |body: Value| {
+        let request = Request::post("/api/ai/chat")
+            .header("cookie", &s.cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let answer = s.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        let mut lines = answer.into_body().into_data_stream();
+        let mut heard = String::new();
+        while !heard.contains("One.") {
+            heard.push_str(&String::from_utf8_lossy(
+                &lines.next().await.unwrap().unwrap(),
+            ));
+        }
+    };
+    let until = async |url: &str, what: &str| {
+        for _ in 0..500 {
+            let found = s.call("GET", url, "", 200).await;
+            if found.contains(what) {
+                return serde_json::from_str::<Value>(&found).unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{url} never had {what}");
+    };
+    let hi = json!({ "role": "user", "content": "Hi" });
+    let (first, second, third) = ("aaaaaaaa", "bbbbbbbb", "cccccccc");
+    let asked = json!({ "provider": "claude", "model": "haiku", "reply": first, "messages": [hi] });
+    ask(asked).await;
+    assert_eq!(s.get("/api/chats").await[0]["writing"], true);
+    let chat = s.get("/api/chats/1").await;
+    assert_eq!(chat["reply"], first);
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 1);
+    std::fs::write(&go, "").unwrap();
+    let chat = until("/api/chats/1", "Two.").await;
+    assert_eq!(chat["messages"][1]["content"], "One.\n\nTwo.");
+    assert!(chat["reply"].is_null());
+    // It is found in its chat now, and waits there to be seen.
+    s.call("GET", "/api/ai/replies/aaaaaaaa", "", 404).await;
+    assert_eq!(s.get("/api/chats").await[0]["unseen"], 1);
+    assert_eq!(
+        s.get("/api/attention").await["chat"][0],
+        "1 answer is ready"
+    );
+    s.call("POST", "/api/chats/1/seen", "", 204).await;
+    assert!(s.get("/api/attention").await["chat"].is_null());
+
+    // Stopped: what there is of it stays.
+    std::fs::remove_file(&go).unwrap();
+    let messages = json!([hi, chat["messages"][1], hi]);
+    let asked = json!({ "provider": "claude", "model": "haiku", "reply": second, "chat": 1,
+        "messages": messages });
+    ask(asked.clone()).await;
+    s.call("DELETE", "/api/ai/replies/bbbbbbbb", "", 204).await;
+    let chat = until("/api/chats/1", "\"reply\":null").await;
+    assert_eq!(chat["messages"][3]["content"], "One.");
+    assert_eq!(s.get("/api/chats").await.as_array().unwrap().len(), 1);
+
+    // Nothing of a temporary one is kept, but it can be fetched.
+    let asked = json!({ "provider": "claude", "model": "haiku", "reply": third, "temporary": true,
+        "messages": [hi] });
+    ask(asked).await;
+    std::fs::write(&go, "").unwrap();
+    let heard = s.call("GET", "/api/ai/replies/cccccccc", "", 200).await;
+    assert!(heard.starts_with(r#"{"so_far":"#) && heard.contains("Two."));
+    assert!(heard.ends_with("{\"done\":true}\n"));
+    assert_eq!(s.get("/api/chats").await.as_array().unwrap().len(), 1);
+
+    // Trove itself ends in the middle of one.
+    std::fs::remove_file(&go).unwrap();
+    let asked = json!({ "provider": "claude", "model": "haiku", "reply": first, "chat": 1,
+        "messages": messages });
+    ask(asked).await;
+    crate::ai::wrap_up(&services.ai, &s.db);
+    let chat = s.get("/api/chats/1").await;
+    assert_eq!(chat["messages"][3]["content"], "One.");
+    assert!(
+        chat["messages"][3]["error"]
+            .as_str()
+            .unwrap()
+            .contains("restarted")
+    );
+}
+
 #[tokio::test]
 async fn browsers_keep_what_cannot_change() {
     let s = server();

@@ -39,6 +39,8 @@ pub struct Settings {
     pub tasks: bool,
     pub events: bool,
     pub habits: bool,
+    /// Replies in chat that were ready while you were elsewhere.
+    pub chats: bool,
     /// Minutes of warning before a task or an event.
     pub lead: u32,
     /// When to sum up the day, or empty for never.
@@ -57,6 +59,7 @@ impl Default for Settings {
             tasks: true,
             events: true,
             habits: true,
+            chats: true,
             lead: 10,
             morning: String::new(),
             evening: String::new(),
@@ -83,7 +86,7 @@ struct Due {
     at: NaiveDateTime,
     title: String,
     body: String,
-    url: &'static str,
+    url: String,
 }
 
 struct Timed {
@@ -171,7 +174,7 @@ fn day_of(conn: &Connection, day: NaiveDate, google: &[(String, String)]) -> Res
                 at: start - lead,
                 title: named(&item.title, otherwise),
                 body: format!("at {}", item.start),
-                url,
+                url: url.into(),
             });
         }
     }
@@ -196,7 +199,7 @@ fn day_of(conn: &Connection, day: NaiveDate, google: &[(String, String)]) -> Res
             at: morning,
             title: "Your day".into(),
             body,
-            url: "/#calendar",
+            url: "/#calendar".into(),
         });
     }
     if let Some(evening) = at(day, &s.evening)
@@ -207,10 +210,37 @@ fn day_of(conn: &Connection, day: NaiveDate, google: &[(String, String)]) -> Res
             at: evening,
             title: format!("{} habits left today", habits.len()),
             body: named(&list(&habits), ""),
-            url: "/#habits",
+            url: "/#habits".into(),
         });
     }
     Ok(due)
+}
+
+/// What waits for you in chats. Whoever still looks at the page has seen it after
+/// these twenty seconds.
+fn chats(conn: &Connection, now: NaiveDateTime) -> Result<Vec<Due>> {
+    let s = settings(conn)?;
+    let mut query = conn.prepare(
+        "SELECT id, title, unseen, updated_at FROM chats WHERE unseen > 0 AND updated_at
+         BETWEEN datetime('now', '-10 minutes') AND datetime('now', '-20 seconds')",
+    )?;
+    let due = query
+        .query_map([], |r| {
+            let (id, unseen): (i64, u8) = (r.get(0)?, r.get(2)?);
+            let (title, when): (String, String) = (r.get(1)?, r.get(3)?);
+            Ok(Due {
+                key: format!("chat {id} {when}"),
+                at: now,
+                title: match unseen {
+                    crate::ai::ASKS => "A chat needs your yes or no".into(),
+                    _ => "Your answer is ready".into(),
+                },
+                body: if s.titles { title } else { String::new() },
+                url: format!("/#chat/{id}"),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(if s.chats { due } else { Vec::new() })
 }
 
 /// Whether a moment is one to speak at: it has just come, and you are awake or
@@ -326,6 +356,7 @@ impl Notify {
             due.extend(day_of(&db.lock(), day, theirs).map_err(say)?);
         }
         google.retain(|day, _| *day >= now.date());
+        due.extend(chats(&db.lock(), now).map_err(say)?);
         for d in due {
             if !now_for(&d, now, (&plan.wake, &plan.sleep), quiet) {
                 continue;
@@ -464,6 +495,7 @@ mod tests {
                 crate::todos::MODULE,
                 crate::habits::MODULE,
                 crate::calendar::MODULE,
+                crate::ai::MODULE,
                 MODULE,
             ],
         )
@@ -488,5 +520,34 @@ mod tests {
         assert!(!now_for(&due[0], time("08:49"), awake, true));
         assert!(!now_for(&due[0], time("09:05"), awake, true));
         assert!(!now_for(&due[0], time("08:51"), ("09:00", "23:00"), true));
+        // Of chats: what you have not seen, and not at once.
+        conn.execute_batch(
+            "INSERT INTO chats (title, model, messages, unseen, updated_at) VALUES
+                 ('a chart', '', '[]', 1, datetime('now', '-1 minutes')),
+                 ('a file', '', '[]', 2, datetime('now', '-2 minutes')),
+                 ('seen', '', '[]', 0, datetime('now', '-1 minutes')),
+                 ('just now', '', '[]', 1, datetime('now')),
+                 ('long ago', '', '[]', 1, datetime('now', '-1 days'));",
+        )
+        .unwrap();
+        let said = |conn: &Connection| -> Vec<String> {
+            let due = chats(conn, time("08:51")).ok().unwrap();
+            due.iter()
+                .map(|d| format!("{}: {}", d.title, d.body))
+                .collect()
+        };
+        assert_eq!(
+            said(&conn),
+            [
+                "Your answer is ready: a chart",
+                "A chat needs your yes or no: a file"
+            ]
+        );
+        let quiet = Settings {
+            chats: false,
+            ..Settings::default()
+        };
+        save(&conn, &quiet).ok().unwrap();
+        assert!(said(&conn).is_empty());
     }
 }

@@ -1,6 +1,6 @@
 <script>
   import { Trash2 } from '@lucide/svelte';
-  import { chat, open, remove } from '../lib/chat.svelte.js';
+  import { chat, loadChats, open, remove } from '../lib/chat.svelte.js';
   import { ago } from '../lib/ago.js';
 
   let { onopen = () => {} } = $props();
@@ -11,6 +11,16 @@
   const found = $derived(chat.chats.filter((c) => c.title.toLowerCase().includes(find.trim().toLowerCase())));
   const named = (key) => chat.models.find((m) => `${m.provider}:${m.model}` === key)?.name ?? key.split(':').slice(1).join(':').split('/').at(-1);
   const when = (at) => (ago(at) === 'now' ? 'just now' : ago(at));
+  // What goes on in a chat, or else when something last did.
+  const says = (c) => (c.unseen === 2 ? 'needs your yes or no' : c.writing ? 'writing…' : c.unseen ? 'answer ready' : when(c.at));
+
+  // Looked at anew while something is on its way.
+  const moving = $derived(chat.chats.some((c) => c.writing));
+  $effect(() => {
+    if (!moving) return;
+    const timer = setInterval(() => loadChats().catch(() => {}), 4000);
+    return () => clearInterval(timer);
+  });
 
   async function pick(id) {
     await open(id);
@@ -28,7 +38,7 @@
     <li class="line">
       <button type="button" class={['text', { current: item.id === chat.id }]} onclick={() => pick(item.id)}>
         <span class="clip">{item.title}</span>
-        <small class="muted clip">{named(item.model)} · {when(item.at)}</small>
+        <small class={['muted clip', { news: item.unseen || item.writing }]}>{named(item.model)} · {says(item)}</small>
       </button>
       <button type="button" class="quiet square bin" onclick={() => confirm(`Delete “${item.title}”?`) && remove(item.id)} aria-label="Delete chat: {item.title}" title="Delete"><Trash2 size={16} /></button>
     </li>
@@ -59,6 +69,9 @@
   .current .clip:first-child {
     color: var(--accent);
     font-weight: 600;
+  }
+  .news {
+    color: var(--accent);
   }
   /* A mouse sees it when pointing at a chat; a finger after "Edit". */
   .bin {

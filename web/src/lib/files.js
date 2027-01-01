@@ -1,6 +1,10 @@
 // Turns a picked, pasted or dropped file into attachments for a model.
+import { LARGEST } from './workspace.js';
+
 const MAX_SIDE = 1600;
 const MAX_TEXT = 200_000;
+// More than this is better looked at in the workspace.
+const MUCH_TEXT = 60_000;
 const MAX_PICTURE = 3_700_000;
 const MAX_PDF = 10 << 20;
 // Claude opens no more than this; longer ones go as text.
@@ -90,16 +94,31 @@ async function pdf(file, model) {
   return pages;
 }
 
-// Always a list: a scan becomes one picture for each page.
-export async function attach(file, model) {
+async function words(file, works) {
+  const only = `${file.name} is not a text file. Text, pictures and PDFs can be attached.`;
+  const long = works && file.size > MUCH_TEXT;
+  if (file.size > MAX_TEXT && !long) throw new Error(/^(text\/|$)|json|xml|script/.test(file.type) ? `${file.name} is too large (200 kB at most for text).` : only);
+  const data = await (long ? file.slice(0, 3000) : file).text();
+  if (data.includes('\0')) throw new Error(only);
+  return { name: file.name, mime: 'text/plain', data: long ? `${data}\n…\n(This is only how it begins.)` : data };
+}
+
+// What a model is shown of a file itself.
+async function shown(file, model, works) {
   if (file.type.startsWith('image/')) {
     if (!model?.images) throw new Error('This model cannot look at pictures.');
     return [await picture(file)];
   }
   if (file.type === 'application/pdf') return [await pdf(file, model)].flat();
-  const only = `${file.name} is not a text file. Text, pictures and PDFs can be attached.`;
-  if (file.size > MAX_TEXT) throw new Error(/^(text\/|$)|json|xml|script/.test(file.type) ? `${file.name} is too large (200 kB at most for text).` : only);
-  const data = await file.text();
-  if (data.includes('\0')) throw new Error(only);
-  return [{ name: file.name, mime: 'text/plain', data }];
+  return [await words(file, works)];
+}
+
+// Always a list: a scan becomes one picture for each page. `works`: the model has
+// a place to run scripts in, and the file goes there as well, whatever it is.
+export async function attach(file, model, works) {
+  if (!works) return shown(file, model);
+  if (file.size > LARGEST) throw new Error(`${file.name} is too large (300 MB at most).`);
+  const found = await shown(file, model, works).catch(() => []);
+  if (found.length === 1) return [{ ...found[0], raw: file }];
+  return [{ name: file.name || 'File', mime: 'application/octet-stream', data: '', raw: file }, ...found];
 }

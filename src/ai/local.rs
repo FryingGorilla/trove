@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::tools::Access;
-use super::{Event, Model, Sink, Turn};
+use super::tools::{Access, Said};
+use super::{Event, Model, Sink, Turn, Words};
 use crate::wake;
 
 fn said(e: impl std::fmt::Display) -> String {
@@ -157,14 +157,13 @@ impl Local {
             .flatten()
             .filter_map(|m| {
                 let id = m["id"].as_str()?;
-                let takes = m["architecture"]["input_modalities"].as_array();
                 Some(Model {
                     provider: "local".into(),
                     model: id.into(),
                     name: id.rsplit('/').next().unwrap_or(id).into(),
                     detail: "On the PC".into(),
                     efforts: vec!["off".into(), "on".into()],
-                    images: takes.is_some_and(|t| t.iter().any(|v| v == "image")),
+                    images: sees(m),
                     ..Model::default()
                 })
             })
@@ -343,6 +342,10 @@ impl Local {
         let listed = self.listed(&pc, woke).await.unwrap_or_default();
         let status = waiting_for(&listed, turn.model);
         let _ = sink.send(Event::Status(status.into())).await;
+        let sees = listed["data"]
+            .as_array()
+            .and_then(|all| all.iter().find(|m| m["id"] == turn.model))
+            .is_some_and(sees);
         let mut all = vec![json!({ "role": "system", "content": turn.system })];
         all.extend(turn.messages.iter().enumerate().map(|(i, m)| {
             let mut text = m.text(false);
@@ -354,7 +357,7 @@ impl Local {
             content.extend(
                 m.files
                     .iter()
-                    .filter(|f| f.is("image/"))
+                    .filter(|f| f.is("image/") && !f.data.is_empty())
                     .map(|f| json!({ "type": "image_url", "image_url": { "url": f.url() } })),
             );
             if content.len() == 1 {
@@ -371,8 +374,11 @@ impl Local {
                     { "name": name, "description": about, "parameters": schema } })
             })
             .collect();
-        // A few rounds of tool use, then it has to answer.
-        for _ in 0..6 {
+        // A few rounds of tool use, then it has to answer. Work takes more.
+        let rounds = if tools.work.is_some() { 40 } else { 6 };
+        let mut words = Words::new(sink);
+        for _ in 0..rounds {
+            words.anew();
             let mut body = json!({ "model": turn.model, "messages": all, "stream": true });
             if !offered.is_empty() {
                 body["tools"] = offered.clone().into();
@@ -380,7 +386,7 @@ impl Local {
             if !turn.effort.is_empty() {
                 body["chat_template_kwargs"] = json!({ "enable_thinking": turn.effort == "on" });
             }
-            let calls = self.stream(&pc, woke, &body, sink).await?;
+            let (said, calls) = self.stream(&pc, woke, &body, sink, &mut words).await?;
             if calls.is_empty() {
                 return Ok(());
             }
@@ -391,11 +397,22 @@ impl Local {
                         "function": { "name": c.name, "arguments": c.arguments } })
                 })
                 .collect();
-            all.push(json!({ "role": "assistant", "content": null, "tool_calls": asked }));
+            all.push(json!({ "role": "assistant", "content": said, "tool_calls": asked }));
+            let mut shown = Vec::new();
             for call in calls {
                 let input = serde_json::from_str(&call.arguments).unwrap_or_default();
-                let result = tools.run(&call.name, &input).await.unwrap_or_else(|e| e);
-                all.push(json!({ "role": "tool", "tool_call_id": call.id, "content": result }));
+                let said = tools.run(&call.name, &input).await;
+                let said = said.unwrap_or_else(Said::from);
+                all.push(json!({ "role": "tool", "tool_call_id": call.id, "content": said.text }));
+                shown.extend(said.picture.filter(|_| sees));
+            }
+            // Only the person can show it pictures, so this is how it sees its own.
+            if !shown.is_empty() {
+                let pictures = shown
+                    .drain(..)
+                    .map(|p| json!({ "type": "image_url", "image_url": { "url": p.url() } }));
+                let pictures: Vec<Value> = pictures.collect();
+                all.push(json!({ "role": "user", "content": pictures }));
             }
         }
         Err("the model kept calling tools".into())
@@ -408,7 +425,8 @@ impl Local {
         woke: bool,
         body: &Value,
         sink: &Sink,
-    ) -> Result<Vec<Call>, String> {
+        words: &mut Words<'_>,
+    ) -> Result<(String, Vec<Call>), String> {
         let mut response = self
             .http
             .post(format!("{}/v1/chat/completions", pc.url))
@@ -425,6 +443,7 @@ impl Local {
         let mut pending = Vec::new();
         let mut thinking = false;
         let mut calls: Vec<Call> = Vec::new();
+        let mut said = String::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
             pending.extend_from_slice(&chunk);
             while let Some(end) = pending.iter().position(|&b| b == b'\n') {
@@ -433,7 +452,7 @@ impl Local {
                     continue;
                 };
                 if data.trim_ascii() == b"[DONE]" {
-                    return Ok(calls);
+                    return Ok((said, calls));
                 }
                 let Ok(event) = serde_json::from_slice::<Value>(data) else {
                     continue;
@@ -459,7 +478,8 @@ impl Local {
                         .push_str(function["arguments"].as_str().unwrap_or_default());
                 }
                 if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
-                    let _ = sink.send(Event::Delta(text.into())).await;
+                    said.push_str(text);
+                    words.say(text).await;
                 } else if delta["reasoning_content"].is_string() && !thinking {
                     thinking = true;
                     let _ = sink.send(Event::Status("Thinking…".into())).await;
@@ -468,6 +488,12 @@ impl Local {
         }
         Err("the PC closed the connection early".into())
     }
+}
+
+/// Whether a listed model takes pictures.
+fn sees(listed: &Value) -> bool {
+    let takes = listed["architecture"]["input_modalities"].as_array();
+    takes.is_some_and(|t| t.iter().any(|v| v == "image"))
 }
 
 /// What a reply is waiting for. Only llama.cpp's router says which models are

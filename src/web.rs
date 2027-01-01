@@ -52,7 +52,10 @@ async fn guard(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     // A picture from a chat never changes, so the browser may keep it.
     let picture = path.starts_with("/api/inbox/media/");
-    let file = picture || path.starts_with("/dav") || path == "/api/files/raw";
+    let file = picture
+        || path.starts_with("/dav")
+        || path == "/api/files/raw"
+        || (path.starts_with("/api/workspace/") && path.ends_with("/file"));
     // These have their content's hash in their name.
     let asset = path.starts_with("/assets/");
     let mut response = if same_origin(request.method(), request.headers()) {

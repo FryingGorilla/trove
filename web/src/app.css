@@ -127,7 +127,7 @@ label.inline, .sheet label.inline { display: flex; align-items: center; gap: 0.6
 
 /* Menu: along the bottom on a phone (five places, the rest behind "More"),
    all of it down the side on a desktop. */
-nav.menu { position: fixed; inset: auto 0 0; z-index: 8; display: flex; justify-content: center; background: var(--surface); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+nav.menu { position: fixed; inset: auto 0 0; z-index: 8; display: flex; justify-content: center; min-height: calc(var(--nav) + env(safe-area-inset-bottom)); background: var(--surface); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
 nav.menu a, .more-button { flex: 1 1 0; min-width: 0; max-width: 9rem; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.15rem; padding: 0.45rem 0; font-size: 0.68rem; line-height: 1.5; text-decoration: none; color: var(--muted); }
 .more-button { height: auto; border: 0; border-radius: 0; }
 nav.menu a[aria-current], .more-button.current { color: var(--accent); font-weight: 600; }

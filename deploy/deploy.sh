@@ -110,7 +110,7 @@ fi
 bundle=$tmp/bundle
 [ "${1:-}" != --out ] || bundle=$2
 mkdir -p "$bundle"
-cp "$repo/$binary" "$here"/{setup,ai,vaultwarden,syncthing,bridges,update}.sh "$here"/{trove,trove-update}.initd "$bundle/"
+cp "$repo/$binary" "$here"/{setup,ai,vaultwarden,syncthing,bridges,update,workspace}.sh "$here"/{trove,trove-update}.initd "$bundle/"
 [ "${1:-}" != --out ] || exit 0
 tar -C "$tmp/bundle" -c . |
   "${SSH:-$repo/s7/ssh.sh}" 'rm -rf trove-app && mkdir trove-app && tar -x -C trove-app && ls trove-app'

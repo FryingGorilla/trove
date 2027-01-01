@@ -49,7 +49,7 @@
     const photo = fitted(video.videoWidth, video.videoHeight);
     photo.getContext('2d').drawImage(video, 0, 0, photo.width, photo.height);
     const blob = await new Promise((done) => photo.toBlob(done, 'image/jpeg', 0.92));
-    onphoto(new File([blob], 'Photo', { type: 'image/jpeg' }));
+    onphoto(new File([blob], 'Photo.jpg', { type: 'image/jpeg' }));
   }
 </script>
 

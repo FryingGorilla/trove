@@ -37,6 +37,7 @@ mod version;
 mod wake;
 mod weather;
 mod web;
+mod workspace;
 
 #[cfg(test)]
 mod tests;
@@ -98,15 +99,20 @@ struct Services {
     notices: notices::Notices,
     bridges: bridges::Bridges,
     offsite: offsite::Offsite,
+    workspace: workspace::Workspace,
+    ai: std::sync::Arc<ai::Ai>,
 }
 
 /// The database in `dir` and all routes on top.
 fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
     let (db, modules) = database(dir)?;
     let google = google::Google::new(dir);
-    let ai = ai::engine(dir);
+    let workspace = workspace::Workspace::new(dir);
+    let ai = ai::engine(dir, workspace.clone());
     let weather = weather::Weather::default();
     let services = Services {
+        ai: ai.clone(),
+        workspace: workspace.clone(),
         news: news::News::new(db.clone(), ai.clone(), google.clone()),
         inbox: inbox::Inbox::new(db.clone(), ai.clone(), google.clone()),
         offsite: offsite::Offsite::new(dir),
@@ -126,6 +132,7 @@ fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
         .merge(terminal::routes(dir))
         .merge(monitor::routes(dir))
         .merge(files::routes(dir))
+        .merge(workspace::routes(&workspace, &files::Files::new(dir)))
         .merge(offsite::routes(&services.offsite))
         .merge(news::routes(&services.news))
         .merge(inbox::routes(&services.inbox))
@@ -148,7 +155,8 @@ const USAGE: &str = "usage:
   trove [--addr IP:PORT] [--data DIR]
   trove passwd [--data DIR] [--name NAME]     reads the password from stdin
   trove has-account [--data DIR]
-  trove agent --upstream URL [--addr IP:PORT] [--token-file FILE]";
+  trove agent --upstream URL [--addr IP:PORT] [--token-file FILE]
+  trove workspace --hub SOCKET [--data DIR]   inside deploy/workspace.sh only";
 
 struct Args {
     command: String,
@@ -157,6 +165,7 @@ struct Args {
     name: String,
     upstream: String,
     token_file: Option<PathBuf>,
+    hub: PathBuf,
 }
 
 fn args() -> Result<Args, String> {
@@ -167,6 +176,7 @@ fn args() -> Result<Args, String> {
         name: "me".into(),
         upstream: String::new(),
         token_file: None,
+        hub: PathBuf::new(),
     };
     let mut rest = std::env::args().skip(1).peekable();
     if let Some(command) = rest.next_if(|a| !a.starts_with('-')) {
@@ -182,6 +192,7 @@ fn args() -> Result<Args, String> {
             "--name" => args.name = value,
             "--upstream" => args.upstream = value,
             "--token-file" => args.token_file = Some(value.into()),
+            "--hub" => args.hub = value.into(),
             _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
         }
     }
@@ -210,6 +221,8 @@ async fn serve(args: Args) -> Result<(), String> {
     tokio::spawn(services.notices.run());
     tokio::spawn(services.bridges.run());
     tokio::spawn(services.offsite.run(db.clone()));
+    tokio::spawn(ai::tidy(db.clone(), services.workspace.clone()));
+    tokio::spawn(services.workspace.run());
     let files = files::Files::new(&args.data);
     tokio::spawn(async move {
         loop {
@@ -217,7 +230,7 @@ async fn serve(args: Args) -> Result<(), String> {
             tokio::time::sleep(std::time::Duration::from_secs(86400)).await;
         }
     });
-    tokio::spawn(backup::run(db, args.data.join("backups")));
+    tokio::spawn(backup::run(db.clone(), args.data.join("backups")));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("{addr}: {e}"))?;
@@ -230,7 +243,10 @@ async fn serve(args: Args) -> Result<(), String> {
     // Not a graceful shutdown: that would wait for a reply that is streaming.
     tokio::select! {
         served = axum::serve(listener, router) => served.map_err(|e| e.to_string()),
-        () = stop => Ok(()),
+        () = stop => {
+            ai::wrap_up(&services.ai, &db);
+            Ok(())
+        }
     }
 }
 
@@ -262,6 +278,7 @@ async fn run() -> Result<(), String> {
             let addr = args.addr.unwrap_or(([0, 0, 0, 0], 10533).into());
             agent::run(addr, args.upstream, file).await
         }
+        "workspace" => workspace::inside::serve(args.hub, args.data).await,
         _ => Err(USAGE.into()),
     }
 }

@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use super::tools::Access;
-use super::{Event, Model, PDF, Turn, files, transcript};
+use super::tools::{Access, Said};
+use super::{Model, PDF, Turn, Words, files, transcript};
 
 pub struct Cli {
     pub(super) claude: OsString,
@@ -122,11 +122,8 @@ async fn claude_asks(request: &Value, turn: &Turn<'_>) -> Value {
             let name = request["tool_name"].as_str().unwrap_or_default();
             let input = &request["input"];
             let allow = match name {
-                // Our own tool asks the person itself.
-                "mcp__trove__trove_data"
-                | "mcp__trove__trove_settings"
-                | "mcp__trove__trove_write"
-                | "mcp__trove__trove_memory" => true,
+                // Our own tools ask the person themselves.
+                _ if name.starts_with("mcp__trove__") => true,
                 "WebSearch" | "WebFetch" => match tools.internet {
                     Access::Allow => true,
                     Access::Auto | Access::Ask => {
@@ -150,32 +147,37 @@ async fn claude_asks(request: &Value, turn: &Turn<'_>) -> Value {
         }
         Some("mcp_message") => {
             let message = &request["message"];
-            let result = match message["method"].as_str() {
-                Some("initialize") => {
-                    json!({ "protocolVersion": message["params"]["protocolVersion"],
+            let result =
+                match message["method"].as_str() {
+                    Some("initialize") => {
+                        json!({ "protocolVersion": message["params"]["protocolVersion"],
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "trove", "version": "1" } })
-                }
-                Some("tools/list") => {
-                    let ours: Vec<Value> = tools
+                    }
+                    Some("tools/list") => {
+                        let ours: Vec<Value> = tools
                         .offered(false)
                         .into_iter()
                         .map(|(name, about, schema)| {
                             json!({ "name": name, "description": about, "inputSchema": schema })
                         })
                         .collect();
-                    json!({ "tools": ours })
-                }
-                Some("tools/call") => {
-                    let params = &message["params"];
-                    let name = params["name"].as_str().unwrap_or_default();
-                    let done = tools.run(name, &params["arguments"]).await;
-                    let failed = done.is_err();
-                    json!({ "isError": failed,
-                        "content": [{ "type": "text", "text": done.unwrap_or_else(|e| e) }] })
-                }
-                _ => json!({}),
-            };
+                        json!({ "tools": ours })
+                    }
+                    Some("tools/call") => {
+                        let params = &message["params"];
+                        let name = params["name"].as_str().unwrap_or_default();
+                        let done = tools.run(name, &params["arguments"]).await;
+                        let failed = done.is_err();
+                        let said = done.unwrap_or_else(Said::from);
+                        let mut content = vec![json!({ "type": "text", "text": said.text })];
+                        content.extend(said.picture.map(
+                            |p| json!({ "type": "image", "data": p.data, "mimeType": p.mime }),
+                        ));
+                        json!({ "isError": failed, "content": content })
+                    }
+                    _ => json!({}),
+                };
             json!({ "mcp_response": { "jsonrpc": "2.0", "id": message["id"], "result": result } })
         }
         _ => json!({}),
@@ -202,7 +204,14 @@ const CODEX_OFF: &[&str] = &[
 
 impl Cli {
     pub fn new(dir: &Path) -> Cli {
-        let program = |var, name: &str| std::env::var_os(var).unwrap_or_else(|| name.into());
+        let program = |var, name: &str| {
+            // Tests bring their own.
+            let own = dir.join(name);
+            match cfg!(test) && own.is_file() {
+                true => own.into(),
+                false => std::env::var_os(var).unwrap_or_else(|| name.into()),
+            }
+        };
         Cli {
             claude: program("TROVE_CLAUDE", "claude"),
             codex: program("TROVE_CODEX", "codex"),
@@ -348,9 +357,13 @@ impl Cli {
         let message = json!({ "type": "user", "session_id": "", "parent_tool_use_id": null,
             "message": { "role": "user", "content": content } });
         run.write(&format!("{message}\n")).await?;
+        let mut words = Words::new(turn.sink);
         while let Some(event) = run.read().await? {
+            if event["event"]["type"] == "message_start" {
+                words.anew();
+            }
             if let Some(text) = event["event"]["delta"]["text"].as_str() {
-                let _ = turn.sink.send(Event::Delta(text.into())).await;
+                words.say(text).await;
             }
             match event["type"].as_str() {
                 Some("control_request") => {
@@ -505,6 +518,7 @@ impl Cli {
         let start = json!({ "id": 3, "method": "turn/start", "params": params });
         run.write(&format!("{start}\n")).await?;
         let mut failure = None;
+        let mut words = Words::new(sink);
         while let Some(message) = run.read().await? {
             let params = &message["params"];
             match message["method"].as_str() {
@@ -512,9 +526,14 @@ impl Cli {
                     let name = params["tool"].as_str().unwrap_or_default();
                     let done = tools.run(name, &params["arguments"]).await;
                     let success = done.is_ok();
-                    let reply = json!({ "id": message["id"], "result": { "success": success,
-                        "contentItems": [{ "type": "inputText",
-                            "text": done.unwrap_or_else(|e| e) }] } });
+                    let said = done.unwrap_or_else(Said::from);
+                    let mut items = vec![json!({ "type": "inputText", "text": said.text })];
+                    items.extend(
+                        said.picture
+                            .map(|p| json!({ "type": "inputImage", "imageUrl": p.url() })),
+                    );
+                    let reply = json!({ "id": message["id"],
+                        "result": { "success": success, "contentItems": items } });
                     run.write(&format!("{reply}\n")).await?;
                 }
                 // Any other request, such as for an approval: always no.
@@ -523,9 +542,10 @@ impl Cli {
                         "error": { "code": -32601, "message": "not available" } });
                     run.write(&format!("{no}\n")).await?;
                 }
+                Some("item/started") if params["item"]["type"] == "agentMessage" => words.anew(),
                 Some("item/agentMessage/delta") => {
                     if let Some(text) = params["delta"].as_str() {
-                        let _ = sink.send(Event::Delta(text.into())).await;
+                        words.say(text).await;
                     }
                 }
                 Some("error") => failure = params["error"]["message"].as_str().map(String::from),

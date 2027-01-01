@@ -1,7 +1,7 @@
 <script>
   import { tick } from 'svelte';
   import { ArrowUp, Camera as CameraIcon, FileText, Image, Paperclip, PencilLine, Plus, Square, X } from '@lucide/svelte';
-  import { cancel, chat, send } from '../lib/chat.svelte.js';
+  import { cancel, chat, send, settings } from '../lib/chat.svelte.js';
   import { attach } from '../lib/files.js';
   import Camera from './Camera.svelte';
   import Speak from './Speak.svelte';
@@ -38,7 +38,7 @@
     for (const file of list) {
       reading = file.name;
       try {
-        const more = await attach(file, model);
+        const more = await attach(file, model, works);
         const all = [...chat.messages.flatMap((m) => m.files ?? []), ...chat.files, ...more];
         if (size(all) > MOST) throw new Error('That is too much for one chat. Start a new one for it.');
         chat.files.push(...more);
@@ -60,8 +60,14 @@
     add([...files]);
   }
 
-  // A picture already here must not go to a model that cannot see it.
-  const blocked = $derived(!model?.images && chat.files.some((f) => f.mime.startsWith('image/')));
+  // Whether the model has a place where it can do something with any file.
+  const works = $derived(chat.works && settings().scripts);
+  const sees = $derived(model?.images || works);
+  // What is already here must not go to a model that can do nothing with it.
+  const blocked = $derived.by(() => {
+    if (!model?.images && chat.files.some((f) => f.mime.startsWith('image/'))) return 'This model cannot look at pictures.';
+    return !works && chat.files.some((f) => !f.data) ? 'Only scripts can open this file, and they are switched off above.' : '';
+  });
   const ready = $derived((chat.text.trim() || chat.files.length) && chat.model && !blocked && !reading);
 
   async function submit(event) {
@@ -97,7 +103,7 @@
 {/if}
 
 <form class="composer" onsubmit={submit} ondragover={(e) => e.preventDefault()} ondrop={(e) => brought(e, e.dataTransfer)}>
-  {#if problem || blocked}<p class="error" role="alert">{problem || 'This model cannot look at pictures.'}</p>{/if}
+  {#if problem || blocked}<p class="error" role="alert">{problem || blocked}</p>{/if}
   <div class={['box', { temporary: chat.temporary }]}>
     {#if chat.editing !== null}
       <p class="muted editing"><PencilLine size={14} /><span>Changing an earlier message. What came after it goes.</span><button type="button" class="quiet" onclick={leave} aria-label="Leave it as it was"><X size={15} /></button></p>
@@ -121,10 +127,10 @@
           <button type="button" class="quiet square" onclick={() => (adding = !adding)} aria-expanded={adding} aria-label="Add a picture or file" title="Add a picture or file"><Plus size={20} /></button>
           {#if adding}
             <div class="card menu">
-              <button type="button" disabled={!model?.images} onclick={() => { adding = false; taking = true; }}><CameraIcon size={18} />Take a photo</button>
-              <label class={['button', { off: !model?.images }]}><Image size={18} />Picture<input type="file" accept="image/*" multiple onchange={picked} hidden disabled={!model?.images} /></label>
-              <label class="button"><Paperclip size={18} />File or PDF<input type="file" multiple onchange={picked} hidden /></label>
-              {#if model && !model.images}<p class="muted">{model.name} cannot look at pictures.</p>{/if}
+              <button type="button" disabled={!sees} onclick={() => { adding = false; taking = true; }}><CameraIcon size={18} />Take a photo</button>
+              <label class={['button', { off: !sees }]}><Image size={18} />Picture<input type="file" accept="image/*" multiple onchange={picked} hidden disabled={!sees} /></label>
+              <label class="button"><Paperclip size={18} />{works ? 'Any file' : 'File or PDF'}<input type="file" multiple onchange={picked} hidden /></label>
+              {#if model && !model.images}<p class="muted">{model.name} cannot look at pictures{works ? ', only work on them with scripts' : ''}.</p>{/if}
             </div>
           {/if}
         </div>

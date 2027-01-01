@@ -113,6 +113,11 @@ LibreWolf and Tor Browser scramble pictures that a page makes itself. There a
 picture is attached as it is, and photos and drawings need your leave: the picture
 icon left of the address.
 
+A reply is written by the server, whoever looks: close the page or let the tablet
+go to sleep, and it is in its chat when you come back. Until then there is a dot on
+Chat, and a notification if you have those on. A question that needs your yes waits
+for half an hour.
+
 You choose a thinking level, and what the model may do: reach the internet, read your
 Trove data, and change it (tasks, events, notes, habit days, most settings: "show
 me less sport news", "use the dark theme"). Each is one of:
@@ -134,6 +139,35 @@ A model cannot read passwords or tokens, or change what it is allowed to do, and
 a plan that puts two things at the same time is sent back to it first. A model
 that may read your data and also reach the internet could be talked into sending
 one to the other by a page it reads.
+
+### Scripts and files
+
+With a workspace, a model can run scripts, and make and change files, without
+asking you each time: a chart from a table, a converted video, a PDF, a small
+program it has tried out. Set it up once on the server (a few hundred MB, some
+minutes), and again whenever you want its programs brought up to date:
+
+    sudo sh trove-app/workspace.sh
+    # or, where the server updates itself from GitHub
+    sudo sh /var/lib/trove-deploy/repo/workspace.sh
+
+Then any file can be attached to a message. What the model did is listed above its
+reply, and opens to the command and what came of it; the files it gives you are
+below. "Files" shows all there are in a chat. They go when the chat is deleted,
+unless you keep them in Trove's own Files. "Run scripts and make files" above the
+chat switches it off.
+
+It is a small Linux of its own (Alpine, with Python, Node, FFmpeg, ImageMagick,
+Pandoc, Typst, Tesseract and more). Nothing of yours is in it but what you attach.
+What runs there is an ordinary user who can never become another one, on a disk of
+fixed size, with limits on memory, time and the number of processes, and first to
+go when memory runs short. It has no network. A single command gets on the internet
+only as the setting "Internet" of the chat says, through Trove, and then to public
+addresses only, never to your home network or tailnet.
+
+It shares the server's kernel, though, and the kernel of an old phone has holes
+that will not be fixed. Trove keeps what runs there from most of the kernel, but if
+you want to be sure, leave the workspace out. `workspace.sh remove` takes it away.
 
 ## Calendar and planner
 
@@ -172,8 +206,9 @@ one puts the next on the list, and only one of them is ever open. Type it all at
 ## Notifications
 
 Settings > General > Notifications, then "Turn on" on each device, opened by its
-https address. Reminders come before timed tasks and events, at a habit's time,
-and if you like as a morning summary and an evening list of unfinished habits.
+https address. Reminders come before timed tasks and events, at a habit's time, when
+an answer in chat is ready and you are elsewhere, and if you like as a morning
+summary and an evening list of unfinished habits.
 They are Web Push: encrypted for your browser and carried by its maker's push
 service (Google, Mozilla, Apple, Microsoft), which sees only that a message was
 sent. The server needs the internet for this. Events of followed calendars are

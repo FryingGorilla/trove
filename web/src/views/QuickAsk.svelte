@@ -1,11 +1,11 @@
 <script>
-  import { ArrowUp, MessageSquare, SlidersHorizontal, Square, Wrench } from '@lucide/svelte';
+  import { ArrowUp, MessageSquare, SlidersHorizontal, Square } from '@lucide/svelte';
   import { cancel, chat, choose, fresh, loadModels, send } from '../lib/chat.svelte.js';
-  import { render } from '../lib/markdown.js';
   import * as prefs from '../lib/prefs.js';
   import { loadPending } from '../lib/cache.svelte.js';
   import Ask from './Ask.svelte';
   import ModelPicker from './ModelPicker.svelte';
+  import Reply from './Reply.svelte';
 
   let { refresh } = $props();
 
@@ -33,6 +33,13 @@
     await load();
   }
 
+  // Its answer counts as seen while it is shown here.
+  $effect(() => {
+    if (!reply) return;
+    chat.shown = true;
+    return () => (chat.shown = false);
+  });
+
   const key = $derived(home?.model ? `${home.provider}:${home.model}` : chat.model);
   const name = $derived(chat.models.find((m) => `${m.provider}:${m.model}` === key)?.name ?? 'No model');
   const reply = $derived(asked && chat.messages.at(-1)?.role === 'assistant' ? chat.messages.at(-1) : null);
@@ -45,7 +52,7 @@
     asked = true;
     text = '';
     const effort = home?.effort ?? '';
-    await send(question, [], { model: key, internet: may('internet'), data: may('data'), write: may('write'), effort, unattended: true });
+    await send(question, [], { model: key, internet: may('internet'), data: may('data'), write: may('write'), effort, scripts: true, unattended: true });
     await loadPending();
   }
 
@@ -94,10 +101,7 @@
 
   {#if reply}
     <div class="answer">
-      {#each reply.tools ?? [] as tool}<p class="muted icon"><Wrench size={14} />{tool}</p>{/each}
-      <div class="md">{@html render(reply.content)}</div>
-      {#if chat.busy}<p class="muted pulse" role="status">{chat.note || (reply.content ? '●' : 'Thinking…')}</p>{/if}
-      {#if reply.error}<p class="error" role="alert">{reply.error}</p>{/if}
+      <Reply message={reply} writing={chat.busy} />
     </div>
     <Ask />
     {#if !chat.busy}

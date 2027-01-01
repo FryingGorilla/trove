@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, Request};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -146,7 +146,7 @@ impl Files {
 
     /// Writes an upload beside its place, then moves it there, so a broken
     /// connection leaves the old file.
-    async fn receive(&self, path: &str, body: Body) -> Result<()> {
+    pub async fn receive(&self, path: &str, body: Body) -> Result<()> {
         let to = self.inside(path)?;
         let parent = to.parent().ok_or(Error::NotFound)?.to_path_buf();
         tokio::fs::create_dir_all(&parent).await?;
@@ -185,60 +185,65 @@ impl Files {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let ending = name.rsplit('.').next().unwrap_or_default().to_lowercase();
-        // Only what a browser shows without running anything is shown; the
-        // rest is saved.
-        let kind = match ending.as_str() {
-            "png" => Some("image/png"),
-            "jpg" | "jpeg" => Some("image/jpeg"),
-            "gif" => Some("image/gif"),
-            "webp" => Some("image/webp"),
-            "mp3" => Some("audio/mpeg"),
-            "m4a" => Some("audio/mp4"),
-            "mp4" => Some("video/mp4"),
-            "webm" => Some("video/webm"),
-            "txt" | "md" | "csv" | "json" | "log" => Some("text/plain; charset=utf-8"),
-            _ => None,
-        };
-        let safe: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_graphic() || c == ' ' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .filter(|c| !"\"\\".contains(*c))
-            .collect();
-        let full_name: String = name
-            .bytes()
-            .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
-                    (b as char).to_string()
-                }
-                _ => format!("%{b:02X}"),
-            })
-            .collect();
-        let shown = if kind.is_some() {
-            "inline"
-        } else {
-            "attachment"
-        };
-        let disposition = format!("{shown}; filename=\"{safe}\"; filename*=UTF-8''{full_name}");
         let stream = tokio_util::io::ReaderStream::new(file);
-        let mut response = Response::new(Body::from_stream(stream));
-        let headers = response.headers_mut();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(kind.unwrap_or("application/octet-stream")),
-        );
-        headers.insert(header::CONTENT_LENGTH, meta.len().into());
-        if let Ok(value) = HeaderValue::from_str(&disposition) {
-            headers.insert(header::CONTENT_DISPOSITION, value);
-        }
-        Ok(response)
+        Ok((shown(&name, meta.len()), Body::from_stream(stream)).into_response())
     }
+
+    /// Whether something has this name.
+    pub fn has(&self, path: &str) -> bool {
+        self.inside(path).is_ok_and(|p| p.exists())
+    }
+}
+
+/// The headers for sending a file to a browser.
+pub fn shown(name: &str, size: u64) -> HeaderMap {
+    let ending = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+    // Only what a browser shows without running anything is shown; the rest is
+    // saved.
+    let kind = match ending.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "mp3" => Some("audio/mpeg"),
+        "m4a" => Some("audio/mp4"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "txt" | "md" | "csv" | "json" | "log" => Some("text/plain; charset=utf-8"),
+        _ => None,
+    };
+    let safe: String = name
+        .chars()
+        .map(|c| match c {
+            ' ' => c,
+            _ if c.is_ascii_graphic() => c,
+            _ => '_',
+        })
+        .filter(|c| !"\"\\".contains(*c))
+        .collect();
+    let full_name: String = name
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let how = if kind.is_some() {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let disposition = format!("{how}; filename=\"{safe}\"; filename*=UTF-8''{full_name}");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(kind.unwrap_or("application/octet-stream")),
+    );
+    headers.insert(header::CONTENT_LENGTH, size.into());
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    headers
 }
 
 fn total(dir: &Path, depth: u8) -> u64 {
