@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Changes Android's own settings: see res/values/config.xml. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.trove.tablet.system"
+    android:versionCode="1"
+    android:versionName="1">
+
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="34" />
+    <application android:hasCode="false" />
+    <overlay android:isStatic="true" android:priority="900" android:targetPackage="android" />
+</manifest>

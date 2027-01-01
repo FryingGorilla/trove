@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- "Suggest contact names?": there are no contacts on this tablet. Empty, it is not asked. -->
+    <string name="important_notice_suggest_contact_names"></string>
+</resources>

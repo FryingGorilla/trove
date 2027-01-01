@@ -1,0 +1,45 @@
+# What the tablet's system loses, by folder under /system. Unused apps cost start
+# time and memory, and some of them wake the tablet. A `/` at the end of a name
+# with a star means folders only.
+
+# Apps for people: there is one app here.
+product/app: Aperture ApertureLensLauncher Backgrounds DeskClock Etar ExactCalculator Glimpse Jelly PhotoTable Recorder ThemesStub messaging
+product/priv-app: Contacts Dialer Eleven SettingsIntelligence
+system_ext/priv-app: AudioFX EmergencyInfo LineageParts LineageSetupWizard QuickAccessWallet Seedvault StorageManager ThemePicker TrebuchetQuickStep
+app: EasterEgg HTMLViewer BookmarkProvider PartnerBookmarksProvider
+priv-app: CalendarProvider DeviceAsWebcam DocumentsUI DownloadProviderUi LiveWallpapersPicker SoundPicker
+
+# The bars, the lock and the panels: the app has its own.
+system_ext/priv-app: SystemUI AccessibilityMenu
+app: BasicDreams NoCutoutOverlay.apk WallpaperBackup
+
+# The phone: this tablet has none, and Android would look for it all day.
+product/priv-app: ImsServiceEntitlement
+system_ext/app: WAPPushManager
+system_ext/priv-app: CarrierConfig Iwlan QualifiedNetworksService
+app: CarrierDefaultApp QcRilAm SimAppDialog Stk
+priv-app: BlockedNumberProvider CallLogBackup CellBroadcastLegacyApp ContactsProvider MmsService MtkInCallService ONS TeleService Telecom TelephonyProvider
+
+# Printing, backups, cards, work profiles, other machines.
+product/app: LocalContactsBackup
+system_ext/app: Profiles
+system_ext/priv-app: SimpleDeviceConfig
+app: BluetoothMidiService CameraExtensionsProxy CompanionDeviceManager NfcNci PrintRecommendationService PrintSpooler SecureElement
+priv-app: BackupRestoreConfirmation BuiltInPrintService CredentialManager DynamicSystemInstallationService LocalTransport ManagedProvisioning MtpService SharedStorageBackup StatementService Tag VpnDialogs
+
+# Help for other tablets and phones, and for the image's author: one of them
+# would open a tunnel to a server of his, if it were ever switched on.
+priv-app: TrebleApp
+etc/init: phh-remotectl.rc phh-ota.rc
+bin: phh-remotectl.sh phh-ota
+system_ext/etc/init: adb_root.rc
+product/etc/init: init.openssh.rc
+
+# What this tablet does not have.
+etc/permissions: android.hardware.fingerprint.xml android.hardware.telephony.gsm.xml android.hardware.telephony.ims.xml android.software.live_wallpaper.xml
+product/etc/permissions: android.software.sip.voip.xml
+
+# The system's own parts a second time, unpacked for old tablets that cannot open
+# them, and the libraries of other Android versions: this tablet's drivers are
+# made for Android 12 (v31).
+system_ext/apex: com.android.*/ com.android.vndk.v28.apex com.android.vndk.v29.apex com.android.vndk.v30.apex com.android.vndk.v32.apex com.android.vndk.v33.apex

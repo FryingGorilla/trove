@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Nobody draws a wallpaper here. Android would wait half a minute for one at every start. -->
+    <bool name="config_enableWallpaperService">false</bool>
+    <bool name="config_checkWallpaperAtBoot">false</bool>
+
+    <!-- Nothing happens while the tablet sleeps. -->
+    <bool name="config_dreamsSupported">false</bool>
+    <bool name="config_dreamsEnabledByDefault">false</bool>
+    <bool name="config_dozeAfterScreenOffByDefault">false</bool>
+    <bool name="config_enableAutoPowerModes">true</bool>
+
+    <!-- No bars of Android's own, no phone. -->
+    <bool name="config_showNavigationBar">false</bool>
+    <bool name="config_voice_capable">false</bool>
+    <bool name="config_sms_capable">false</bool>
+    <bool name="config_allowAllRotations">true</bool>
+    <integer name="config_defaultNightMode">2</integer>
+    <integer name="config_multiuserMaximumUsers">1</integer>
+
+    <!-- Lenovo Tab M9 (TB310FU), as in Lenovo's own system: the headphone jack and the light. -->
+    <bool name="config_useDevInputEventForAudioJack">true</bool>
+    <bool name="config_automatic_brightness_available">true</bool>
+    <!-- Lenovo's is 2, at which the screen looks switched off. -->
+    <integer name="config_screenBrightnessSettingMinimum">5</integer>
+    <integer name="config_screenBrightnessSettingDefault">102</integer>
+    <integer name="config_screenBrightnessDim">8</integer>
+    <integer-array name="config_screenBrightnessBacklight">
+        <item>2</item><item>15</item><item>30</item><item>45</item><item>60</item><item>75</item>
+        <item>90</item><item>105</item><item>120</item><item>135</item><item>150</item><item>165</item>
+        <item>180</item><item>195</item><item>210</item><item>225</item><item>250</item><item>255</item>
+    </integer-array>
+    <array name="config_screenBrightnessNits">
+        <item>3.0</item><item>23.3</item><item>47.5</item><item>71.8</item><item>96.6</item><item>121.0</item>
+        <item>145.4</item><item>169.8</item><item>194.0</item><item>220.4</item><item>244.2</item><item>268.3</item>
+        <item>291.8</item><item>315.4</item><item>338.9</item><item>362.1</item><item>385.2</item><item>430.0</item>
+    </array>
+
+    <!--
+      How bright it shines (nits) up to each amount of light around it (lux).
+      Lenovo never goes below 43 and reaches 322 in an ordinary room: that is
+      most of what the battery is used for. This one is easier on both the
+      battery and the eyes, and the brightness bar still moves it.
+    -->
+    <integer-array name="config_autoBrightnessLevels">
+        <item>3</item><item>10</item><item>30</item><item>60</item><item>120</item>
+        <item>250</item><item>500</item><item>1000</item><item>2500</item><item>6000</item>
+    </integer-array>
+    <array name="config_autoBrightnessDisplayValuesNits">
+        <item>10.0</item><item>20.0</item><item>36.0</item><item>55.0</item><item>75.0</item><item>100.0</item>
+        <item>140.0</item><item>195.0</item><item>270.0</item><item>360.0</item><item>430.0</item>
+    </array>
+    <integer name="config_autoBrightnessBrighteningLightDebounce">2000</integer>
+    <integer name="config_autoBrightnessDarkeningLightDebounce">4000</integer>
+</resources>

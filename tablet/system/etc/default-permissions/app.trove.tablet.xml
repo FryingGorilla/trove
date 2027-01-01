@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Voice notes, without a question: there is no other app to mistake it for. -->
+<exceptions>
+    <exception package="app.trove.tablet">
+        <permission name="android.permission.RECORD_AUDIO" fixed="false" />
+    </exception>
+</exceptions>

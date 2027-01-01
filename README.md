@@ -4,7 +4,8 @@ A small personal server: a home page with the day at a glance, calendar and
 planner, tasks, habits, notes, files, an inbox for your messages, news, school,
 a chat with Claude, Codex and local models, a terminal and monitoring. One Rust
 binary with the Svelte interface built in, SQLite for data, and a small
-[Android app](android/README.md) with widgets.
+[Android app](android/README.md) with widgets. A [tablet](tablet/README.md) can run
+nothing but Trove.
 
 ## Develop
 
