@@ -1,5 +1,6 @@
 <script>
-  import { Copy, ExternalLink, KeyRound, Lock, SquareTerminal, Upload } from '@lucide/svelte';
+  import { Copy, ExternalLink, KeyRound, Lock, SquareTerminal, TriangleAlert, Upload } from '@lucide/svelte';
+  import { since } from '../lib/ago.js';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { run } from '../lib/terminal.svelte.js';
@@ -78,6 +79,13 @@
   <p>
     <span class={['badge', { good: vault.running }]}>{vault.running ? `Vaultwarden ${vault.version ?? ''} running` : vault.set_up ? 'installed, not running' : 'not installed'}</span>
   </p>
+  {#if vault.overdue}
+    <p class="error icon" role="alert"><TriangleAlert size={16} />{vault.overdue}.</p>
+    <p class="muted">{vault.overdue.includes('off the device') ? '“Copies off the device” below says why, and sends them again.' : 'The setup below makes a copy at once, and says so if it cannot.'}</p>
+  {/if}
+  {#if vault.copied}
+    <p class="muted">Last copied {since(vault.copied)}{vault.sent === vault.copied ? ', and sent off the device' : vault.sent ? `. The newest one off the device: ${since(vault.sent)}` : ''}.</p>
+  {/if}
   {#if vault.url}
     <div class="row">
       <a class="button primary" href={vault.url} target="_blank" rel="noopener noreferrer"><ExternalLink size={16} />Open the vault</a>

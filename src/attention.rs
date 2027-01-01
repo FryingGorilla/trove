@@ -1,6 +1,8 @@
 //! What waits for you, by the page where you deal with it. The menu puts a dot
 //! on those pages. Only what needs you to do something counts: not news, not
 //! what is merely unread.
+use std::path::{Path, PathBuf};
+
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -10,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::error::Result;
 use crate::prefs::secret;
 use crate::store::Db;
-use crate::{ai, inbox, pair, school};
+use crate::{ai, inbox, pair, school, vault};
 
 fn count(n: usize, one: &str, many: &str) -> Option<String> {
     match n {
@@ -21,7 +23,7 @@ fn count(n: usize, one: &str, many: &str) -> Option<String> {
 }
 
 /// Why each page needs you, for the pages that do.
-fn found(conn: &Connection) -> Result<Map<String, Value>> {
+fn found(conn: &Connection, dir: &Path) -> Result<Map<String, Value>> {
     let approvals: i64 = conn.query_row("SELECT count(*) FROM ai_pending", [], |r| r.get(0))?;
     let mut home: Vec<String> = count(
         approvals as usize,
@@ -77,6 +79,7 @@ fn found(conn: &Connection) -> Result<Map<String, Value>> {
     if backup["nearly_full"] == true {
         settings.push("The backup storage is nearly full".to_string());
     }
+    settings.extend(vault::needs_you(conn, dir).map(String::from));
     if !secret(conn, "google.problem").is_empty() {
         settings.push("Google Calendar keeps failing to sync".to_string());
     }
@@ -96,12 +99,16 @@ fn found(conn: &Connection) -> Result<Map<String, Value>> {
     Ok(pages)
 }
 
-async fn show(State(db): State<Db>) -> Result<Json<Value>> {
-    Ok(Json(Value::Object(found(&db.lock())?)))
+async fn show(dir: PathBuf, db: Db) -> Result<Json<Value>> {
+    Ok(Json(Value::Object(found(&db.lock(), &dir)?)))
 }
 
-pub fn routes() -> Router<Db> {
-    Router::new().route("/api/attention", get(show))
+pub fn routes(dir: &Path) -> Router<Db> {
+    let dir = dir.to_owned();
+    Router::new().route(
+        "/api/attention",
+        get(move |State(db): State<Db>| show(dir.clone(), db)),
+    )
 }
 
 #[cfg(test)]
@@ -114,7 +121,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, db, _) = crate::app(dir.path()).unwrap();
         let conn = db.lock();
-        assert!(found(&conn).unwrap().is_empty());
+        assert!(found(&conn, dir.path()).unwrap().is_empty());
         let status = json!({ "state": "failed" }).to_string();
         keep_secret(&conn, "backup.status", &status).unwrap();
         conn.execute(
@@ -123,7 +130,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let pages = found(&conn).unwrap();
+        let pages = found(&conn, dir.path()).unwrap();
         assert_eq!(pages.keys().collect::<Vec<_>>(), ["home", "settings"]);
         assert_eq!(pages["home"][0], "pc asks to be paired");
     }

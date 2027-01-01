@@ -11,6 +11,8 @@ db=/var/lib/vaultwarden/db.sqlite3
 data=/var/lib/vaultwarden
 upload=/var/lib/trove/vaultwarden-import
 old=
+# Until it first starts the folder is root's, and so would be what is moved in.
+[ "$(stat -c %U $data)" != root ] || chown vaultwarden:vaultwarden $data
 
 # A vault uploaded in Trove. Its files are unpacked and copied by the
 # unprivileged user that owns the data: nothing in them is trusted as root.
@@ -98,6 +100,8 @@ ls -d backups/* | head -n -14 | xargs -r rm -rf
 # rest. The vault in it is encrypted with your master password.
 if id trove-app >/dev/null 2>&1; then
 	install -d -m 0750 -g trove-app /var/backups/vaultwarden
+	# The folder above it, made by that line, would let only root through.
+	chmod a+x /var/backups
 	rm -rf /var/backups/vaultwarden/*
 	cp -a "$out" /var/backups/vaultwarden/
 	chgrp -R trove-app /var/backups/vaultwarden

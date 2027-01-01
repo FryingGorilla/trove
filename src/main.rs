@@ -141,7 +141,7 @@ fn app(dir: &Path) -> Result<(Router, store::Db, Services), String> {
         .merge(bridges::routes(&services.bridges))
         .merge(weather::routes(&weather))
         .merge(today::routes(&weather, &google))
-        .merge(attention::routes())
+        .merge(attention::routes(dir))
         .merge(addon::routes())
         .merge(pair::routes(dir))
         .merge(vault::routes(dir))

@@ -3,6 +3,7 @@
 //! `vaultwarden.json` in the data directory; Trove has no rights over the
 //! system and changes nothing itself. To move in an existing vault, Trove only
 //! keeps the upload: the same script puts it in place.
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,20 +13,28 @@ use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
 
-use crate::auth;
 use crate::error::Error;
 use crate::store::Db;
+use crate::{auth, offsite};
 
 /// Where Vaultwarden listens, as the setup script configures it.
 const LOCAL: &str = "http://127.0.0.1:8222";
 
 /// The uploaded vault, waiting for the setup script.
 const UPLOAD: &str = "vaultwarden-import";
+
+/// Where `deploy/vaultwarden.sh` leaves the newest nightly copy, in a folder
+/// named by its day, for Trove to send away with the rest.
+pub const COPIES: &str = "/var/backups/vaultwarden";
+
+/// Copies are made and sent every night. One of them may fail.
+const PATIENCE: i64 = 2 * 86_400;
 
 /// Whether these first bytes are of something the script can unpack.
 fn check(head: &[u8]) -> Result<(), Error> {
@@ -84,7 +93,58 @@ fn setup(dir: &Path) -> Option<Setup> {
     serde_json::from_slice(&std::fs::read(dir.join("vaultwarden.json")).ok()?).ok()
 }
 
-async fn status(dir: PathBuf) -> Json<Value> {
+fn made(file: &Path) -> Option<i64> {
+    Some(file.metadata().ok()?.mtime())
+}
+
+/// The newest copy on this device: its folder's name and when it was made. A
+/// folder without the database is no copy.
+pub fn newest_copy(copies: &Path) -> Option<(String, i64)> {
+    std::fs::read_dir(copies)
+        .ok()?
+        .flatten()
+        .filter_map(|folder| {
+            let at = made(&folder.path().join("db.sqlite3"))?;
+            Some((folder.file_name().into_string().ok()?, at))
+        })
+        .max_by_key(|(_, at)| *at)
+}
+
+/// What is wrong with the copies: the newest one `here`, and the one known to be
+/// `away` from this device. They are made since `set_up`.
+fn overdue(set_up: i64, here: Option<i64>, away: Option<i64>, now: i64) -> Option<&'static str> {
+    let old = |at: i64| now - at > PATIENCE;
+    match here {
+        None => old(set_up).then_some("Trove finds no copy of the password vault"),
+        Some(at) if old(at) => Some("The newest copy of the password vault is over two days old"),
+        _ => away
+            .is_some_and(old)
+            .then_some("The newest copy of the password vault off the device is over two days old"),
+    }
+}
+
+/// Why the vault's copies need you, if they do.
+pub fn needs_you(conn: &Connection, dir: &Path) -> Option<&'static str> {
+    // Only watched if it is installed.
+    if !Path::new("/etc/init.d/vaultwarden").exists() {
+        return None;
+    }
+    let copies = Path::new(COPIES);
+    // Set up only now, it has had no night yet. Once a copy was made, and with it
+    // the folder above, there is no excuse for none.
+    let set_up = match copies.parent().is_some_and(Path::exists) {
+        true => 0,
+        false => made(&dir.join("vaultwarden.json")).unwrap_or_default(),
+    };
+    overdue(
+        set_up,
+        newest_copy(copies).map(|(_, at)| at),
+        offsite::vault_sent(conn),
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+async fn status(dir: PathBuf, db: Db) -> Json<Value> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
@@ -102,12 +162,16 @@ async fn status(dir: PathBuf) -> Json<Value> {
         .map(|v| v.trim().trim_matches('"').to_string())
         .filter(|v| v.len() < 40);
     let found = setup(&dir);
+    let conn = db.lock();
     Json(json!({
         "set_up": found.is_some(),
         "running": running,
         "version": version,
         "url": found.as_ref().map(|s| s.url.clone()).filter(|u| u.starts_with("https://")),
         "import": dir.join(UPLOAD).is_file(),
+        "copied": newest_copy(Path::new(COPIES)).map(|(_, at)| at),
+        "sent": offsite::vault_sent(&conn),
+        "overdue": needs_you(&conn, &dir),
     }))
 }
 
@@ -115,7 +179,10 @@ pub fn routes(dir: &Path) -> Router<Db> {
     let (read, reveal) = (dir.to_owned(), dir.to_owned());
     let (upload, discard) = (dir.to_owned(), dir.to_owned());
     Router::new()
-        .route("/api/vault", get(move || status(read.clone())))
+        .route(
+            "/api/vault",
+            get(move |State(db): State<Db>| status(read.clone(), db)),
+        )
         .route(
             "/api/vault/import",
             put(
@@ -154,6 +221,35 @@ pub fn routes(dir: &Path) -> Router<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vault_without_a_fresh_copy_is_noticed() {
+        let now = 1_800_000_000;
+        let ago = |hours: i64| now - hours * 3600;
+        // The night before the last one failed, or nothing did.
+        assert_eq!(overdue(0, Some(ago(47)), Some(ago(47)), now), None);
+        assert_eq!(overdue(0, Some(ago(20)), None, now), None);
+        let why = |here, away| overdue(0, here, away, now).unwrap();
+        assert!(why(None, Some(ago(20))).contains("finds no copy"));
+        assert!(why(Some(ago(49)), Some(ago(20))).contains("vault is over two days"));
+        assert!(why(Some(ago(20)), Some(ago(49))).contains("off the device"));
+        // A new vault has until the night after the next.
+        assert_eq!(overdue(ago(20), None, None, now), None);
+    }
+
+    #[test]
+    fn a_copy_has_the_database_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(newest_copy(&dir.path().join("none")), None);
+        let add = |day: &str| {
+            std::fs::create_dir(dir.path().join(day)).unwrap();
+            dir.path().join(day).join("db.sqlite3")
+        };
+        add("2027-01-03");
+        assert_eq!(newest_copy(dir.path()), None);
+        std::fs::write(add("2027-01-02"), "vault").unwrap();
+        assert_eq!(newest_copy(dir.path()).unwrap().0, "2027-01-02");
+    }
 
     #[tokio::test]
     async fn only_a_vault_is_kept() {

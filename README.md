@@ -322,8 +322,13 @@ Under Settings > Server they are also sent away with rclone (MEGA, WebDAV, SFTP,
 S3, or anything from `rclone config`), encrypted first, along with your files and
 the vault's backups. Where the provider says how big the account is, as MEGA
 does, Trove shows it and warns at 85% full. They go once a night, after 3:00 by
-the server's clock, so that the vault's copy from 2:00 is in them. Keep the encryption phrase somewhere else. With two-factor
-sign-in on MEGA, type a code once when saving; the server stays signed in.
+the server's clock, so that the vault's copy from 2:00 is in them. Trove warns when
+the newest copy of the vault, here or there, is missing or over two days old. With
+two-factor sign-in on MEGA, type a code once when saving; the server stays signed in.
+
+Write down on paper, or keep where you can get at it without the server and the
+vault: the encryption phrase, how to sign in to the storage, and the vault's master
+password. [Restoring the vault](#restoring-the-vault) needs all three.
 
 ## Passwords
 
@@ -352,6 +357,39 @@ The old server's `config.json` (settings changed on its `/admin` page, such as
 mail) is left out: set those again here. Only the default SQLite database can be
 moved this way; from MySQL or PostgreSQL, or from another password manager,
 export your passwords there and use Tools > Import data in the vault.
+
+### Restoring the vault
+
+From the encrypted copies off the device, on any computer with
+[rclone](https://rclone.org/downloads/):
+
+1. Run `rclone config` and make two remotes:
+   - `offsite`: your storage (for MEGA, type `mega`), signed in as you told Trove.
+   - `sealed`: type `crypt`, with `offsite:trove-backup` as the remote (the folder you
+     chose in Trove) and the encryption phrase as the password. Leave the second
+     password empty, and everything else as it is.
+
+2. Fetch the newest copy and pack it:
+
+       rclone lsf sealed:vaultwarden
+       rclone copy sealed:vaultwarden vault
+       tar -czf vault.tar.gz -C vault .
+
+   The first line shows the day of the copy. If it says "directory not found", the
+   phrase or the folder is not right.
+
+3. Import `vault.tar.gz` like a vault from elsewhere, from step 1 and step 3 of
+   [the guide above](#moving-in-an-existing-vaultwarden). On a new server, set up
+   Trove first.
+4. Log in with the email address and master password you had. If the server's address
+   is another one now, give it to your Bitwarden apps.
+
+Earlier copies are in `sealed:vaultwarden-old`, in folders named by the day they were
+replaced: fetch one of those instead, such as
+`sealed:vaultwarden-old/2027-01-03/2027-01-02`. If the server still works and only the
+vault is damaged, nothing needs decrypting: its last two weeks are on it, in
+`/var/lib/vaultwarden/backups`. If you send the copies unencrypted, skip `sealed` and
+use `offsite:trove-backup/vaultwarden`.
 
 ## Terminal
 

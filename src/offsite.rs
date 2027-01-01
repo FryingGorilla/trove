@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Local;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -20,9 +21,7 @@ use tokio::sync::Mutex;
 use crate::error::{Error, Result};
 use crate::prefs::{keep_secret, secret};
 use crate::store::Db;
-
-/// Where `deploy/vaultwarden.sh` leaves copies of the vault for this.
-const VAULT: &str = "/var/backups/vaultwarden";
+use crate::vault;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -287,7 +286,8 @@ impl Offsite {
         space(&ask("size").await, &ask("about").await)
     }
 
-    async fn copy(&self, db: &Db) -> std::result::Result<(), String> {
+    /// Sends everything. When the vault's copy among it was made, if there is one.
+    async fn copy(&self, db: &Db) -> std::result::Result<Option<i64>, String> {
         let settings = Self::settings(db);
         let (conf, to) = self.prepare(db).await?;
         let join = |name: &str| match to.ends_with(':') || to.ends_with('/') {
@@ -321,15 +321,23 @@ impl Offsite {
             .await?;
         }
         // Only when there is a copy: an empty folder must not empty the other side.
-        if std::fs::read_dir(VAULT).is_ok_and(|mut d| d.next().is_some()) {
-            let old = join(&format!("vaultwarden-old/{}", Local::now().date_naive()));
-            self.rclone(
-                &conf,
-                &["sync", VAULT, &join("vaultwarden"), "--backup-dir", &old],
-            )
+        let Some((day, made)) = vault::newest_copy(Path::new(vault::COPIES)) else {
+            return Ok(None);
+        };
+        let there = join("vaultwarden");
+        let old = join(&format!("vaultwarden-old/{}", Local::now().date_naive()));
+        self.rclone(
+            &conf,
+            &["sync", vault::COPIES, &there, "--backup-dir", &old],
+        )
+        .await?;
+        let arrived = self
+            .rclone(&conf, &["lsf", &format!("{there}/{day}")])
             .await?;
+        if !arrived.lines().any(|name| name == "db.sqlite3") {
+            return Err("the vault's copy did not arrive".into());
         }
-        Ok(())
+        Ok(Some(made))
     }
 
     /// Copies now, and notes how it went.
@@ -345,14 +353,17 @@ impl Offsite {
             let _ = keep_secret(&db.lock(), "backup.status", &status.to_string());
         };
         // The last figures stay up while it sends.
-        let before = serde_json::from_str(&secret(&db.lock(), "backup.status"))
+        let before: Value = serde_json::from_str(&secret(&db.lock(), "backup.status"))
             .unwrap_or_else(|_| json!({}));
+        let vault_before = before["vault"].as_i64();
         note("running", "", before);
         let sent = self.copy(db).await;
         // Asked after a failure too: a full account is a reason to fail.
-        let space = self.space(db).await;
+        let mut space = self.space(db).await;
+        // What is there of the vault stays there when nothing newer is sent.
+        space["vault"] = sent.clone().ok().flatten().or(vault_before).into();
         match sent {
-            Ok(()) => note("done", "", space),
+            Ok(_) => note("done", "", space),
             Err(mut why) => {
                 if why.contains("previous auth keys") {
                     why = "MEGA no longer accepts the saved sign-in: enter email, password \
@@ -384,6 +395,15 @@ impl Offsite {
 /// copied at two (Alpine's daily cron), and that copy should go the same night.
 fn night(now: chrono::NaiveDateTime) -> String {
     (now - chrono::Duration::hours(3)).date().to_string()
+}
+
+/// When the vault's newest copy off the device was made, where copies are to go
+/// every night and one has.
+pub fn vault_sent(conn: &Connection) -> Option<i64> {
+    let settings: Settings =
+        serde_json::from_str(&secret(conn, "backup.settings")).unwrap_or_default();
+    let status: Value = serde_json::from_str(&secret(conn, "backup.status")).unwrap_or_default();
+    status["vault"].as_i64().filter(|_| settings.daily)
 }
 
 /// The figures from what `rclone size` and `rclone about` answered.
