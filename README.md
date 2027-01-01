@@ -102,8 +102,18 @@ Wake-on-LAN must also be on for the network port in the operating system.
 With these set, it also starts a PC that is switched off. Models and the terminal
 work while it is still at its login screen.
 
-Each message can attach text files and, for models that see them, images. You
-choose a thinking level, and what the model may do: reach the internet, read your
+Each message can attach text files, PDFs and, for models that see them, pictures
+and photos taken on the spot. Claude opens a PDF as it is; the others get its text,
+or pictures of its pages if it is a scan. The microphone writes down what you say,
+in any language, for you to read over before sending. Codex does the listening, so
+it needs to be signed in; the recording is not kept. A temporary chat is not saved
+and neither uses nor changes the memory.
+
+LibreWolf and Tor Browser scramble pictures that a page makes itself. There a
+picture is attached as it is, and photos and drawings need your leave: the picture
+icon left of the address.
+
+You choose a thinking level, and what the model may do: reach the internet, read your
 Trove data, and change it (tasks, events, notes, habit days, most settings: "show
 me less sport news", "use the dark theme"). Each is one of:
 

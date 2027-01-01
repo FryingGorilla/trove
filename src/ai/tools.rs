@@ -58,7 +58,7 @@ pub struct Tools {
     pub google: Google,
     pub approvals: Approvals,
     pub sink: Sink,
-    /// Whether this reply may keep things in the memory.
+    /// Whether this reply knows the memory, and may keep things in it.
     pub remember: bool,
     /// Nobody is waiting on this reply: changes that need a yes are put aside.
     pub unattended: bool,
@@ -684,7 +684,7 @@ impl Tools {
                 about.push_str(&format!("\nHow to reply: {}", s.chat_rules.trim()));
             }
         }
-        if !memory::settings(&conn).is_ok_and(|m| m.enabled) {
+        if !self.remember || !memory::settings(&conn).is_ok_and(|m| m.enabled) {
             return about;
         }
         about.push_str(

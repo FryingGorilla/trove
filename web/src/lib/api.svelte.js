@@ -34,12 +34,14 @@ async function ask(url, options) {
 
 export async function request(method, path, body, signal) {
   let res, away;
+  // A recording goes as it is; the browser names its kind.
+  const plain = body === undefined || body instanceof Blob;
   try {
     [res, away] = await ask(`/api/${path}`, {
       method,
       signal,
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: plain ? {} : { 'Content-Type': 'application/json' },
+      body: plain ? body : JSON.stringify(body),
     });
   } catch (error) {
     if (error.name === 'AbortError') throw error;

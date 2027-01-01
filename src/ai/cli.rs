@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use super::tools::Access;
-use super::{Event, Model, Turn, images, transcript};
+use super::{Event, Model, PDF, Turn, files, transcript};
 
 pub struct Cli {
     pub(super) claude: OsString,
@@ -288,6 +288,7 @@ impl Cli {
                     detail: m["description"].as_str().unwrap_or_default().into(),
                     efforts: strings(&m["supportedEffortLevels"]),
                     images: true,
+                    hears: false,
                     older: m["overflow"] == true,
                 })
             })
@@ -332,11 +333,18 @@ impl Cli {
             ]);
         }
         let mut run = self.start(&self.claude, &args)?;
-        let mut content = vec![json!({ "type": "text", "text": transcript(turn.messages) })];
-        content.extend(images(turn.messages).map(|f| {
-            json!({ "type": "image", "source":
-                { "type": "base64", "media_type": f.mime, "data": f.data } })
-        }));
+        let mut content = Vec::new();
+        for (kind, of) in [("document", PDF), ("image", "image/")] {
+            content.extend(files(turn.messages, of).map(|f| {
+                let mut block = json!({ "type": kind, "source":
+                    { "type": "base64", "media_type": f.mime, "data": f.data } });
+                if kind == "document" {
+                    block["title"] = f.name.as_str().into();
+                }
+                block
+            }));
+        }
+        content.push(json!({ "type": "text", "text": transcript(turn.messages, true) }));
         let message = json!({ "type": "user", "session_id": "", "parent_tool_use_id": null,
             "message": { "role": "user", "content": content } });
         run.write(&format!("{message}\n")).await?;
@@ -422,6 +430,7 @@ impl Cli {
                     .flatten()
                     .filter(|m| m["hidden"] != true)
                     .filter_map(|m| {
+                        let takes = strings(&m["inputModalities"]);
                         Some(Model {
                             provider: "codex".into(),
                             model: m["model"].as_str()?.into(),
@@ -436,7 +445,8 @@ impl Cli {
                                 .filter(|e| !["ultra", "persistent"].contains(e))
                                 .map(String::from)
                                 .collect(),
-                            images: strings(&m["inputModalities"]).contains(&"image".into()),
+                            images: takes.contains(&"image".into()),
+                            hears: takes.contains(&"audio".into()),
                             older: false,
                         })
                     })
@@ -482,8 +492,12 @@ impl Cli {
             }),
         )
         .await?;
-        let mut input = vec![json!({ "type": "text", "text": transcript(turn.messages) })];
-        input.extend(images(turn.messages).map(|f| json!({ "type": "image", "url": f.url() })));
+        let mut input = vec![json!({ "type": "text", "text": transcript(turn.messages, false) })];
+        for kind in ["image", "audio"] {
+            let of = format!("{kind}/");
+            input
+                .extend(files(turn.messages, &of).map(|f| json!({ "type": kind, "url": f.url() })));
+        }
         let mut params = json!({ "threadId": thread["thread"]["id"], "input": input });
         if !turn.effort.is_empty() {
             params["effort"] = turn.effort.into();

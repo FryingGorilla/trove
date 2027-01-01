@@ -4,7 +4,8 @@
   import { untrack } from 'svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
-  import { attach } from '../lib/files.js';
+  import { base64, picture } from '../lib/files.js';
+  import { record } from '../lib/record.js';
   import { links, preview, relink, tags, without, words } from '../lib/inline.js';
   import Drawing from './Drawing.svelte';
   import NoteBody from './NoteBody.svelte';
@@ -21,7 +22,7 @@
   let drawing = $state(false);
   let colors = $state(false);
   let versions = $state(null);
-  let recorder = $state(null);
+  let voice = $state.raw(null); // a voice note being recorded
   let problem = $state('');
   let body = $state(null);
 
@@ -101,7 +102,7 @@
 
   // Saves the open note; links to it follow a change of title.
   async function leave() {
-    recorder?.stop();
+    if (voice) await endVoice();
     const note = editing;
     await save(note);
     const [from, to] = [note.was.trim(), note.title.trim()];
@@ -172,37 +173,38 @@
     await save(note);
   }
 
-  async function picture(event) {
+  async function pictures(event) {
     const input = event.currentTarget;
-    for (const file of [...input.files]) {
-      const added = await attach(file);
-      await upload(added.mime, added.data);
+    problem = '';
+    try {
+      for (const file of [...input.files]) {
+        const added = await picture(file);
+        await upload(added.mime, added.data);
+      }
+    } catch (error) {
+      problem = error.message;
     }
     input.value = '';
   }
 
-  async function record() {
-    if (recorder) return recorder.stop();
+  async function startVoice() {
     problem = '';
-    let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      problem = 'No microphone, or it was not allowed.';
-      return;
+      voice = await record();
+    } catch (error) {
+      problem = error.message;
     }
-    const parts = [];
-    recorder = new MediaRecorder(stream);
-    recorder.ondataavailable = (e) => parts.push(e.data);
-    recorder.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
-      const mime = recorder.mimeType.split(';')[0];
-      recorder = null;
-      const reader = new FileReader();
-      reader.onload = () => upload(mime, reader.result.split(',')[1]);
-      reader.readAsDataURL(new Blob(parts, { type: mime }));
-    };
-    recorder.start();
+  }
+
+  async function endVoice() {
+    const ended = voice;
+    voice = null;
+    try {
+      const sound = await ended.stop();
+      await upload(sound.type.split(';')[0], base64(await sound.arrayBuffer()));
+    } catch (error) {
+      problem = error.message;
+    }
   }
 
   async function detach(file) {
@@ -214,7 +216,7 @@
 
   // Do not lose the last words when switching tab or leaving the app.
   const flush = () => {
-    recorder?.stop();
+    if (voice) endVoice();
     if (editing) save(editing);
   };
   $effect(() => () => flush());
@@ -275,8 +277,8 @@
     {/if}
     <div class="row">
       <button onclick={() => (drawing = true)}><Brush size={16} />Draw</button>
-      <label class="button"><Image size={16} />Picture<input type="file" accept="image/*" multiple onchange={picture} hidden /></label>
-      <button aria-pressed={!!recorder} onclick={record}>{#if recorder}<Square size={16} />Stop{:else}<Mic size={16} />Record{/if}</button>
+      <label class="button"><Image size={16} />Picture<input type="file" accept="image/*" multiple onchange={pictures} hidden /></label>
+      <button aria-pressed={!!voice} onclick={() => (voice ? endVoice() : startVoice())}>{#if voice}<Square size={16} />Stop{:else}<Mic size={16} />Record{/if}</button>
       <button aria-pressed={colors} onclick={() => (colors = !colors)}><Palette size={16} />Colour</button>
     </div>
   </div>

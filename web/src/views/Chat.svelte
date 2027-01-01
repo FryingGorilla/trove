@@ -1,19 +1,21 @@
 <script>
   import { tick } from 'svelte';
-  import { ArrowUp, Brain, Database, FileText, Globe, Image, Paperclip, PencilLine, Plus, RotateCcw, Square, Trash2, Wrench, X } from '@lucide/svelte';
-  import { cancel, change, chat, choose, fresh, loadChats, loadModels, open, remove, removeMessage, retry, send, settings } from '../lib/chat.svelte.js';
-  import { attach } from '../lib/files.js';
+  import { Brain, Check, Copy, Database, FileText, Globe, History, MessageCircleDashed, PencilLine, RotateCcw, SlidersHorizontal, SquarePen, Trash2, Wrench, X } from '@lucide/svelte';
+  import { change, chat, choose, edit, fresh, loadChats, loadModels, removeMessage, retry, settings } from '../lib/chat.svelte.js';
   import { render } from '../lib/markdown.js';
-  import { ago } from '../lib/ago.js';
   import Ask from './Ask.svelte';
+  import ChatList from './ChatList.svelte';
+  import Composer from './Composer.svelte';
 
   let { refresh } = $props();
 
-  let text = $state('');
-  let box;
   let end;
   // Follow the reply only while the reader is at the bottom.
   let following = true;
+  let choosing = $state(false); // what it may do
+  let listing = $state(false); // the earlier chats, over this one
+  let picked = $state(-1); // the message that shows what can be done with it
+  let copied = $state(-1);
 
   $effect(() => {
     refresh;
@@ -42,225 +44,177 @@
       .filter((g) => g.models.length),
   );
   const current = $derived(chat.models.find((m) => `${m.provider}:${m.model}` === chat.model));
+  const known = $derived(!!current);
   const chosen = $derived(settings());
+  const maker = $derived({ claude: 'Anthropic', codex: 'OpenAI' }[current?.provider]);
 
-  $effect(() => {
-    if (!chat.draft) return;
-    text = chat.draft;
-    chat.draft = '';
-    tick().then(grow);
-  });
+  const SAY = { allow: 'always', auto: 'auto', ask: 'ask', deny: 'never' };
+  const MAY = [
+    ['internet', 'Internet', Globe],
+    ['data', 'Read data', Database],
+    ['write', 'Change', PencilLine],
+  ];
+  const effort = $derived(current?.efforts.includes(chosen.effort) ? chosen.effort : '');
 
-  let files = $state([]);
-  let problem = $state('');
-
-  async function add(list) {
-    problem = '';
-    for (const file of list) {
-      try {
-        const added = await attach(file);
-        if (added.mime.startsWith('image/') && !current?.images) throw new Error('This model cannot look at images.');
-        files.push(added);
-      } catch (error) {
-        problem = error.message;
-      }
-    }
+  function start(temporary) {
+    fresh(temporary);
+    listing = false;
+    picked = -1;
   }
 
-  function picked(event) {
-    add([...event.currentTarget.files]);
-    event.currentTarget.value = '';
+  async function copy(i) {
+    await navigator.clipboard.writeText(chat.messages[i].content);
+    copied = i;
+    setTimeout(() => (copied = -1), 1500);
   }
 
-  function pasted(event) {
-    const list = [...event.clipboardData.files];
-    if (!list.length) return;
-    event.preventDefault();
-    add(list);
-  }
-
-  // An image already attached must not go to a model that cannot see it.
-  const blocked = $derived(!current?.images && files.some((f) => f.mime.startsWith('image/')));
-  const known = $derived(chat.models.some((m) => `${m.provider}:${m.model}` === chat.model));
-
-  async function submit(event) {
-    event?.preventDefault();
-    const message = text.trim();
-    if ((!message && !files.length) || chat.busy || !chat.model || blocked) return;
-    const sending = files;
-    text = '';
-    files = [];
-    following = true;
-    await tick();
-    box.style.height = '';
-    await send(message, sending);
-  }
-
-  // Enter sends on a keyboard; on a phone it starts a new line.
-  function keys(event) {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && matchMedia('(pointer: fine)').matches) {
-      submit(event);
-    }
-  }
-
-  function grow() {
-    box.style.height = 'auto';
-    box.style.height = `${box.scrollHeight + 2}px`;
-  }
-
-  const named = (key) => chat.models.find((m) => `${m.provider}:${m.model}` === key)?.name ?? key.split(':').slice(1).join(':').split('/').at(-1);
-  const when = (at) => (ago(at) === 'now' ? 'just now' : ago(at));
-
-  async function copy(event) {
+  // A tap on a message shows what can be done with it; on a code block's
+  // button, it copies the code.
+  async function tapped(event, i) {
     const button = event.target.closest('[data-copy]');
-    if (!button) return;
+    if (!button) {
+      if (!event.target.closest('a, button') && getSelection().isCollapsed) picked = picked === i ? -1 : i;
+      return;
+    }
     await navigator.clipboard.writeText(button.closest('figure').querySelector('code').textContent);
     button.textContent = 'Copied';
     setTimeout(() => (button.textContent = 'Copy'), 1500);
   }
 </script>
 
-<svelte:window onscroll={scrolled} />
+<svelte:window onscroll={scrolled} onkeydown={(e) => e.key === 'Escape' && (listing = false)} />
 
 <div class="top">
-<div class="bar">
-  <select aria-label="Model" value={chat.model} onchange={(e) => choose(e.currentTarget.value)}>
-    {#if chat.model && !known}<option value={chat.model}>{chat.model}</option>{/if}
-    {#each groups as group (group.label)}
-      <optgroup label={group.label}>
-        {#each group.models as m (m.model)}<option value="{m.provider}:{m.model}">{m.name}</option>{/each}
-      </optgroup>
-    {/each}
-  </select>
-  <button onclick={fresh} disabled={!chat.messages.length}><Plus size={16} />New</button>
-</div>
-
-<div class="options">
-  <label title={current?.detail}>
-    <Brain size={16} /><span class="muted">Thinking</span>
-    <select value={current?.efforts.includes(chosen.effort) ? chosen.effort : ''} onchange={(e) => change({ effort: e.currentTarget.value })} disabled={!current?.efforts.length}>
-      <option value="">auto</option>
-      {#each current?.efforts ?? [] as effort (effort)}<option value={effort}>{effort}</option>{/each}
+  <div class="bar">
+    <select aria-label="Model" value={chat.model} onchange={(e) => choose(e.currentTarget.value)}>
+      {#if chat.model && !known}<option value={chat.model}>{chat.model.split(':').slice(1).join(':')}</option>{/if}
+      {#each groups as group (group.label)}
+        <optgroup label={group.label}>
+          {#each group.models as m (m.model)}<option value="{m.provider}:{m.model}">{m.name}</option>{/each}
+        </optgroup>
+      {/each}
     </select>
-  </label>
-  <label>
-    <Globe size={16} /><span class="muted">Internet</span>
-    <select value={chosen.internet} onchange={(e) => change({ internet: e.currentTarget.value })}>
-      <option value="allow">always</option>
-      <option value="auto">auto</option>
-      <option value="ask">ask</option>
-      <option value="deny">never</option>
-    </select>
-  </label>
-  <label>
-    <Database size={16} /><span class="muted">Read</span>
-    <select value={chosen.data} onchange={(e) => change({ data: e.currentTarget.value })}>
-      <option value="allow">always</option>
-      <option value="auto">auto</option>
-      <option value="ask">ask</option>
-      <option value="deny">never</option>
-    </select>
-  </label>
-  <label>
-    <PencilLine size={16} /><span class="muted">Write</span>
-    <select value={chosen.write} onchange={(e) => change({ write: e.currentTarget.value })}>
-      <option value="allow">always</option>
-      <option value="auto">auto</option>
-      <option value="ask">ask</option>
-      <option value="deny">never</option>
-    </select>
-  </label>
-</div>
+    {#if chat.messages.length}
+      <button type="button" class="named" onclick={() => (listing = true)} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>Chats</span></button>
+      <button type="button" class="named" onclick={() => start(false)} aria-label="New chat" title="New chat"><SquarePen size={18} /><span>New chat</span></button>
+    {:else}
+      <button type="button" class={{ on: chat.temporary }} onclick={() => start(!chat.temporary)} aria-pressed={chat.temporary} title="A chat that is not kept"><MessageCircleDashed size={18} />Temporary</button>
+    {/if}
+  </div>
+  <button type="button" class="quiet may" aria-expanded={choosing} onclick={() => (choosing = !choosing)}>
+    <SlidersHorizontal size={14} />
+    <span class="clip">thinking {effort || 'auto'} · web {SAY[chosen.internet]} · read {SAY[chosen.data]} · change {SAY[chosen.write]}</span>
+  </button>
+  {#if choosing}
+    <div class="options">
+      <label title={current?.detail}>
+        <Brain size={16} /><span class="muted">Thinking</span>
+        <select value={effort} onchange={(e) => change({ effort: e.currentTarget.value })} disabled={!current?.efforts.length}>
+          <option value="">auto</option>
+          {#each current?.efforts ?? [] as level (level)}<option value={level}>{level}</option>{/each}
+        </select>
+      </label>
+      {#each MAY as [what, label, Icon] (what)}
+        <label>
+          <Icon size={16} /><span class="muted">{label}</span>
+          <select value={chosen[what]} onchange={(e) => change({ [what]: e.currentTarget.value })}>
+            {#each Object.entries(SAY) as [value, word] (value)}<option {value}>{word}</option>{/each}
+          </select>
+        </label>
+      {/each}
+    </div>
+  {/if}
 </div>
 
 {#each chat.notes as note (note)}<p class="muted">{note}</p>{/each}
 
 {#if chat.messages.length}
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="talk" onclick={copy}>
+  {#if chat.temporary}<p class="muted icon passing"><MessageCircleDashed size={15} />Temporary: gone once you start another chat or close Trove.</p>{/if}
+  <div class="talk">
     {#each chat.messages as message, i (i)}
-      <div class={['turn', message.role === 'user' ? 'from-me' : 'from-model']}>
-        {#if message.role === 'user'}
-          <div class="mine">
-            {#each message.files ?? [] as file}
-              {#if file.mime.startsWith('image/')}<img src="data:{file.mime};base64,{file.data}" alt={file.name} />
-              {:else}<span class="chip"><FileText size={14} />{file.name}</span>{/if}
-            {/each}
-            {message.content}
-          </div>
+      {@const last = i === chat.messages.length - 1}
+      {@const mine = message.role === 'user'}
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+      <div class={['turn', mine ? 'from-me' : 'from-model', { shown: picked === i || (last && !mine) }]} onclick={(e) => tapped(e, i)}>
+        {#if mine}
+          {#each message.files?.filter((f) => f.mime.startsWith('image/')) ?? [] as file}<img class="sent" src="data:{file.mime};base64,{file.data}" alt={file.name} />{/each}
+          {#each message.files?.filter((f) => !f.mime.startsWith('image/')) ?? [] as file}<span class="chip sent"><FileText size={14} /><span class="clip">{file.name}</span></span>{/each}
+          {#if message.content}<div class="mine">{message.content}</div>{/if}
         {:else}
           <div class="reply">
             {#each message.tools ?? [] as tool}<p class="muted icon"><Wrench size={14} />{tool}</p>{/each}
             <div class="md">{@html render(message.content)}</div>
-            {#if chat.busy && i === chat.messages.length - 1}
+            {#if chat.busy && last}
               <p class="muted pulse" role="status">{chat.note || (message.content ? '●' : 'Thinking…')}</p>
             {/if}
             {#if message.error}<p class="error" role="alert">{message.error}</p>{/if}
           </div>
         {/if}
         {#if !chat.busy}
-          <button class="quiet drop" onclick={() => confirm('Delete this message?') && removeMessage(i)} aria-label="Delete message" title="Delete message"><Trash2 size={14} /></button>
+          <div class="acts">
+            {#if message.content}<button type="button" class="quiet" onclick={() => copy(i)} aria-label="Copy" title="Copy">{#if copied === i}<Check size={15} />{:else}<Copy size={15} />{/if}</button>{/if}
+            {#if mine}<button type="button" class="quiet" onclick={() => edit(i)} aria-label="Change and ask again" title="Change and ask again"><PencilLine size={15} /></button>{/if}
+            {#if last}<button type="button" class="quiet" onclick={retry} aria-label="Try again" title="Try again"><RotateCcw size={15} /></button>{/if}
+            <button type="button" class="quiet" onclick={() => confirm('Delete this message?') && removeMessage(i)} aria-label="Delete message" title="Delete"><Trash2 size={15} /></button>
+          </div>
         {/if}
       </div>
     {/each}
   </div>
-  {#if !chat.busy}
-    <div class="row">
-      <button class="quiet" onclick={retry}><RotateCcw size={15} />Try again</button>
-    </div>
-  {/if}
+{:else if chat.temporary}
+  <section class="card about">
+    <h2>Temporary chat</h2>
+    <p>Trove does not keep it, and your memories are neither used nor changed. It is gone once you start another chat or close Trove.</p>
+    {#if maker}<p class="muted">{maker} still gets what you write, as in any chat.</p>{/if}
+  </section>
 {:else if chat.chats.length}
-  <ul class="card chats" aria-label="Earlier chats">
-    {#each chat.chats as item (item.id)}
-      <li class="line">
-        <button class="text" onclick={() => open(item.id)}>
-          <span class="clip">{item.title}</span>
-          <small class="muted clip">{named(item.model)} · {when(item.at)}</small>
-        </button>
-        <button class="ghost square" onclick={() => confirm(`Delete “${item.title}”?`) && remove(item.id)} aria-label="Delete chat: {item.title}" title="Delete chat"><Trash2 size={16} /></button>
-      </li>
-    {/each}
-  </ul>
+  <section class="card earlier"><ChatList /></section>
 {:else}
   <p class="muted">Ask something below.</p>
 {/if}
 <Ask />
 <div bind:this={end} class="end"></div>
 
-<form class="composer" onsubmit={submit}>
-  {#if problem}<p class="error" role="alert">{problem}</p>{/if}
-  {#if blocked}<p class="error" role="alert">This model cannot look at images.</p>{/if}
-  {#if files.length}
-    <div class="chips">
-      {#each files as file, i}
-        <span class="chip">
-          {#if file.mime.startsWith('image/')}<img src="data:{file.mime};base64,{file.data}" alt="" />{:else}<FileText size={14} />{/if}
-          {file.name}
-          <button type="button" onclick={() => files.splice(i, 1)} aria-label="Remove {file.name}"><X size={14} /></button>
-        </span>
-      {/each}
+{#if listing}
+  <div class="modal" role="presentation" onclick={(e) => e.target === e.currentTarget && (listing = false)}>
+    <div class="card window" role="dialog" aria-label="Earlier chats">
+      <ChatList onopen={() => (listing = false)} />
+      <button type="button" onclick={() => (listing = false)}><X size={16} />Close</button>
     </div>
-  {/if}
-  <div class="compose">
-    <label class="button square" title="Attach a text file"><Paperclip size={18} /><input type="file" multiple onchange={picked} hidden aria-label="Attach a file" /></label>
-    <label class={['button', 'square', { off: !current?.images }]} title={current?.images ? 'Attach an image' : 'This model cannot look at images'}>
-      <Image size={18} /><input type="file" accept="image/*" multiple onchange={picked} hidden disabled={!current?.images} aria-label="Attach an image" />
-    </label>
-    <textarea bind:this={box} bind:value={text} rows="1" placeholder="Message" aria-label="Message" onkeydown={keys} oninput={grow} onpaste={pasted}></textarea>
-    {#if chat.busy}
-      <button type="button" class="square" onclick={cancel} aria-label="Stop"><Square size={18} /></button>
-    {:else}
-      <button class="primary square" disabled={(!text.trim() && !files.length) || !chat.model || blocked} aria-label="Send"><ArrowUp size={20} /></button>
-    {/if}
   </div>
-</form>
+{/if}
+
+<Composer model={current} onsend={() => (following = true)} />
 
 <style>
+  .named span {
+    display: none;
+  }
+  @media (min-width: 34rem) {
+    .named span {
+      display: inline;
+    }
+  }
+  .on {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .may {
+    max-width: 100%;
+    height: 2rem;
+    margin-top: 0.3rem;
+    padding-inline: 0.25rem;
+    justify-content: flex-start;
+    font-size: 0.8rem;
+  }
+  .talk {
+    gap: 0.25rem;
+  }
   .turn {
-    position: relative;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
+    gap: 0.35rem;
     min-width: 0;
   }
   .from-me {
@@ -269,36 +223,62 @@
   .reply {
     align-self: stretch;
   }
-  .drop {
+  .sent {
+    max-width: min(18rem, 85%);
+  }
+  img.sent {
+    max-height: 16rem;
+    border-radius: 0.9rem;
+  }
+  .sent .clip {
+    width: auto;
+  }
+  /* Its room is always there, so nothing moves when it shows. */
+  .acts {
+    display: flex;
     height: 2rem;
-    min-height: 0;
-    margin-block: 0 -0.6rem;
-    opacity: 0.55;
+    margin-inline: -0.5rem;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.12s;
   }
-  /* With a mouse it shows when asked for, in the space between messages. A
-     finger cannot hover. */
+  .acts button {
+    width: 2.1rem;
+    height: 2rem;
+    padding: 0;
+  }
+  .shown .acts,
+  .acts:focus-within {
+    opacity: 1;
+    pointer-events: auto;
+  }
   @media (hover: hover) {
-    .drop {
-      position: absolute;
-      top: 100%;
-      z-index: 1;
-      height: 1.25rem;
-      margin: 0;
-      opacity: 0;
-    }
-    .turn:hover .drop,
-    .drop:focus-visible {
+    .turn:hover .acts {
       opacity: 1;
+      pointer-events: auto;
     }
   }
-  .chats {
-    margin-top: 1rem;
-    padding-block: 0.3rem;
+  .passing {
+    font-size: 0.85rem;
   }
-  .chats .text {
+  .about p {
+    margin-bottom: 0;
+  }
+  .earlier,
+  .about {
+    margin-top: 0.75rem;
+  }
+  .window {
+    display: flex;
     flex-direction: column;
-    align-items: stretch;
-    gap: 0.1rem;
-    padding-block: 0.4rem;
+    gap: 0.5rem;
+    max-height: min(44rem, calc(100dvh - 2rem));
+  }
+  .window :global(.chats) {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .end {
+    height: 10rem;
   }
 </style>

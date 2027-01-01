@@ -3,6 +3,7 @@
   import { Bot, CalendarDays, CircleCheck, Ellipsis, Flame, Folder, GraduationCap, House, Inbox as InboxIcon, Newspaper, NotebookPen, Settings as Cog, SquareTerminal } from '@lucide/svelte';
   import { api, session, setSignedIn, status } from './lib/api.svelte.js';
   import { cache, loadAttention, prefetch } from './lib/cache.svelte.js';
+  import { inUse as chatting } from './lib/chat.svelte.js';
   import { iso } from './lib/dates.js';
   import { hidden, keep, wall } from './lib/zone.js';
   import TimeZone from './views/TimeZone.svelte';
@@ -103,6 +104,7 @@
   const mine = document.querySelector('script[src^="/assets/"]')?.getAttribute('src');
   const inUse = () =>
     ['terminal', 'chat'].includes(tab) ||
+    chatting() ||
     document.querySelector('.modal, .shade') ||
     [...document.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea, [contenteditable=true]')].some((e) => (e.value ?? e.textContent).trim());
   let newer = false;

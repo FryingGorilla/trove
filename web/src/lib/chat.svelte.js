@@ -13,11 +13,15 @@ export const chat = $state({
   // Remembered, so the picker does not flash while the server is asked.
   models: JSON.parse(localStorage.getItem('models') || '[]'),
   notes: [],
+  hears: false, // whether a model can write down what you say
   chats: [],
   busy: false,
   note: '', // "Waking the PC…"
   asks: [], // tools waiting for a yes or no
-  draft: '', // text put in the box by another page
+  text: '', // in the box, not sent yet
+  files: [],
+  editing: null, // the message of yours being changed, by its place
+  temporary: false, // kept nowhere, and without the memory
   settings: JSON.parse(localStorage.getItem('chat-settings') || '{}'), // by model
 });
 
@@ -48,6 +52,7 @@ export async function loadModels() {
   chat.models = found.models;
   localStorage.setItem('models', JSON.stringify(found.models));
   chat.notes = found.notes;
+  chat.hears = found.hears;
   const keys = found.models.map((m) => `${m.provider}:${m.model}`);
   // Keep a choice that is only missing because its machine is asleep.
   if (!chat.model && keys.length) chat.model = keys[0];
@@ -55,10 +60,13 @@ export async function loadModels() {
 
 export const loadChats = async () => (chat.chats = await api('GET', 'chats'));
 
-export function fresh() {
+export function fresh(temporary = false) {
   stop?.abort();
-  Object.assign(chat, { id: null, messages: [], busy: false, note: '', asks: [] });
+  Object.assign(chat, { id: null, messages: [], busy: false, note: '', asks: [], editing: null, temporary });
 }
+
+// A chat that would be lost, or a reply on its way: no time to load the page anew.
+export const inUse = () => chat.busy || !!chat.text || (chat.temporary && chat.messages.length > 0);
 
 export async function open(id) {
   const saved = await api('GET', `chats/${id}`);
@@ -68,7 +76,7 @@ export async function open(id) {
 }
 
 export async function remove(id) {
-  if (id === chat.id) fresh();
+  if (id === chat.id) fresh(chat.temporary);
   if (id !== null) await api('DELETE', `chats/${id}`);
   await loadChats();
 }
@@ -95,6 +103,7 @@ function turns(messages) {
 }
 
 async function save(model = chat.model) {
+  if (chat.temporary) return;
   const body = {
     model,
     messages: chat.messages.filter((m) => m.content || m.files?.length).map(wire),
@@ -139,6 +148,7 @@ async function answer(over = {}) {
       data,
       write,
       unattended: !!over.unattended,
+      temporary: chat.temporary,
       now: new Date().toLocaleString('en-GB', local({ weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })),
     }, controller.signal);
     let ended = false;
@@ -171,6 +181,9 @@ async function answer(over = {}) {
 }
 
 export async function send(text, files, over) {
+  // Said differently: what came after it goes.
+  if (chat.editing !== null) chat.messages.length = chat.editing;
+  chat.editing = null;
   chat.messages = chat.messages.filter((m) => m.content || m.files?.length);
   chat.messages.push({ role: 'user', content: text, files });
   await answer(over);
@@ -181,6 +194,12 @@ export async function retry() {
   if (chat.messages.length) await answer();
 }
 
+// Puts one of your messages back in the box, to be said differently.
+export function edit(index) {
+  const { content, files } = chat.messages[index];
+  Object.assign(chat, { text: content, files: [...(files ?? [])], editing: index });
+}
+
 // Starts a planning chat: the request is ready to send, and the model may ask
 // to read and change your data.
 export function plan(text, now = false) {
@@ -188,7 +207,7 @@ export function plan(text, now = false) {
   change({ data: 'ask', write: 'ask' });
   // What you typed yourself is sent at once, if there is a model to send it to.
   if (now && chat.model) send(text, []);
-  else chat.draft = text;
+  else chat.text = text;
   location.hash = 'chat';
 }
 

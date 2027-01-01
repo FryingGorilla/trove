@@ -1,27 +1,105 @@
-// Turns a picked or pasted file into an attachment.
+// Turns a picked, pasted or dropped file into attachments for a model.
 const MAX_SIDE = 1600;
 const MAX_TEXT = 200_000;
+const MAX_PICTURE = 3_700_000;
+const MAX_PDF = 10 << 20;
+// Claude opens no more than this; longer ones go as text.
+const MAX_PAGES = 100;
+const MAX_SCANS = 10;
+const PICTURES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 
-// Photos are scaled down: models do not need more, and uploads stay small.
-async function image(file) {
-  const bitmap = await createImageBitmap(file);
-  const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
-  const canvas = new OffscreenCanvas(Math.round(bitmap.width * scale), Math.round(bitmap.height * scale));
-  const context = canvas.getContext('2d');
-  context.fillStyle = 'white';
-  context.fillRect(0, 0, canvas.width, canvas.height);
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+export function base64(buffer) {
+  const bytes = new Uint8Array(buffer);
   let binary = '';
   for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return { name: file.name || 'image.jpg', mime: 'image/jpeg', data: btoa(binary) };
+  return btoa(binary);
 }
 
-export async function attach(file) {
-  if (file.type.startsWith('image/')) return image(file);
-  if (file.size > MAX_TEXT) throw new Error(`${file.name} is too large (200 kB at most for text files).`);
+function canvas(width, height) {
+  return Object.assign(document.createElement('canvas'), { width: Math.round(width), height: Math.round(height) });
+}
+
+// LibreWolf and Tor hand a page scrambled pixels unless you allow it to read
+// its own drawings. Then a picture made smaller here would be noise.
+export function scrambled() {
+  const context = canvas(4, 4).getContext('2d');
+  context.fillStyle = '#123456';
+  context.fillRect(0, 0, 4, 4);
+  return context.getImageData(0, 0, 4, 4).data.some((v, i) => Math.abs(v - [0x12, 0x34, 0x56, 255][i % 4]) > 3);
+}
+export const ALLOW = 'This browser scrambles pictures that a page makes. Allow it for Trove: the picture icon left of the address';
+
+export async function jpeg(from) {
+  const blob = await new Promise((done) => from.toBlob(done, 'image/jpeg', 0.85));
+  return { mime: 'image/jpeg', data: base64(await blob.arrayBuffer()) };
+}
+
+// The size to draw something at: models do not need more, and uploads stay small.
+export function fitted(width, height) {
+  const scale = Math.min(1, MAX_SIDE / Math.max(width, height));
+  return canvas(width * scale, height * scale);
+}
+
+export async function picture(file) {
+  const name = file.name || 'Picture';
+  if (scrambled()) {
+    if (file.size > MAX_PICTURE || !PICTURES.includes(file.type)) throw new Error(`${ALLOW}. Or pick a picture under 3.7 MB.`);
+    return { name, mime: file.type, data: base64(await file.arrayBuffer()) };
+  }
+  const bitmap = await createImageBitmap(file);
+  const small = fitted(bitmap.width, bitmap.height);
+  const context = small.getContext('2d');
+  context.fillStyle = 'white';
+  context.fillRect(0, 0, small.width, small.height);
+  context.drawImage(bitmap, 0, 0, small.width, small.height);
+  return { name, ...(await jpeg(small)) };
+}
+
+// A page as it looks, for a scan that has no text in it.
+async function scan(page) {
+  const full = page.getViewport({ scale: 1 });
+  const small = fitted(full.width * 4, full.height * 4);
+  await page.render({ canvas: small, viewport: page.getViewport({ scale: small.width / full.width }) }).promise;
+  return jpeg(small);
+}
+
+// Claude opens a PDF itself. The others get what it says, or pictures of it.
+async function pdf(file, model) {
+  if (file.size > MAX_PDF) throw new Error(`${file.name} is too large (10 MB at most for a PDF).`);
+  const buffer = await file.arrayBuffer();
+  const data = base64(buffer);
+  const reader = await import('pdfjs-dist');
+  reader.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).href;
+  const opened = await reader.getDocument({ data: new Uint8Array(buffer) }).promise.catch((error) => {
+    throw new Error(error.name === 'PasswordException' ? `${file.name} is locked with a password.` : `${file.name} could not be opened.`);
+  });
+  const count = opened.numPages;
+  let text = '';
+  for (let n = 1; n <= count && text.length < 2 * MAX_TEXT; n++) {
+    const { items } = await (await opened.getPage(n)).getTextContent();
+    const says = items.map((i) => i.str + (i.hasEOL ? '\n' : '')).join('').trim();
+    if (says) text += `[Page ${n} of ${count}]\n${says}\n\n`;
+  }
+  const opens = model?.provider === 'claude' && count <= MAX_PAGES;
+  const empty = text.length < 40 * Math.min(count, 5);
+  if (opens || !empty) return opens ? { name: file.name, mime: file.type, data, text } : { name: file.name, mime: 'text/plain', data: text };
+  if (!model?.images || count > MAX_SCANS) throw new Error(`${file.name} is a scan without text. ${count > MAX_PAGES ? 'It has too many pages.' : 'Claude can read it.'}`);
+  if (scrambled()) throw new Error(`${ALLOW}.`);
+  const pages = [];
+  for (let n = 1; n <= count; n++) pages.push({ name: `${file.name}, page ${n}`, ...(await scan(await opened.getPage(n))) });
+  return pages;
+}
+
+// Always a list: a scan becomes one picture for each page.
+export async function attach(file, model) {
+  if (file.type.startsWith('image/')) {
+    if (!model?.images) throw new Error('This model cannot look at pictures.');
+    return [await picture(file)];
+  }
+  if (file.type === 'application/pdf') return [await pdf(file, model)].flat();
+  const only = `${file.name} is not a text file. Text, pictures and PDFs can be attached.`;
+  if (file.size > MAX_TEXT) throw new Error(/^(text\/|$)|json|xml|script/.test(file.type) ? `${file.name} is too large (200 kB at most for text).` : only);
   const data = await file.text();
-  if (data.includes('\0')) throw new Error(`${file.name} is not a text file. Only text and images can be attached.`);
-  return { name: file.name, mime: 'text/plain', data };
+  if (data.includes('\0')) throw new Error(only);
+  return [{ name: file.name, mime: 'text/plain', data }];
 }

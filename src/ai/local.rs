@@ -165,7 +165,7 @@ impl Local {
                     detail: "On the PC".into(),
                     efforts: vec!["off".into(), "on".into()],
                     images: takes.is_some_and(|t| t.iter().any(|v| v == "image")),
-                    older: false,
+                    ..Model::default()
                 })
             })
             .collect())
@@ -345,7 +345,7 @@ impl Local {
         let _ = sink.send(Event::Status(status.into())).await;
         let mut all = vec![json!({ "role": "system", "content": turn.system })];
         all.extend(turn.messages.iter().enumerate().map(|(i, m)| {
-            let mut text = m.text();
+            let mut text = m.text(false);
             if i + 1 == turn.messages.len() && !turn.now.is_empty() {
                 text.push('\n');
                 text.push_str(turn.now);
@@ -354,7 +354,7 @@ impl Local {
             content.extend(
                 m.files
                     .iter()
-                    .filter(|f| f.is_image())
+                    .filter(|f| f.is("image/"))
                     .map(|f| json!({ "type": "image_url", "image_url": { "url": f.url() } })),
             );
             if content.len() == 1 {

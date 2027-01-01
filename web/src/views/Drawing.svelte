@@ -1,5 +1,6 @@
 <script>
   import { Check, Eraser, MoveVertical, Undo2, X } from '@lucide/svelte';
+  import { ALLOW, scrambled } from '../lib/files.js';
 
   // A sketch pad with a see-through page, so that it suits either theme. It
   // hands back a PNG cut to what was drawn, and how wide to show it.
@@ -11,6 +12,7 @@
   let ink = $state(INKS[0]);
   let size = $state(4);
   let strokes = $state.raw([]);
+  let problem = $state('');
   let canvas;
   let live = null;
 
@@ -59,6 +61,7 @@
   }
 
   function save() {
+    if (scrambled()) return (problem = `${ALLOW}, then press Insert again.`);
     const all = strokes.filter((s) => s.ink).flatMap((s) => s.points);
     const xs = all.map((p) => p[0]);
     const ys = all.map((p) => p[1]);
@@ -79,6 +82,7 @@
   <button class="primary" onclick={save} disabled={!strokes.some((s) => s.ink)}><Check size={16} />Insert</button>
 </div>
 <canvas class="drawing sketch" bind:this={canvas} width={WIDTH} {height} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} aria-label="Drawing area"></canvas>
+{#if problem}<p class="error" role="alert">{problem}</p>{/if}
 <button class="wide quiet" onclick={() => (height += 250)} disabled={height >= 1200}><MoveVertical size={16} />More room</button>
 <div class="row swatches">
   {#each INKS as colour (colour)}
