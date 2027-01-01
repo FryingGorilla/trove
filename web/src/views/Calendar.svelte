@@ -1,14 +1,67 @@
-<script>
-  import { CalendarCheck, ChevronLeft, ChevronRight, Flame, Plus, Sparkles, Trash2, X } from '@lucide/svelte';
+<script module>
   import { api, request } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
+  import { addDays, format, iso } from '../lib/dates.js';
+  import { mirror } from '../lib/mirror.js';
+  import { keep, wall, zone } from '../lib/zone.js';
+
+  // Kept while you look at another page: a change may still be on its way.
+  const own = mirror(
+    async () => {
+      const [todos, events, habits, feeds, planner] = await Promise.all(['todos', 'events', 'habits', 'feeds', 'planner'].map((p) => api('GET', p)));
+      // The server writes to Google in your time zone.
+      const here = zone(planner.zone);
+      if (planner.zone !== here) await api('PUT', 'planner', Object.assign(planner, { zone: here }));
+      keep(here);
+      return { todos, events, habits, feeds, planner };
+    },
+    (found) => (cache.calendar = { google: [], connected: false, ...cache.calendar, ...found }),
+  );
+  const reach = () => [addDays(iso(wall()), -90), addDays(iso(wall()), 180)];
+  const google = mirror(
+    () => api('GET', `google/events?from=${reach()[0]}&to=${reach()[1]}`),
+    ({ events, connected }) => (cache.calendar = { ...cache.calendar, google: events, connected }),
+  );
+
+  // Google renames an event that moves: changes go one at a time and follow it.
+  const renamed = new Map();
+  const latest = (id) => {
+    while (renamed.has(id)) id = renamed.get(id);
+    return id;
+  };
+  // To this page it stays the one it was, or a finger that holds it would lose it.
+  const roots = new Map();
+  const root = (id) => roots.get(id) ?? id;
+  let writing = Promise.resolve();
+  function inTurn(work) {
+    writing = writing.catch(() => {}).then(work);
+    return writing;
+  }
+
+  // Returns whether what shows is now all that Google has of it: an event of
+  // several days has a row for each.
+  async function moveGoogle(first, body) {
+    const old = latest(first);
+    const { id } = await api('PATCH', `google/events/${old}`, body);
+    const kept = cache.calendar.google.filter((e) => e.id === old);
+    if (id !== old) {
+      // Moved back to where it was once, it has its old name again.
+      renamed.delete(id);
+      renamed.set(old, id);
+      roots.set(id, root(old));
+      for (const e of kept) e.id = id;
+    }
+    return kept.length === 1;
+  }
+</script>
+
+<script>
+  import { CalendarCheck, ChevronLeft, ChevronRight, Flame, Plus, Sparkles, Trash2, X } from '@lucide/svelte';
   import { plan } from '../lib/chat.svelte.js';
-  import { addDays, format } from '../lib/dates.js';
   import { events as parse } from '../lib/ics.js';
   import { COLORS, succeeded, timeline } from '../lib/loop.js';
   import { quick } from '../lib/quick.js';
   import { clock, long, minute, now, passing } from '../lib/time.js';
-  import { keep, zone } from '../lib/zone.js';
   import HabitMark from './HabitMark.svelte';
 
   let { today, refresh } = $props();
@@ -29,28 +82,19 @@
   let editing = $state(null);
 
   async function load() {
-    const from = addDays(today, -90);
-    const to = addDays(today, 180);
-    const [todos, events, habits, feeds, planner] = await Promise.all(['todos', 'events', 'habits', 'feeds', 'planner'].map((p) => api('GET', p)));
-    // The server writes to Google in your time zone.
-    const here = zone(planner.zone);
-    if (planner.zone !== here) await api('PUT', 'planner', Object.assign(planner, { zone: here }));
-    keep(here);
-    // Google takes seconds to answer: show the rest, with what it said last.
-    const before = cache.calendar ?? { google: [], connected: false };
-    cache.calendar = { ...before, todos, events, habits, planner, feeds };
+    await own.load();
     problem = '';
+    // Google takes seconds to answer: the rest shows first, with what it said last.
     try {
-      const google = await api('GET', `google/events?from=${from}&to=${to}`);
-      cache.calendar = { ...cache.calendar, google: google.events, connected: google.connected };
+      await google.load();
     } catch (error) {
       problem = error.message;
     }
     const all = await Promise.all(
-      feeds.map(async (feed) => {
+      data.feeds.map(async (feed) => {
         try {
           const text = await (await request('GET', `feeds/${feed.id}/ics`)).text();
-          return parse(text, from, to).map((e) => ({ ...e, feed: feed.name }));
+          return parse(text, ...reach()).map((e) => ({ ...e, feed: feed.name }));
         } catch (error) {
           problem = `${feed.name}: ${error.message}`;
           return [];
@@ -88,14 +132,27 @@
   const fixed = (kind) => kind === 'feed' || kind === 'school';
 
   // Tasks with a time are copied to Google, at once rather than in a minute.
-  async function saved() {
-    await load();
+  async function change(work) {
+    try {
+      await own.change(work);
+    } finally {
+      await own.load();
+    }
     if (data.connected) api('POST', 'google/sync').catch((e) => (problem = e.message));
+  }
+
+  async function changeGoogle(work) {
+    let known;
+    try {
+      known = await google.change(() => inTurn(work));
+    } finally {
+      if (known !== true) await google.load();
+    }
   }
 
   const events = $derived([
     ...data.events.map((e) => ({ ...e, kind: 'event' })),
-    ...data.google.map((e) => ({ ...e, kind: 'google' })),
+    ...data.google.map((e) => ({ ...e, kind: 'google', root: root(e.id) })),
     ...followed.map((e) => ({ ...e, kind: 'feed' })),
     ...lessons.map((e) => ({ ...e, kind: 'school', feed: e.teacher || 'school' })),
   ]);
@@ -114,7 +171,7 @@
   const timed = $derived([
     ...events
       .filter((e) => e.day === day && e.start && !passing(e))
-      .map((e, i) => ({ ...e, key: `${e.kind}${e.id ?? i}`, from: minute(e.start), to: minute(e.end) })),
+      .map((e, i) => ({ ...e, key: `${e.kind}${e.root ?? e.id ?? i}`, from: minute(e.start), to: minute(e.end) })),
     ...data.todos
       .filter((t) => t.due === day && t.start)
       .map((t) => ({ ...t, kind: 'task', key: `task${t.id}`, from: minute(t.start), to: minute(t.start) + (t.minutes || LENGTH) })),
@@ -317,30 +374,6 @@
     return () => window.removeEventListener('touchmove', hold);
   });
 
-  // Google renames an event that moves: changes go one at a time and follow it.
-  const renamed = new Map();
-  const latest = (id) => {
-    while (renamed.has(id)) id = renamed.get(id);
-    return id;
-  };
-  let writing = Promise.resolve();
-  function inTurn(work) {
-    writing = writing.catch(() => {}).then(work);
-    return writing;
-  }
-
-  const moveGoogle = (first, body) =>
-    inTurn(async () => {
-      const old = latest(first);
-      const { id } = await api('PATCH', `google/events/${old}`, body);
-      if (id === old) return;
-      // Moved back to where it was once, it has its old name again.
-      renamed.delete(id);
-      renamed.set(old, id);
-      const kept = cache.calendar.google.find((e) => e.id === old);
-      if (kept) kept.id = id;
-    });
-
   // Shows a change at once, so nothing jumps back while it is being saved.
   function show(item, { title, date, start, length }, end) {
     const id = item.kind === 'google' ? latest(item.id) : item.id;
@@ -361,14 +394,10 @@
     const { title, date, start, length } = values;
     const end = start ? clock(Math.min(minute(start) + (+length || 60), 23 * 60 + 59)) : '';
     show(item, values, end);
-    try {
-      if (item.kind === 'task') await api('PATCH', `todos/${item.id}`, { title, due: date, start, minutes: +length });
-      else if (item.kind === 'event') await api('PATCH', `events/${item.id}`, { title, day: date, start, end });
-      else if (item.kind === 'google') await moveGoogle(item.id, { title, day: date, start, end });
-      else if (item.kind === 'habit') await api('PUT', `habits/${item.id}/slots/${date}`, { start, minutes: +length });
-    } finally {
-      await saved();
-    }
+    if (item.kind === 'task') await change(() => api('PATCH', `todos/${item.id}`, { title, due: date, start, minutes: +length }));
+    else if (item.kind === 'event') await change(() => api('PATCH', `events/${item.id}`, { title, day: date, start, end }));
+    else if (item.kind === 'google') await changeGoogle(() => moveGoogle(item.id, { title, day: date, start, end }));
+    else if (item.kind === 'habit') await change(() => api('PUT', `habits/${item.id}/slots/${date}`, { start, minutes: +length }));
   }
 
   async function save(event) {
@@ -380,11 +409,10 @@
 
   async function remove(item) {
     editing = null;
-    if (item.kind === 'habit') await api('PUT', `habits/${item.id}/slots/${day}`, { start: '', minutes: 0 });
-    else if (item.kind === 'task') await api('DELETE', `todos/${item.id}`);
-    else if (item.kind === 'event') await api('DELETE', `events/${item.id}`);
-    else if (item.kind === 'google') await inTurn(() => api('DELETE', `google/events/${latest(item.id)}`));
-    await saved();
+    if (item.kind === 'habit') await change(() => api('PUT', `habits/${item.id}/slots/${day}`, { start: '', minutes: 0 }));
+    else if (item.kind === 'task') await change(() => api('DELETE', `todos/${item.id}`));
+    else if (item.kind === 'event') await change(() => api('DELETE', `events/${item.id}`));
+    else if (item.kind === 'google') await changeGoogle(() => api('DELETE', `google/events/${latest(item.id)}`));
   }
 
   // A task given a time or a length is work to do; "at noon" alone is an event.
@@ -396,28 +424,29 @@
     event.preventDefault();
     const { title, day: date, start, minutes, priority, list, repeat } = reading;
     if (!title) return;
-    if (asEvent) {
-      const end = start ? clock(Math.min(minute(start) + (minutes || 60), 23 * 60 + 59)) : '';
-      await api('POST', data.connected ? 'google/events' : 'events', { title, day: date, start, end });
-    } else await api('POST', 'todos', { title, due: date, start, minutes, priority, list, repeat });
-    said = `Added ${asEvent ? 'event' : 'task'}: ${title}, ${format(date, { weekday: 'short', day: 'numeric', month: 'short' })} ${start}`;
-    typed = '';
-    await saved();
+    const post = async (to, body) => {
+      await api('POST', to, body);
+      said = `Added ${asEvent ? 'event' : 'task'}: ${title}, ${format(date, { weekday: 'short', day: 'numeric', month: 'short' })} ${start}`;
+      typed = '';
+    };
+    const end = start ? clock(Math.min(minute(start) + (minutes || 60), 23 * 60 + 59)) : '';
+    if (!asEvent) await change(() => post('todos', { title, due: date, start, minutes, priority, list, repeat }));
+    else if (data.connected) await changeGoogle(() => post('google/events', { title, day: date, start, end }));
+    else await change(() => post('events', { title, day: date, start, end }));
   }
 
   async function mark(habit, value) {
-    await api('PUT', `habits/${habit.id}/days/${day}`, { value });
-    await load();
+    await change(() => api('PUT', `habits/${habit.id}/days/${day}`, { value }));
   }
 
   async function tick(todo) {
-    await api('PATCH', `todos/${todo.id}`, { done: !todo.done });
-    await load();
+    await change(() => api('PATCH', `todos/${todo.id}`, { done: !todo.done }));
   }
 
   async function rollOver() {
-    for (const t of overdue) await api('PATCH', `todos/${t.id}`, { due: today, start: '' });
-    await saved();
+    await change(async () => {
+      for (const t of overdue) await api('PATCH', `todos/${t.id}`, { due: today, start: '' });
+    });
   }
 
   function step(n) {
