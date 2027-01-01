@@ -1,0 +1,5 @@
+# Two quick taps on the dark screen wake the tablet. The touch chip listens for
+# them by itself while everything else sleeps; Lenovo's own system turns it on
+# with the same switches. This Android's own rules let only this label write them.
+on property:sys.boot_completed=1
+    exec_background u:r:phhsu_daemon:s0 root -- /system/bin/sh /system/etc/trove-touch.sh

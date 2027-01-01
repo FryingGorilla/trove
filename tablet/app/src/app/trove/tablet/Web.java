@@ -29,6 +29,9 @@ import android.webkit.WebViewRenderProcess;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 /** Trove's page, kept ready for as long as the tablet is on. */
@@ -266,6 +269,11 @@ final class Web extends FrameLayout {
         told.fetched();
     }
 
+    /** What a page asks for, and what the app needs for it. */
+    private static final Map<String, String> NEEDED = Map.of(
+            PermissionRequest.RESOURCE_AUDIO_CAPTURE, Manifest.permission.RECORD_AUDIO,
+            PermissionRequest.RESOURCE_VIDEO_CAPTURE, Manifest.permission.CAMERA);
+
     private final class Chrome extends WebChromeClient {
         private CustomViewCallback leave;
 
@@ -311,16 +319,13 @@ final class Web extends FrameLayout {
         @Override
         public void onPermissionRequest(PermissionRequest request) {
             main.post(() -> {
-                boolean microphone = false;
+                List<String> granted = new ArrayList<>();
                 for (String wanted : request.getResources()) {
-                    microphone |= PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(wanted);
+                    String needed = NEEDED.get(wanted);
+                    if (needed != null && activity.checkSelfPermission(needed) == PackageManager.PERMISSION_GRANTED) granted.add(wanted);
                 }
-                if (microphone && ours(request.getOrigin())
-                        && activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                    request.grant(new String[] {PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-                } else {
-                    request.deny();
-                }
+                if (granted.isEmpty() || !ours(request.getOrigin())) request.deny();
+                else request.grant(granted.toArray(new String[0]));
             });
         }
 

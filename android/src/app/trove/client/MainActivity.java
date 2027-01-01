@@ -32,15 +32,17 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 /** The web interface, plus what only an app can do. */
 public class MainActivity extends Activity {
     private static final int PICK_FILES = 1;
-    private static final int MICROPHONE = 2;
+    private static final int DEVICES = 2;
 
     private WebView web;
     private ValueCallback<Uri[]> picking;
-    private PermissionRequest listening;
+    private PermissionRequest asking;
     private boolean signingIn;
 
     @Override
@@ -100,6 +102,8 @@ public class MainActivity extends Activity {
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
+        // The camera shows its picture by itself.
+        settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setAllowFileAccess(false);
         settings.setUserAgentString(settings.getUserAgentString() + " TroveAndroid");
         web.setBackgroundColor(getColor(R.color.page));
@@ -245,31 +249,46 @@ public class MainActivity extends Activity {
         @Override
         public void onPermissionRequest(PermissionRequest request) {
             runOnUiThread(() -> {
-                boolean microphone = false;
+                List<String> missing = new ArrayList<>();
                 for (String wanted : request.getResources()) {
-                    microphone |= PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(wanted);
+                    if (needed(wanted) != null && !has(needed(wanted))) missing.add(needed(wanted));
                 }
-                if (!microphone || !ours(request.getOrigin())) {
-                    request.deny();
-                } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                    request.grant(new String[] {PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                if (missing.isEmpty() || !ours(request.getOrigin())) {
+                    answer(request);
                 } else {
-                    listening = request;
-                    requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MICROPHONE);
+                    asking = request;
+                    requestPermissions(missing.toArray(new String[0]), DEVICES);
                 }
             });
         }
     }
 
+    /** What the app needs to give a page this. */
+    private static String needed(String wanted) {
+        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(wanted)) return Manifest.permission.RECORD_AUDIO;
+        if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(wanted)) return Manifest.permission.CAMERA;
+        return null;
+    }
+
+    private boolean has(String permission) {
+        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Passes on to Trove's own page what the app itself was given. */
+    private void answer(PermissionRequest request) {
+        List<String> granted = new ArrayList<>();
+        for (String wanted : request.getResources()) {
+            if (ours(request.getOrigin()) && needed(wanted) != null && has(needed(wanted))) granted.add(wanted);
+        }
+        if (granted.isEmpty()) request.deny();
+        else request.grant(granted.toArray(new String[0]));
+    }
+
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] granted) {
-        if (request != MICROPHONE || listening == null) return;
-        if (granted.length > 0 && granted[0] == PackageManager.PERMISSION_GRANTED) {
-            listening.grant(new String[] {PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-        } else {
-            listening.deny();
-        }
-        listening = null;
+        if (request != DEVICES || asking == null) return;
+        answer(asking);
+        asking = null;
     }
 
     @Override

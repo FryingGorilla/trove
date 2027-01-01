@@ -53,6 +53,7 @@ public final class Home extends Activity implements Web.Told, Rest.Told, Panel.A
     private Network gate; // a Wi-Fi that wants a sign-in of its own first
     private final long started = SystemClock.elapsedRealtime();
     private long darkened;
+    private boolean timedOut; // dark by itself, not by the button
     private TextView volume;
 
     @Override
@@ -301,6 +302,7 @@ public final class Home extends Activity implements Web.Told, Rest.Told, Panel.A
     @Override
     public void dark() {
         darkened = SystemClock.elapsedRealtime();
+        timedOut = Tablet.timedOut(this);
         lock.awake(false);
         if (panel != null) panel.gone();
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(whole.getWindowToken(), 0);
@@ -319,7 +321,7 @@ public final class Home extends Activity implements Web.Told, Rest.Told, Panel.A
     public void light() {
         strip.tick();
         // Gone dark under your hands a moment ago: no pattern for that.
-        if (lock.getTag() != null && SystemClock.elapsedRealtime() - darkened < 3000) {
+        if (lock.getTag() != null && SystemClock.elapsedRealtime() - darkened < (timedOut ? 20_000 : 3000)) {
             lock.setVisibility(View.GONE);
             Tablet.only(this, false);
         }

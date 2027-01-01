@@ -17,12 +17,15 @@
     let gone = false;
     const stop = () => stream?.getTracks().forEach((track) => track.stop());
     ready = false;
+    problem = '';
+    const late = setTimeout(() => ready || problem || (problem = refused({}, 'camera')), 10_000);
     const wanted = { facingMode: side, width: { ideal: 1920 }, height: { ideal: 1440 } };
     (async () => {
       try {
         stream = await navigator.mediaDevices.getUserMedia({ video: wanted });
         if (gone) return stop();
         video.srcObject = stream;
+        video.play().catch(() => {});
         const found = await navigator.mediaDevices.enumerateDevices();
         several = found.filter((d) => d.kind === 'videoinput').length > 1;
       } catch (error) {
@@ -31,6 +34,7 @@
     })();
     return () => {
       gone = true;
+      clearTimeout(late);
       stop();
     };
   });
@@ -53,7 +57,7 @@
 
 <div class="modal camera" role="dialog" aria-label="Take a photo">
   <!-- svelte-ignore a11y_media_has_caption -->
-  <video bind:this={video} class={{ mirrored: side === 'user' }} autoplay playsinline muted onloadeddata={() => (ready = true)}></video>
+  <video bind:this={video} class={{ ready, mirrored: side === 'user' }} autoplay playsinline muted onloadeddata={() => { ready = true; problem = ''; }}></video>
   {#if problem}<p class="error" role="alert">{problem}</p>{/if}
   <div class="controls">
     <button type="button" class="round" onclick={onclose} aria-label="Close"><X size={22} /></button>
@@ -76,6 +80,10 @@
     width: 100%;
     min-height: 0;
     object-fit: contain;
+    visibility: hidden;
+  }
+  .ready {
+    visibility: visible;
   }
   /* You see yourself as in a mirror; the photo is the right way round. */
   .mirrored {

@@ -8,6 +8,8 @@ screen and the few settings a tablet needs.
 - **Dark is asleep.** Trove's page stops when the screen goes dark, and two
   minutes later Wi-Fi goes off too. It catches up when you turn it on. Nothing
   rings.
+- **Two taps wake it.** The touch chip listens for them by itself. If the screen
+  went dark on its own within the last 20 seconds, no pattern is asked.
 - **Anywhere with Wi-Fi.** Tailscale is built into the app (`net/`, the same
   code as Tailscale's own). The tablet is let into your tailnet once and finds
   Trove by itself.

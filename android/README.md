@@ -2,7 +2,7 @@
 
 A small app (about 70 KB, no libraries) around your Trove server:
 
-- the whole web interface, with file uploads, downloads and voice notes;
+- the whole web interface, with file uploads, downloads, microphone and camera;
 - five widgets: **Today** (lessons, events and timed tasks), **Tasks** (tick them
   off, add more), **Habits** (one tap each), **Glance** (weather, what is next,
   what waits) and a **Quick add** button;
@@ -23,7 +23,7 @@ Copy the APK to the phone and open it, or `adb install -r android/build/trove.ap
 Then: enter the server's address, sign in, and in **Settings → General → This
 phone** add widgets and pick the apps for the inbox. Tailscale must be on.
 
-The signing key is made on the first build at `~/.config/trove/android.keystore`.
+The signing key is made on the first build at `~/.local/share/trove/android.keystore`.
 Keep a copy: an update only installs over an app signed with the same key.
 
 ## Trying it in an emulator

@@ -38,6 +38,15 @@ final class Tablet {
         power(c, "goToSleep", new Class<?>[] {long.class}, SystemClock.uptimeMillis());
     }
 
+    /** Whether the screen went dark because nobody touched it. */
+    static boolean timedOut(Context c) {
+        try {
+            return (int) PowerManager.class.getMethod("getLastSleepReason").invoke(c.getSystemService(PowerManager.class)) == 2;
+        } catch (ReflectiveOperationException e) {
+            return false;
+        }
+    }
+
     static void off(Context c) {
         power(c, "shutdown", new Class<?>[] {boolean.class, String.class, boolean.class}, false, null, false);
     }

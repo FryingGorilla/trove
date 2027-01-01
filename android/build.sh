@@ -22,8 +22,9 @@ javac -source 17 -target 17 -Xlint:-options -classpath "$jar" -d "$out/classes" 
 "$tools/zipalign" -f 4 "$out/unaligned.apk" "$out/aligned.apk"
 
 # Updates install only over an app signed with the same key, so it is kept
-# outside the project. Keep a copy of it.
-key=${TROVE_KEYSTORE:-$HOME/.config/trove/android.keystore}
+# outside the project. Keep a copy of it. Not under ~/.config: where a system
+# starts afresh at each boot, that is often not kept.
+key=${TROVE_KEYSTORE:-${XDG_DATA_HOME:-$HOME/.local/share}/trove/android.keystore}
 pass=${TROVE_KEYPASS:-android}
 if [ ! -f "$key" ]; then
   mkdir -p "$(dirname "$key")"
