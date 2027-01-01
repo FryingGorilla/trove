@@ -55,6 +55,7 @@ in_fastboot() {
 }
 in_bootloader() { in_fastboot && [ "$(var is-userspace)" != yes ] && [ -n "$(var current-slot)" ]; }
 in_flasher() { in_fastboot && [ "$(var is-userspace)" = yes ]; }
+in_slot() { in_flasher && [ "$(var current-slot)" = "$slot" ]; }
 
 # wait_for SECONDS WHAT COMMAND...
 wait_for() {
@@ -81,9 +82,12 @@ charged() {
   [ "${level:-0}" -ge 15 ] || die "The battery is at ${level:-?} %: let it charge to 15 % first."
 }
 
-# From wherever it is into the bootloader, and which slot is in use.
+# From wherever it is into the bootloader. The system there is in one of two
+# slots; which one is kept in a file, because the tablet may forget it (below).
 to_bootloader() {
+  slot=''
   if [ "$state" = android ]; then
+    slot=$(android getprop ro.boot.slot_suffix)
     timeout 20 adb -s "$serial" reboot bootloader </dev/null || die "The tablet did not restart."
   elif [ "$state" = flasher ]; then
     fb reboot bootloader || die "The tablet did not restart."
@@ -91,9 +95,10 @@ to_bootloader() {
   wait_for 90 "Reaching the bootloader" in_bootloader
   echo "+ getvar all" >>"$log"
   timeout 30 fastboot "${who[@]}" getvar all >>"$log" 2>&1 </dev/null || true
-  slot=$(var current-slot)
+  [ -n "$slot" ] || slot=$(cat "$out/slot" 2>/dev/null || var current-slot)
   slot=${slot#_}
   case "$slot" in a | b) ;; *) die "The tablet does not say which slot it uses ($slot)." ;; esac
+  echo "$slot" >"$out/slot"
 }
 
 find_tablet() {
@@ -103,9 +108,17 @@ find_tablet() {
   echo "   found, in: $state"
 }
 
+# Into the part that writes systems. On the way there this tablet's bootloader
+# forgets which slot is in use and starts the first one, where an old version is
+# listed. Once set again from there, the slot stays.
 to_flasher() {
   fb reboot fastboot || die "The tablet did not restart."
   wait_for 120 "Reaching the part that writes systems" in_flasher
+  if [ "$(var current-slot)" != "$slot" ]; then
+    fb set_active "$slot" || die "The tablet does not go back to slot $slot, see $log"
+    "${AGAIN:-./again.py}" "${who[@]:1}" >>"$log" 2>&1 || die "The tablet did not restart, see $log"
+    wait_for 120 "Reaching it in slot $slot" in_slot
+  fi
   local update
   update=$(var snapshot-update-status)
   case "$update" in

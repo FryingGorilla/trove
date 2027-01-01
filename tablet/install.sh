@@ -44,13 +44,21 @@ echo "   $(basename "$image") and $(basename "$given") are right"
 
 say "2. Finding the tablet"
 find_tablet
-may_unlock() { [ "$(android getprop sys.oem_unlock_allowed)" = 1 ]; }
+# The page with the switch opens once the tablet itself is unlocked.
+shown=''
+may_unlock() {
+  [ "$(android getprop sys.oem_unlock_allowed)" != 1 ] || return 0
+  if [ -z "$shown" ] && android dumpsys user | grep -q 'State: RUNNING_UNLOCKED'; then
+    android am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS >/dev/null
+    shown=yes
+  fi
+  return 1
+}
 if [ "$state" = android ]; then
   charged
   agree "$agreed"
   if [ "$(android getprop ro.boot.flash.locked)" != 0 ] && ! may_unlock; then
-    android am start -a android.settings.APPLICATION_DEVELOPMENT_SETTINGS >/dev/null
-    you "switch on \"OEM unlocking\" and confirm it with your pattern"
+    you "unlock it, switch on \"OEM unlocking\", give your pattern and tap Enable"
     wait_for "${SWITCH_LIMIT:-600}" "Switching on OEM unlocking" may_unlock
     echo "   it is on"
   fi
