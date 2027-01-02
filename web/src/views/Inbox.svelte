@@ -118,6 +118,14 @@
 
   async function accept(proposal) {
     const { kind, title, day, start, end } = proposal;
+    if (kind === 'lesson') {
+      await run('proposal', async () => {
+        await api('POST', 'school/lesson', proposal.correction);
+        await drop(proposal);
+        added = 'Lesson changed. You can undo it in School or Calendar.';
+      });
+      return;
+    }
     if (kind === 'event') await api('POST', cache.calendar?.connected ? 'google/events' : 'events', { title, day, start, end });
     else {
       const minutes = start && end ? (+end.slice(0, 2) - +start.slice(0, 2)) * 60 + +end.slice(3) - +start.slice(3) : 0;
@@ -168,8 +176,8 @@
 
 {#snippet offer(p)}
   <div class="offer">
-    <button class="small" onclick={() => accept(p)} disabled={busy === 'proposal'} title={p.kind === 'event' ? 'Add to your calendar' : 'Add to your tasks'}>
-      {#if p.kind === 'event'}<CalendarPlus size={15} />{:else}<ListPlus size={15} />{/if}<span class="clip">{p.title}</span>{#if date(p)}<span class="muted">{p.kind === 'task' ? 'by ' : ''}{date(p)}</span>{/if}
+    <button class="small" onclick={() => accept(p)} disabled={busy === 'proposal'} title={p.kind === 'lesson' ? 'Change this lesson' : p.kind === 'event' ? 'Add to your calendar' : 'Add to your tasks'}>
+      {#if p.kind !== 'task'}<CalendarPlus size={15} />{:else}<ListPlus size={15} />{/if}<span class={{ clip: p.kind !== 'lesson' }}>{p.title}</span>{#if date(p)}<span class="muted">{p.kind === 'task' ? 'by ' : ''}{date(p)}</span>{/if}
     </button>
     <button class="small quiet" onclick={() => dismiss(p)} aria-label="Not in my plan: {p.title}" title="Not in my plan"><X size={15} /></button>
   </div>
@@ -363,6 +371,13 @@
   .offer > :first-child {
     min-width: 0;
     max-width: 100%;
+  }
+  .offer button[title="Change this lesson"] {
+    height: auto;
+    white-space: normal;
+    text-align: left;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
   }
   .offer .clip {
     width: auto;

@@ -49,8 +49,9 @@ pub const MODULE: Module = Module {
         "CREATE TABLE school_tasks (
             subject TEXT NOT NULL, due TEXT NOT NULL, text TEXT NOT NULL,
             todo INTEGER NOT NULL, PRIMARY KEY (subject, due, text))",
+        "CREATE TABLE school_edits (id TEXT PRIMARY KEY, day TEXT NOT NULL, change TEXT NOT NULL)",
     ],
-    tables: &["school_choices", "school_tasks"],
+    tables: &["school_choices", "school_tasks", "school_edits"],
     routes,
 };
 
@@ -1411,6 +1412,80 @@ pub async fn run(db: Db) {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Edit {
+    pub lesson: Lesson,
+    pub cancelled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Correction {
+    pub day: String,
+    pub id: String,
+    // Empty restores the current school version, including any later changes.
+    pub change: Option<Edit>,
+}
+
+fn edits(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Result<BTreeMap<String, Edit>> {
+    let mut q = conn.prepare("SELECT id,change FROM school_edits WHERE day BETWEEN ?1 AND ?2")?;
+    let rows = q.query_map((from.to_string(), to.to_string()), |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut found = BTreeMap::new();
+    for row in rows {
+        let (id, json) = row?;
+        if let Ok(edit) = serde_json::from_str(&json) {
+            found.insert(id, edit);
+        }
+    }
+    Ok(found)
+}
+
+impl Edit {
+    pub fn valid(&self) -> bool {
+        let l = &self.lesson;
+        !l.name.trim().is_empty()
+            && [&l.name, &l.teacher, &l.room]
+                .iter()
+                .all(|s| s.chars().count() <= 300)
+            && !l.start.is_empty()
+            && crate::todos::time(&l.start)
+            && crate::todos::time(&l.end)
+            && l.start < l.end
+    }
+}
+
+fn correct(conn: &Connection, c: Correction) -> Result<()> {
+    let date = day(&c.day).ok_or_else(|| Error::Bad("Choose a day".into()))?;
+    let original = school_days(conn, date, date)
+        .into_iter()
+        .flat_map(|(_, d)| d.lessons)
+        .find(|l| l.id == c.id)
+        .ok_or_else(|| Error::Bad("This lesson has changed. Refresh first.".into()))?;
+    if let Some(change) = c.change {
+        if !change.valid()
+            || change.lesson.weekday != original.lesson.weekday
+            || change.lesson.period != original.lesson.period
+        {
+            return Err(Error::Bad(
+                "Check the lesson and its start and end times".into(),
+            ));
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO school_edits VALUES (?1,?2,?3)",
+            (&c.id, &c.day, json!(change).to_string()),
+        )?;
+    } else {
+        conn.execute("DELETE FROM school_edits WHERE id=?1", [c.id])?;
+    }
+    Ok(())
+}
+
+async fn revise(State(db): State<Db>, Json(c): Json<Correction>) -> Result<StatusCode> {
+    correct(&db.lock(), c)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// The lessons that take place from `from` to `to`, both included.
 pub fn days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, Lesson)> {
     let all = school_days(conn, from, to).into_iter();
@@ -1430,6 +1505,7 @@ pub fn school_days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(Na
     }
     let (sheets, _): (Vec<changes::Sheet>, _) = cached(conn, "changes");
     let (tests, _): (Vec<Off>, _) = cached(conn, "assessments");
+    let edits = edits(conn, from, to).unwrap_or_default();
     let mut out = Vec::new();
     let mut date = from;
     while date <= to && out.len() < 400 {
@@ -1439,7 +1515,20 @@ pub fn school_days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(Na
             let weekday = date.weekday().num_days_from_monday() as u8;
             let usual = table.lessons.iter().filter(|l| l.weekday == weekday);
             let usual: Vec<Lesson> = usual.cloned().collect();
-            let day = changes::apply(date, &settings.class, &usual, &settings.hidden, &sheets);
+            let mut day = changes::apply(date, &settings.class, &usual, &settings.hidden, &sheets);
+            for item in &mut day.lessons {
+                // A room or time change in a later sheet must not move this edit to another group.
+                let old = item.was.as_ref().unwrap_or(&item.lesson);
+                item.id = format!("{}-{date}-{}-{}", settings.class, old.period, old.key());
+                if let Some(change) = edits.get(&item.id) {
+                    item.was.get_or_insert_with(|| item.lesson.clone());
+                    item.lesson = change.lesson.clone();
+                    item.cancelled = change.cancelled;
+                    item.manual = true;
+                }
+            }
+            day.lessons
+                .sort_by(|a, b| a.lesson.start.cmp(&b.lesson.start));
             out.push((date, day));
         }
         let Some(next) = date.succ_opt() else { break };
@@ -1870,7 +1959,7 @@ async fn events(State(db): State<Db>, Query(range): Query<Range>) -> Result<Json
     for (date, day) in lessons {
         found.extend(day.lessons.iter().map(|c| {
             let l = &c.lesson;
-            json!({ "id": format!("{date}-{}-{}", l.period, l.key()), "title": l.title(),
+            json!({ "id": c.id, "lesson": l, "manual":c.manual, "title": l.title(),
                 "day": date.to_string(), "start": l.start, "end": l.end, "teacher": l.teacher,
                 "was": c.was.as_ref().map(|w| format!("{}–{} {}", w.start, w.end, w.title())),
                 "cancelled": c.cancelled, "note": c.note })
@@ -1943,6 +2032,7 @@ fn routes() -> Router<Db> {
         .route("/api/school/refresh", post(now))
         .route("/api/school/events", get(events))
         .route("/api/school/choose", post(choose))
+        .route("/api/school/lesson", post(revise))
         .route(addon::DOOR, get(needed).put(sign_in))
 }
 
@@ -2203,6 +2293,60 @@ mod tests {
             ..second
         };
         assert!(next.after(first, 1000).news(&[]).is_empty());
+    }
+
+    #[test]
+    fn correct_one_lesson_then_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let date = day("2030-03-04").unwrap();
+        let l = Lesson {
+            weekday: 0,
+            period: 2,
+            name: "Poetry".into(),
+            start: "09:00".into(),
+            end: "10:00".into(),
+            ..Default::default()
+        };
+        keep(
+            &db,
+            "timetable",
+            &Timetable {
+                class: "10a".into(),
+                lessons: vec![l.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let conn = db.lock();
+        crate::prefs::write(&conn, "school", &json!({"class":"10a"})).unwrap();
+        let get = || school_days(&conn, date, date).remove(0).1.lessons.remove(0);
+        let mut change = Edit {
+            lesson: l.clone(),
+            cancelled: true,
+        };
+        let edit = |change| {
+            correct(
+                &conn,
+                Correction {
+                    day: date.to_string(),
+                    id: get().id,
+                    change,
+                },
+            )
+        };
+        edit(Some(change.clone())).unwrap();
+        assert!(get().cancelled && days(&conn, date, date).is_empty());
+        assert_eq!(days(&conn, date, date + Days::new(7)).len(), 1);
+        change.cancelled = false;
+        change.lesson.room = "Hall".into();
+        edit(Some(change.clone())).unwrap();
+        assert!(get().manual && get().lesson.room == "Hall");
+        change.lesson.end = "08:30".into();
+        assert!(edit(Some(change)).is_err());
+        edit(None).unwrap();
+        assert!(!get().manual);
+        assert_eq!(get().lesson, l);
     }
 
     #[test]

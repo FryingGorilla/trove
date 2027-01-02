@@ -56,6 +56,8 @@
 </script>
 
 <script>
+  import LessonEdit from './LessonEdit.svelte';
+  let revising = $state(null);
   import { CalendarCheck, ChevronLeft, ChevronRight, Flame, Plus, Sparkles, Trash2, X } from '@lucide/svelte';
   import { plan } from '../lib/chat.svelte.js';
   import { events as parse } from '../lib/ics.js';
@@ -631,7 +633,9 @@
   <div class="carried" style:left="{drag.px}px" style:top="{drag.py}px">{drag.block.title}</div>
 {/if}
 
-{#if editing}
+{#if revising}
+  <LessonEdit item={revising} day={revising.day} reload={loadSchool} close={() => (revising = null)} />
+{:else if editing}
   <div class="modal" role="presentation" onclick={(e) => e.target === e.currentTarget && (editing = null)}>
     <form class="card sheet" onsubmit={save}>
       {#if fixed(editing.kind)}
@@ -641,6 +645,7 @@
         {#if editing.note}<p class="muted">{editing.note}</p>{/if}
         {#if editing.maybe}<p class="muted">It may not be yours, so it is not counted as busy.</p>{/if}
         <div class="row">
+          {#if editing.lesson}<button type="button" class="primary" onclick={() => { revising = editing; editing = null; }}>Change this day</button>{/if}
           {#if editing.maybe}<button type="button" class="primary" onclick={() => choose(editing, true)}>It is mine</button>{/if}
           {#if editing.source}<button type="button" onclick={() => choose(editing, false)}>Not for me</button>{/if}
           <button type="button" onclick={() => (editing = null)}>Close</button>

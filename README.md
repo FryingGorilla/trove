@@ -301,6 +301,12 @@ lessons stay visible in the calendar and leave the time free. Assessment weeks
 and days off leave out ordinary lessons. Under Notifications you can turn off
 alerts about timetable changes.
 
+For a change you hear about elsewhere, open the dated lesson in School or
+Calendar and choose **Change this day**. Save the new details or cancel the
+lesson. **Undo my changes** brings back the school's current version. When the
+inbox model finds a specific change for an upcoming lesson, you can accept
+it there with one tap.
+
 An add-on for LibreWolf keeps Trove signed in: School > Stuudium > "Add it to this
 browser". When Trove has no sign-in that works, the add-on hands over that
 browser's. If that has run out too, it visits Stuudium for a new one, which works

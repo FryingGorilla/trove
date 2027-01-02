@@ -77,7 +77,11 @@ fn restore(conn: &mut Connection, tables: &[&str], dump: &Dump) -> Result<()> {
     if dump.version != VERSION {
         return Err(bad(format!("unsupported export version {}", dump.version)));
     }
-    if let Some(missing) = tables.iter().find(|t| !dump.tables.contains_key(**t)) {
+    // Older exports predate one-day lesson edits.
+    if let Some(missing) = tables
+        .iter()
+        .find(|t| **t != "school_edits" && !dump.tables.contains_key(**t))
+    {
         return Err(bad(format!("not a full export: {missing} is missing")));
     }
     let tx = conn.transaction()?;
@@ -90,7 +94,7 @@ fn restore(conn: &mut Connection, tables: &[&str], dump: &Dump) -> Result<()> {
             .column_names()
             .map(|c| c.to_string())
             .collect();
-        for record in &dump.tables[*table] {
+        for record in dump.tables.get(*table).into_iter().flatten() {
             let mut columns = Vec::new();
             let mut values = Vec::new();
             for (column, value) in record {

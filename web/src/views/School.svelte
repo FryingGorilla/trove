@@ -1,4 +1,6 @@
 <script>
+  import LessonEdit from './LessonEdit.svelte';
+  let revising = $state(null);
   import { CalendarOff, Check, ExternalLink, Eye, EyeOff, KeyRound, ListPlus, Puzzle, RefreshCw, Sparkles, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
@@ -184,6 +186,9 @@
   const short = (d) => format(d, { day: 'numeric', month: 'short' });
 </script>
 
+{#if revising}
+  <LessonEdit {...revising} reload={load} close={() => (revising = null)} />
+{/if}
 <div class="row top-row">
   <label class="field class">Class
     <select value={settings?.class ?? ''} onchange={chooseClass}>
@@ -247,7 +252,11 @@
                       {#if item.cancelled}<span class="was">Cancelled</span>{:else if before(item)}<span class="was">was {before(item)}</span>{/if}
                     </button>
                     {#if item.note}<p class="said">{item.note}</p>{/if}
-                    {#if editing === lesson}<button class="small" onclick={() => hide(item.was ?? lesson)}><EyeOff size={14} />Not my group</button>{/if}
+                    {#if item.manual}<span class="was">Changed by you</span>{/if}
+                    {#if editing === lesson}
+                      {#if dates[d]}<button class="small" onclick={() => (revising = { item, day: dates[d] })}>Change this day</button>{/if}
+                      <button class="small" onclick={() => hide(item.was ?? lesson)}><EyeOff size={14} />Not my group</button>
+                    {/if}
                   {/each}
                 </div>
               </li>

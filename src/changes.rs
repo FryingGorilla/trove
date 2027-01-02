@@ -21,6 +21,10 @@ pub struct Changed {
     pub was: Option<Lesson>,
     pub cancelled: bool,
     pub note: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -553,6 +557,8 @@ impl Changed {
             was: None,
             cancelled: false,
             note: String::new(),
+            id: String::new(),
+            manual: false,
         }
     }
 
