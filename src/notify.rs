@@ -41,6 +41,8 @@ pub struct Settings {
     pub habits: bool,
     /// Replies in chat that were ready while you were elsewhere.
     pub chats: bool,
+    /// Lessons that differ from the timetable.
+    pub lessons: bool,
     /// Minutes of warning before a task or an event.
     pub lead: u32,
     /// When to sum up the day, or empty for never.
@@ -60,6 +62,7 @@ impl Default for Settings {
             events: true,
             habits: true,
             chats: true,
+            lessons: true,
             lead: 10,
             morning: String::new(),
             evening: String::new(),
@@ -243,6 +246,45 @@ fn chats(conn: &Connection, now: NaiveDateTime) -> Result<Vec<Due>> {
     Ok(if s.chats { due } else { Vec::new() })
 }
 
+/// Lessons that will not be as usual. What was sent is remembered for three days,
+/// so this looks no further ahead.
+fn lessons(conn: &Connection, now: NaiveDateTime) -> Result<Vec<Due>> {
+    let s = settings(conn)?;
+    if !s.lessons {
+        return Ok(Vec::new());
+    }
+    let today = now.date();
+    let named = |body: String| if s.titles { body } else { String::new() };
+    let mut due = Vec::new();
+    for (day, said) in crate::school::changed_days(conn, today, today + TimeDelta::days(3)) {
+        let said = said.join(". ");
+        let when = match (day - today).num_days() {
+            0 => "today".into(),
+            1 => "tomorrow".into(),
+            _ => day.format("on %A").to_string(),
+        };
+        due.push(Due {
+            key: format!("lessons {day} {said}"),
+            at: now,
+            title: format!("Lessons are different {when}"),
+            body: named(said.chars().take(300).collect()),
+            url: "/#school".into(),
+        });
+    }
+    if let Some((at, count)) = crate::school::new_timetable(conn)
+        && chrono::Utc::now().timestamp() - at < 2 * 86_400
+    {
+        due.push(Due {
+            key: format!("timetable {at}"),
+            at: now,
+            title: "The timetable has changed".into(),
+            body: named(format!("{count} of your lessons are different")),
+            url: "/#school".into(),
+        });
+    }
+    Ok(due)
+}
+
 /// Whether a moment is one to speak at: it has just come, and you are awake or
 /// do not mind.
 fn now_for(due: &Due, now: NaiveDateTime, awake: (&str, &str), quiet: bool) -> bool {
@@ -357,6 +399,7 @@ impl Notify {
         }
         google.retain(|day, _| *day >= now.date());
         due.extend(chats(&db.lock(), now).map_err(say)?);
+        due.extend(lessons(&db.lock(), now).map_err(say)?);
         for d in due {
             if !now_for(&d, now, (&plan.wake, &plan.sleep), quiet) {
                 continue;

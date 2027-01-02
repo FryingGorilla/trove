@@ -43,7 +43,7 @@
   const agenda = $derived.by(() => {
     const all = [
       ...others.map((e) => ({ ...e, from: e.start })),
-      ...lessons.map((e) => ({ ...e, kind: 'school', from: e.start })),
+      ...lessons.filter((e) => !e.cancelled).map((e) => ({ ...e, kind: 'school', from: e.start })),
       ...todos.filter((t) => !t.done && t.due && t.start).map((t) => ({ ...t, kind: 'task', day: t.due, from: t.start })),
     ];
     const at = clock(now());

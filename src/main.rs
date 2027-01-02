@@ -11,6 +11,7 @@ mod backup;
 mod bridges;
 mod brief;
 mod calendar;
+mod changes;
 mod error;
 mod files;
 mod google;

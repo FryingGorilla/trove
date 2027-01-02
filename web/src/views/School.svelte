@@ -2,7 +2,7 @@
   import { CalendarOff, Check, ExternalLink, Eye, EyeOff, KeyRound, ListPlus, Puzzle, RefreshCw, Sparkles, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
-  import { format } from '../lib/dates.js';
+  import { addDays, format } from '../lib/dates.js';
   import { since } from '../lib/ago.js';
   import * as prefs from '../lib/prefs.js';
   import ModelPicker from './ModelPicker.svelte';
@@ -22,6 +22,9 @@
   const weekday = $derived((new Date(`${today}T12:00`).getDay() + 6) % 7);
   let shownDay = $state(null);
   const day = $derived(shownDay ?? (weekday < 5 ? weekday : 0));
+  // Which lessons: 0 and 1 are this week and the next, null the usual timetable.
+  let chosenWeek = $state();
+  const week = $derived(chosenWeek === undefined ? (weekday < 5 ? 0 : 1) : chosenWeek);
 
   const classes = ['10', '11', '12'].flatMap((n) => ['a', 'b', 'c', 'd', 'e'].map((c) => n + c));
   const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
@@ -65,17 +68,30 @@
 
   const key = (l) => `${l.name}|${l.teacher}`;
   const hidden = $derived(new Set(settings?.hidden ?? []));
+  const usual = $derived((table?.lessons ?? []).filter((l) => !hidden.has(key(l))).map((lesson) => ({ lesson })));
+  // Each day of the shown week as it will be.
+  const dates = $derived(days.map((_, d) => (week === null || !school?.monday ? '' : addDays(school.monday, week * 7 + d))));
+  const real = $derived(dates.map((date) => school?.weeks?.find((w) => w.day === date)));
   const lessons = $derived(
     days.map((_, d) => {
       const periods = new Map();
-      for (const l of table?.lessons ?? []) {
-        if (l.weekday !== d || hidden.has(key(l))) continue;
-        if (!periods.has(l.period)) periods.set(l.period, []);
-        periods.get(l.period).push(l);
+      const list = week === null ? usual.filter((l) => l.lesson.weekday === d) : (real[d]?.lessons ?? []);
+      for (const l of list) {
+        const { period } = l.lesson;
+        if (!periods.has(period)) periods.set(period, []);
+        periods.get(period).push(l);
       }
-      return [...periods.entries()].sort((a, b) => a[0] - b[0]);
+      return [...periods.entries()].sort((a, b) => a[1][0].lesson.start.localeCompare(b[1][0].lesson.start));
     }),
   );
+  const different = (d) => !!real[d] && (real[d].notes.length > 0 || real[d].lessons.some((l) => l.was || l.cancelled || l.note));
+  // What the timetable says instead of this lesson, as far as it differs.
+  function before({ lesson, was }) {
+    if (!was) return '';
+    const parts = [was.start === lesson.start && was.end === lesson.end ? '' : `${was.start}–${was.end}`];
+    for (const part of ['name', 'room', 'teacher']) if (was[part] !== lesson[part]) parts.push(was[part]);
+    return parts.filter(Boolean).join(' · ');
+  }
   const dated = $derived(school?.stuudium?.grades?.filter((g) => g.day) ?? []);
   // A whole course's grade has no day.
   const overall = $derived(school?.stuudium?.grades?.filter((g) => !g.day) ?? []);
@@ -191,32 +207,52 @@
 {#if table}
   <section class="card">
     <h2>Timetable <span>· {table.period}</span></h2>
+    {#if school.new_timetable}
+      <details class="news">
+        <summary>The school changed the timetable {since(school.new_timetable.at)}</summary>
+        <ul>
+          {#each school.new_timetable.lessons as l (`${l.weekday}-${l.period}`)}
+            <li>{days[l.weekday]}, lesson {l.period}: {l.now || 'nothing'} <span class="muted">was {l.was || 'nothing'}</span></li>
+          {/each}
+        </ul>
+      </details>
+    {/if}
+    <div class="segment wide" role="group" aria-label="Which week">
+      {#each [[0, 'This week'], [1, 'Next week'], [null, 'Usual']] as [which, name] (name)}
+        <button aria-pressed={week === which} onclick={() => (chosenWeek = which)}>{name}</button>
+      {/each}
+    </div>
     <div class="segment wide days" role="group" aria-label="Day">
       {#each days as name, d (name)}
-        <button aria-pressed={day === d} onclick={() => (shownDay = d)}>{name.slice(0, 3)}</button>
+        <button aria-pressed={day === d} onclick={() => (shownDay = d)}>{name.slice(0, 3)}{#if different(d)}<i class="mark" title="Different from usual"></i>{/if}</button>
       {/each}
     </div>
     <div class="week">
       {#each days as name, d (name)}
-        <div class={['column', { picked: day === d, today: weekday === d }]}>
+        <div class={['column', { picked: day === d, today: dates[d] === today }]}>
           <h3>{name}</h3>
+          {#if dates[d]}<p class="muted date">{short(dates[d])}</p>{/if}
+          {#each real[d]?.notes ?? [] as note, i (i)}<p class="said">{note}</p>{/each}
           <ol>
             {#each lessons[d] as [period, list] (period)}
               <li>
-                <span class="period">{period}</span>
+                <span class="period">{period || '+'}</span>
                 <div class="slot">
-                  {#each list as lesson, i (i)}
-                    <button class="lesson" onclick={() => (editing = editing === lesson ? null : lesson)} aria-expanded={editing === lesson}>
+                  {#each list as item, i (i)}
+                    {@const lesson = item.lesson}
+                    <button class={['lesson', { cancelled: item.cancelled, changed: item.was || item.note }]} onclick={() => (editing = editing === lesson ? null : lesson)} aria-expanded={editing === lesson}>
                       <span class="time">{lesson.start}–{lesson.end}</span>
                       <strong>{lesson.name}</strong>
                       <span class="muted">{[lesson.room, lesson.teacher].filter(Boolean).join(' · ')}</span>
+                      {#if item.cancelled}<span class="was">Cancelled</span>{:else if before(item)}<span class="was">was {before(item)}</span>{/if}
                     </button>
-                    {#if editing === lesson}<button class="small" onclick={() => hide(lesson)}><EyeOff size={14} />Not my group</button>{/if}
+                    {#if item.note}<p class="said">{item.note}</p>{/if}
+                    {#if editing === lesson}<button class="small" onclick={() => hide(item.was ?? lesson)}><EyeOff size={14} />Not my group</button>{/if}
                   {/each}
                 </div>
               </li>
             {:else}
-              <li class="muted">No lessons.</li>
+              <li class="muted">{dates[d] && !real[d] ? 'No school.' : 'No lessons.'}</li>
             {/each}
           </ol>
         </div>
@@ -525,8 +561,48 @@
     font-weight: 600;
     font-size: 0.9rem;
   }
-  .lesson .muted {
+  .lesson .muted,
+  .lesson .was {
     font-size: 0.78rem;
+  }
+  .lesson.changed,
+  .lesson.cancelled {
+    border-left-color: var(--warn);
+  }
+  .lesson.cancelled {
+    background: transparent;
+  }
+  .lesson.cancelled :is(strong, .time, .muted) {
+    text-decoration: line-through;
+    color: var(--muted);
+  }
+  .was {
+    color: var(--warn);
+  }
+  .said {
+    margin: 0.15rem 0 0.3rem;
+    font-size: 0.78rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .date {
+    margin: 0;
+    font-size: 0.8rem;
+  }
+  .segment + .segment {
+    margin-top: 0.5rem;
+  }
+  .mark {
+    display: inline-block;
+    width: 0.4rem;
+    height: 0.4rem;
+    margin-left: 0.15rem;
+    flex: none;
+    border-radius: 50%;
+    background: var(--warn);
+  }
+  .news {
+    margin: 0 0 0.75rem;
   }
   /* A whole week side by side where there is room. */
   @media (min-width: 72rem) {

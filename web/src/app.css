@@ -387,6 +387,8 @@ progress { width: 100%; height: 0.6rem; }
 .block.event, .block.google { border-left-color: var(--string); background: color-mix(in srgb, var(--string) 15%, var(--surface)); }
 .block.feed { border-left-color: var(--muted); background: color-mix(in srgb, var(--fg) 8%, var(--surface)); cursor: pointer; }
 .block.school { border-left-color: var(--school); background: color-mix(in srgb, var(--school) 14%, var(--surface)); cursor: pointer; }
+.block.school.changed, .block.school.cancelled { border-left-color: var(--warn); }
+.block.school.cancelled { background: var(--surface); color: var(--muted); text-decoration: line-through; }
 .block.school.maybe { background: var(--surface); border: 1px dashed var(--school); }
 .block.habit { border-left-color: var(--habit); background: color-mix(in srgb, var(--habit) 15%, var(--surface)); }
 .block.dragged { z-index: 3; cursor: grabbing; box-shadow: 0 6px 18px rgb(0 0 0 / 0.3); }

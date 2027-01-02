@@ -90,6 +90,7 @@
       <label class="inline"><input type="checkbox" bind:checked={settings.events} />Events</label>
       <label class="inline"><input type="checkbox" bind:checked={settings.habits} />Habits at their time</label>
       <label class="inline"><input type="checkbox" bind:checked={settings.chats} />Answers in chat, when they are ready and you are elsewhere</label>
+      <label class="inline"><input type="checkbox" bind:checked={settings.lessons} />Lessons that differ from the timetable</label>
       <div class="pair">
         <label>Warn before
           <select bind:value={settings.lead}>

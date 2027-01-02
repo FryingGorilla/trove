@@ -293,6 +293,14 @@ may not be yours are shown but not counted as busy. Stuudium has no personal API
 so Trove reads the pages with the cookies of your signed-in browser. Check that
 the school's terms allow it.
 
+School shows this week, next week and the usual timetable. Trove checks the
+infoleht hourly and the timetable every three hours. Select a lesson to hide a
+parallel group. Changes show the school's wording. Check the notes for group
+changes and rescheduled electives. A plus marks an extra lesson. Cancelled
+lessons stay visible in the calendar and leave the time free. Assessment weeks
+and days off leave out ordinary lessons. Under Notifications you can turn off
+alerts about timetable changes.
+
 An add-on for LibreWolf keeps Trove signed in: School > Stuudium > "Add it to this
 browser". When Trove has no sign-in that works, the add-on hands over that
 browser's. If that has run out too, it visits Stuudium for a new one, which works

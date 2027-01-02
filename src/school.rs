@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::ai::{Choice, download};
+use crate::changes::{self, Day};
 use crate::error::{Error, Result};
 use crate::prefs::{Section, get_section, keep_secret, secret};
 use crate::store::{Db, Module};
@@ -159,7 +160,7 @@ impl Section for Settings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Lesson {
     /// 0 is Monday.
     pub weekday: u8,
@@ -177,13 +178,91 @@ impl Lesson {
     pub fn key(&self) -> String {
         format!("{}|{}", self.name, self.teacher)
     }
+
+    /// The lesson and where it is.
+    pub fn title(&self) -> String {
+        match self.room.is_empty() {
+            true => self.name.clone(),
+            false => format!("{} · {}", self.name, self.room),
+        }
+    }
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Timetable {
     pub class: String,
     pub period: String,
     pub lessons: Vec<Lesson>,
+    /// What it was before the school last changed it within a period, and when
+    /// that was noticed.
+    #[serde(default)]
+    pub before: Vec<Lesson>,
+    #[serde(default)]
+    pub changed: i64,
+}
+
+/// For this long a change of the timetable itself is pointed out.
+const NEWS: i64 = 7 * 86_400;
+
+impl Timetable {
+    /// This one, just fetched, knowing what it takes the place of.
+    fn after(mut self, old: Timetable, now: i64) -> Timetable {
+        if old.class != self.class || old.period != self.period || old.lessons.is_empty() {
+            return self;
+        }
+        let recent = now - old.changed < NEWS;
+        // Two changes within days are one: what counts is how it was at first.
+        let was = match recent {
+            true => old.before,
+            false => Vec::new(),
+        };
+        if old.lessons == self.lessons {
+            (self.before, self.changed) = (was, if recent { old.changed } else { 0 });
+        } else if was != self.lessons {
+            self.before = if was.is_empty() { old.lessons } else { was };
+            self.changed = now;
+        }
+        self
+    }
+
+    /// The lessons that are not as they were: weekday, period, before and now.
+    fn news(&self, hidden: &[String]) -> Vec<Value> {
+        let at = |lessons: &[Lesson], slot: (u8, u8)| -> Vec<String> {
+            let there = |l: &&Lesson| (l.weekday, l.period) == slot && !hidden.contains(&l.key());
+            lessons
+                .iter()
+                .filter(there)
+                .map(|l| {
+                    let mut title = l.title();
+                    if !l.teacher.is_empty() {
+                        title.push_str(&format!(" · {}", l.teacher));
+                    }
+                    if !l.start.is_empty() {
+                        title.push_str(&format!(" · {}–{}", l.start, l.end));
+                    }
+                    title
+                })
+                .collect()
+        };
+        if self.before.is_empty() {
+            return Vec::new();
+        }
+        let slots: BTreeSet<(u8, u8)> = self
+            .before
+            .iter()
+            .chain(&self.lessons)
+            .map(|l| (l.weekday, l.period))
+            .collect();
+        slots
+            .into_iter()
+            .map(|slot| (slot, at(&self.before, slot), at(&self.lessons, slot)))
+            .filter(|(_, was, now)| was != now)
+            .map(|((weekday, period), was, now)| {
+                json!({ "weekday": weekday, "period": period,
+                    "was": was.join(" / "), "now": now.join(" / ") })
+            })
+            .collect()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -214,7 +293,7 @@ pub struct Stuudium {
     pub grades: Vec<Grade>,
 }
 
-fn select(css: &str) -> Selector {
+pub(crate) fn select(css: &str) -> Selector {
     // The selectors are constants written here.
     Selector::parse(css).unwrap_or_else(|_| Selector::parse("none").unwrap())
 }
@@ -236,7 +315,7 @@ fn part(element: ElementRef, css: &str) -> String {
 }
 
 /// "8.00" as "08:00".
-fn clock(text: &str) -> Option<String> {
+pub(crate) fn clock(text: &str) -> Option<String> {
     let (hours, minutes) = text.trim().split_once(['.', ':'])?;
     let time = chrono::NaiveTime::from_hms_opt(hours.parse().ok()?, minutes.parse().ok()?, 0)?;
     Some(time.format("%H:%M").to_string())
@@ -371,8 +450,73 @@ async fn timetable(db: &Db, class: &str) -> std::result::Result<(), String> {
         class: class.into(),
         period: name,
         lessons: found,
+        ..Default::default()
     };
+    let (old, _): (Timetable, _) = cached(&db.lock(), "timetable");
+    let table = table.after(old, chrono::Utc::now().timestamp());
     keep(db, "timetable", &table)
+}
+
+/// Weeks of assessments replace ordinary lessons.
+/// The last year's classes have a fourth period of their own.
+fn assessments(page: &str, class: &str) -> Vec<Off> {
+    let page = Html::parse_document(page);
+    let text = page
+        .select(&select("article .field--name-body"))
+        .map(words)
+        .collect::<String>();
+    let digits = |t: &str| -> Vec<u32> {
+        t.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    };
+    // "2026/2027 õa."
+    let Some(year) = text.find('/').and_then(|i| {
+        let year: i32 = text.get(i.checked_sub(4)?..i)?.parse().ok()?;
+        (2020..2100).contains(&year).then_some(year)
+    }) else {
+        return Vec::new();
+    };
+    let last = class.starts_with("12");
+    let mut found = Vec::new();
+    for (i, mark) in text.match_indices("Arvestused:") {
+        // "15.–22.04." or "28.09.–02.10."
+        let span: String = text[i + mark.len()..]
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || ".–- ".contains(*c))
+            .collect();
+        let (from, to) = match digits(&span)[..] {
+            [from, to, month] => ((from, month), (to, month)),
+            [from, first, to, second, ..] => ((from, first), (to, second)),
+            _ => continue,
+        };
+        let date = |(day, month): (u32, u32)| {
+            NaiveDate::from_ymd_opt(if month >= 8 { year } else { year + 1 }, month, day)
+        };
+        let (Some(from), Some(to)) = (date(from), date(to)) else {
+            continue;
+        };
+        // For whom: what stands last before it.
+        let before = &text[..i];
+        let whom = |mark: &str| before.rfind(mark);
+        let (lower, upper) = (whom("11. kl"), whom("12. kl"));
+        let period = before.rfind("periood");
+        let others = match last {
+            true => {
+                lower > upper && lower > period || before[period.unwrap_or(0)..].contains("(10.")
+            }
+            false => upper > lower && upper > period,
+        };
+        if !others && from <= to {
+            found.push(Off {
+                from: from.to_string(),
+                to: to.to_string(),
+                name: "Assessments".into(),
+            });
+        }
+    }
+    found
 }
 
 async fn infoleht(db: &Db) -> std::result::Result<(), String> {
@@ -380,18 +524,35 @@ async fn infoleht(db: &Db) -> std::result::Result<(), String> {
     if list.is_empty() {
         return Err("no infoleht on the school's page".into());
     }
-    let (had, _): (Vec<Sheet>, _) = cached(&db.lock(), "infoleht");
     let mut sheets = Vec::new();
+    let mut changed = Vec::new();
+    // All are read again every time: the school adds to one during its week.
     for (title, href) in list.into_iter().take(3) {
         let url = format!("{SITE}{href}");
-        // One already read does not change.
-        let text = match had.iter().find(|s| s.url == url && !s.text.is_empty()) {
-            Some(sheet) => sheet.text.clone(),
-            None => article(&page(&url).await?),
-        };
+        let page = page(&url).await?;
+        if let Some(written) = written_on(&href) {
+            changed.push(changes::read(&page, written));
+        }
+        let text = article(&page);
         sheets.push(Sheet { title, url, text });
     }
+    keep(db, "changes", &changed)?;
     keep(db, "infoleht", &sheets)
+}
+
+/// The date is embedded in the sheet's address.
+fn written_on(href: &str) -> Option<NaiveDate> {
+    href.split('-')
+        .filter(|p| p.len() == 8)
+        .find_map(|p| NaiveDate::parse_from_str(p, "%d%m%Y").ok())
+}
+
+async fn school_year(db: &Db, class: &str) -> std::result::Result<(), String> {
+    let found = assessments(&page(&format!("{SITE}/aastajaotus")).await?, class);
+    if found.is_empty() {
+        return Err("no assessment weeks on the school's page".into());
+    }
+    keep(db, "assessments", &found)
 }
 
 // Stuudium.
@@ -1216,15 +1377,21 @@ async fn refresh(db: &Db, force: bool) {
     let mut errors: BTreeMap<&str, String> = BTreeMap::new();
     if !settings.class.is_empty() {
         let (table, _): (Timetable, _) = cached(&db.lock(), "timetable");
-        if (old("timetable", 12) || table.class != settings.class)
+        let moved = table.class != settings.class;
+        if (old("timetable", 3) || moved)
             && let Err(why) = timetable(db, &settings.class).await
         {
             errors.insert("Timetable", why);
         }
-        if old("infoleht", 6)
+        if (old("infoleht", 1) || old("changes", 1))
             && let Err(why) = infoleht(db).await
         {
             errors.insert("Infoleht", why);
+        }
+        if (old("assessments", 72) || moved)
+            && let Err(why) = school_year(db, &settings.class).await
+        {
+            errors.insert("School year", why);
         }
     }
     if cookie_set && let Err(why) = stuudium(db, &site(db), false).await {
@@ -1244,27 +1411,36 @@ pub async fn run(db: Db) {
     }
 }
 
-/// The lessons of each school day from `from` to `to`, both included.
+/// The lessons that take place from `from` to `to`, both included.
 pub fn days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, Lesson)> {
+    let all = school_days(conn, from, to).into_iter();
+    all.flat_map(|(date, day)| {
+        let held = day.lessons.into_iter().filter(|l| !l.cancelled);
+        held.map(move |l| (date, l.lesson))
+    })
+    .collect()
+}
+
+/// Each school day from `from` to `to`, with what the school changed on it.
+pub fn school_days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, Day)> {
     let settings: Settings = get_section(conn);
     let (table, _): (Timetable, _) = cached(conn, "timetable");
     if settings.class.is_empty() || table.class != settings.class {
         return Vec::new();
     }
+    let (sheets, _): (Vec<changes::Sheet>, _) = cached(conn, "changes");
+    let (tests, _): (Vec<Off>, _) = cached(conn, "assessments");
     let mut out = Vec::new();
     let mut date = from;
-    while date <= to && out.len() < 2000 {
+    while date <= to && out.len() < 400 {
         let text = date.to_string();
-        let free = settings.off.iter().any(|o| o.from <= text && text <= o.to);
-        if !free {
+        let mut free = settings.off.iter().chain(&tests);
+        if !free.any(|o| o.from <= text && text <= o.to) {
             let weekday = date.weekday().num_days_from_monday() as u8;
-            out.extend(
-                table
-                    .lessons
-                    .iter()
-                    .filter(|l| l.weekday == weekday && !settings.hidden.contains(&l.key()))
-                    .map(|l| (date, l.clone())),
-            );
+            let usual = table.lessons.iter().filter(|l| l.weekday == weekday);
+            let usual: Vec<Lesson> = usual.cloned().collect();
+            let day = changes::apply(date, &settings.class, &usual, &settings.hidden, &sheets);
+            out.push((date, day));
         }
         let Some(next) = date.succ_opt() else { break };
         date = next;
@@ -1517,6 +1693,53 @@ async fn choose(State(db): State<Db>, Json(c): Json<Choose>) -> Result<StatusCod
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What differs from the timetable on each day, in short sentences.
+pub fn changed_days(
+    conn: &Connection,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Vec<(NaiveDate, Vec<String>)> {
+    school_days(conn, from, to)
+        .into_iter()
+        .map(|(date, day)| (date, differences(&day)))
+        .filter(|(_, said)| !said.is_empty())
+        .collect()
+}
+
+fn differences(day: &Day) -> Vec<String> {
+    let each = day.lessons.iter().filter_map(|c| {
+        let l = &c.lesson;
+        let said = match &c.was {
+            _ if c.cancelled => format!("{} {} is cancelled", l.start, l.name),
+            Some(was) if was.name != l.name => {
+                format!("{} {} instead of {}", l.start, l.title(), was.name)
+            }
+            Some(was) if was.room != l.room => {
+                format!("{} {} is in {}", l.start, l.name, l.room)
+            }
+            Some(was) if was.teacher != l.teacher => {
+                format!("{} {} with {}", l.start, l.name, l.teacher)
+            }
+            Some(was) if (&was.start, &was.end) != (&l.start, &l.end) => {
+                format!("{} at {}–{}", l.name, l.start, l.end)
+            }
+            _ if c.note.is_empty() => return None,
+            _ => format!("{} {}: {}", l.start, l.name, c.note),
+        };
+        Some(said)
+    });
+    each.chain(day.notes.iter().cloned()).collect()
+}
+
+/// When the timetable itself was changed, and how, if that is news.
+pub fn new_timetable(conn: &Connection) -> Option<(i64, usize)> {
+    let settings: Settings = get_section(conn);
+    let (table, _): (Timetable, _) = cached(conn, "timetable");
+    let news = table.news(&settings.hidden).len();
+    let fresh = chrono::Utc::now().timestamp() - table.changed < NEWS;
+    (fresh && news > 0 && table.class == settings.class).then_some((table.changed, news))
+}
+
 /// What a model or the front page is told about school.
 pub fn summary(conn: &Connection) -> Value {
     let settings: Settings = get_section(conn);
@@ -1528,6 +1751,10 @@ pub fn summary(conn: &Connection) -> Value {
             json!({ "day": d.to_string(), "start": l.start, "end": l.end,
                 "lesson": l.name, "teacher": l.teacher, "room": l.room })
         })
+        .collect();
+    let changed: Vec<Value> = changed_days(conn, today, until)
+        .into_iter()
+        .map(|(d, said)| json!({ "day": d.to_string(), "changes": said }))
         .collect();
     let (sheets, _): (Vec<Sheet>, _) = cached(conn, "infoleht");
     let (stuudium, _): (Stuudium, _) = cached(conn, "stuudium");
@@ -1544,6 +1771,7 @@ pub fn summary(conn: &Connection) -> Value {
     let later = today.checked_add_days(Days::new(21)).unwrap_or(today);
     let events = happenings(conn, &today.to_string(), &later.to_string());
     json!({ "class": settings.class, "lessons_next_two_weeks": lessons,
+        "changed_from_the_timetable": changed,
         "calendar_next_three_weeks": events,
         "next_days_off": off, "latest_infoleht": sheets.first(),
         "homework": homework, "recent_grades": stuudium.grades.iter().take(10).collect::<Vec<_>>() })
@@ -1576,8 +1804,22 @@ fn show_all(conn: &Connection) -> Value {
                 "source": h.source, "maybe": h.maybe, "shown": shown })
         })
         .collect();
+    // This week and the next as they will be, changes included.
+    let monday = now - chrono::TimeDelta::days(now.weekday().num_days_from_monday().into());
+    let until = monday + chrono::TimeDelta::days(13);
+    let weeks: Vec<Value> = school_days(conn, monday, until)
+        .into_iter()
+        .map(|(d, day)| json!({ "day": d.to_string(), "lessons": day.lessons, "notes": day.notes }))
+        .collect();
+    let news = match new_timetable(conn) {
+        Some((at, _)) => json!({ "at": at, "lessons": table.news(&settings.hidden) }),
+        None => Value::Null,
+    };
     json!({
         "settings": settings,
+        "monday": monday.to_string(),
+        "weeks": weeks,
+        "new_timetable": news,
         "timetable": if current { json!(table) } else { Value::Null },
         "fetched": at,
         "infoleht": sheets,
@@ -1621,21 +1863,19 @@ async fn events(State(db): State<Db>, Query(range): Query<Range>) -> Result<Json
     let conn = db.lock();
     let settings: Settings = get_section(&conn);
     let lessons = match settings.in_calendar {
-        true => days(&conn, from, to),
+        true => school_days(&conn, from, to),
         false => Vec::new(),
     };
-    let mut found: Vec<Value> = lessons
-        .into_iter()
-        .map(|(date, l)| {
-            let title = match l.room.is_empty() {
-                true => l.name.clone(),
-                false => format!("{} · {}", l.name, l.room),
-            };
-            json!({ "id": format!("{date}-{}-{}", l.period, l.key()), "title": title,
-                "day": date.to_string(), "start": l.start, "end": l.end,
-                "teacher": l.teacher })
-        })
-        .collect();
+    let mut found: Vec<Value> = Vec::new();
+    for (date, day) in lessons {
+        found.extend(day.lessons.iter().map(|c| {
+            let l = &c.lesson;
+            json!({ "id": format!("{date}-{}-{}", l.period, l.key()), "title": l.title(),
+                "day": date.to_string(), "start": l.start, "end": l.end, "teacher": l.teacher,
+                "was": c.was.as_ref().map(|w| format!("{}–{} {}", w.start, w.end, w.title())),
+                "cancelled": c.cancelled, "note": c.note })
+        }));
+    }
     for h in happenings(&conn, &from.to_string(), &to.to_string()) {
         found.push(
             json!({ "id": h.id, "title": h.title, "day": h.day, "start": h.start,
@@ -1926,6 +2166,75 @@ mod tests {
         assert_eq!(maybe(), [true]);
         remember(&db.lock(), "Resit", true).unwrap();
         assert_eq!(maybe(), [false]);
+    }
+
+    #[test]
+    fn a_new_timetable_is_news_for_a_week() {
+        let lesson = |weekday, name: &str| Lesson {
+            weekday,
+            period: 1,
+            name: name.into(),
+            room: "101".into(),
+            ..Default::default()
+        };
+        let table = |lessons: Vec<Lesson>| Timetable {
+            class: "10a".into(),
+            period: "II".into(),
+            lessons,
+            ..Default::default()
+        };
+        let first = table(vec![lesson(0, "Maths"), lesson(1, "Art")]);
+        let second = table(vec![lesson(0, "Physics"), lesson(1, "Art")]);
+        let now = second.clone().after(first.clone(), 1000);
+        assert_eq!(now.changed, 1000);
+        let news = now.news(&[]);
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0]["was"], "Maths · 101");
+        // Fetched again, it is still news, until it is a week old.
+        let again = second.clone().after(now.clone(), 2000);
+        assert_eq!((again.changed, again.news(&[]).len()), (1000, 1));
+        let old = second.clone().after(now.clone(), 1000 + NEWS);
+        assert!(old.news(&[]).is_empty());
+        // Put back as it was, nothing has changed.
+        assert!(first.clone().after(now, 3000).news(&[]).is_empty());
+        // Another class or period is another timetable.
+        let next = Timetable {
+            period: "III".into(),
+            ..second
+        };
+        assert!(next.after(first, 1000).news(&[]).is_empty());
+    }
+
+    #[test]
+    fn assessment_weeks() {
+        let page = "<article><div class='field--name-body'><p>2026/2027 õa. õppeperioodid</p>\
+            <p>I periood 28.09.–16.10.</p><p>Arvestused: 28.09.–02.10.</p>\
+            <p>III periood 14.12.–12.02.</p><p>Arvestused: 08.–12.02.</p><p>IV periood</p>\
+            <p>10.–11. kl: 15.02.–09.04. (Arvestused: 05.–09.04.)</p>\
+            <p>12. kl: 15.02.–22.04. (Arvestused: 15.–22.04.)</p>\
+            <p>V periood (10.–11. kl) 19.04.–07.06.</p><p>Arvestused: 01.–07.06.</p>\
+            </div></article>";
+        let weeks = |class| -> Vec<(String, String)> {
+            let found = assessments(page, class).into_iter();
+            found.map(|o| (o.from, o.to)).collect()
+        };
+        let span = |from: &str, to: &str| (from.to_string(), to.to_string());
+        let both = [
+            span("2026-09-28", "2026-10-02"),
+            span("2027-02-08", "2027-02-12"),
+        ];
+        assert_eq!(weeks("12a")[..2], both);
+        assert_eq!(weeks("12a")[2..], [span("2027-04-15", "2027-04-22")]);
+        let younger = weeks("10a");
+        assert_eq!(younger[..2], both);
+        assert_eq!(
+            younger[2..],
+            [
+                span("2027-04-05", "2027-04-09"),
+                span("2027-06-01", "2027-06-07")
+            ]
+        );
+        assert!(assessments("<p>nothing</p>", "10a").is_empty());
     }
 
     #[test]
