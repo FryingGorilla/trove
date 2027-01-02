@@ -8,6 +8,8 @@ mod permit;
 mod replies;
 mod tools;
 mod work;
+#[cfg(test)]
+pub(crate) use work::Work;
 mod write;
 pub(crate) use chats::{ASKS, MODULE, READY, tidy};
 pub(crate) use local::{Host, Local};
@@ -70,6 +72,8 @@ pub struct Attachment {
     /// In bytes, for one in the workspace.
     #[serde(default)]
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// Something that was done in the workspace, as the person sees it.

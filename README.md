@@ -474,10 +474,18 @@ open far more than Stuudium.
 
 ## Files
 
-Upload, sort and share between your devices; deleted files wait 30 days. The
-folder is also served over WebDAV at `/dav/` (user anything, password a device
-token from Settings > General). For two-way sync that works offline,
-`sudo sh trove-app/syncthing.sh` sets up Syncthing on the server.
+Upload, sort and share between your devices. Files deleted on the Files page wait
+30 days in Trove's trash. The folder is also served over WebDAV at `/dav/`. Use any
+user name, and as the password a device token from Settings > General > Devices and
+apps. Make one token for each app. A token also opens the rest of Trove, so give it
+only to apps you trust. Files deleted or replaced over WebDAV do not go to the trash.
+
+For two-way sync that works offline, `sudo sh trove-app/syncthing.sh` sets up
+Syncthing on the server. Deleting a file on one device can delete it on the others,
+and changes made apart can leave a second copy with `sync-conflict` in its name. As
+first set up, the server keeps the last version of a file that another device
+deleted or replaced for up to 30 days in `.stversions`. Changes made on the server
+itself, in Trove or over WebDAV, are not kept there.
 
 ## Backups
 

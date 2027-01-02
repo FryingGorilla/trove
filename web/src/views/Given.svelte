@@ -1,12 +1,11 @@
 <script>
-  import { Check, Download, FileArchive, FileChartColumn, FileCode, FileMusic, FileText, FileVideoCamera, FolderPlus } from '@lucide/svelte';
+  import { Download, FileArchive, FileChartColumn, FileCode, FileMusic, FileText, FileVideoCamera, FolderPlus } from '@lucide/svelte';
   import { size } from '../lib/ago.js';
-  import { address, keep } from '../lib/workspace.js';
+  import { address } from '../lib/workspace.js';
+  import { kept } from '../lib/keep.js';
 
   // Files that a model made for you, in this chat's folder.
   let { files, folder } = $props();
-
-  let kept = $state({});
 
   const KINDS = [
     [/\.(csv|tsv|xlsx?|ods)$/i, FileChartColumn],
@@ -18,10 +17,6 @@
   // One or two pictures get all the room there is.
   const large = $derived(files.filter((f) => f.mime.startsWith('image/')).length < 3);
   const icon = (name) => KINDS.find(([ending]) => ending.test(name))?.[1] ?? FileText;
-
-  async function save(file) {
-    kept[file.path] = (await keep(folder, file.path)).path;
-  }
 </script>
 
 {#if files.length}
@@ -29,6 +24,7 @@
     {#each files as file (file.path)}
       {@const Icon = icon(file.name)}
       {@const link = address(folder, file)}
+      {const saved = $derived(kept.state(folder, file))}
       <div class={['file', { large: large && file.mime.startsWith('image/') }]}>
         {#if file.mime.startsWith('image/')}
           <a class="look" href={link} target="_blank" rel="noopener noreferrer"><img src={link} alt={file.name} loading="lazy" /></a>
@@ -36,9 +32,9 @@
         <div class="line">
           <a class="name" href={link} target="_blank" rel="noopener noreferrer">
             {#if !file.mime.startsWith('image/')}<Icon size={20} />{/if}
-            <span><span class="clip">{file.name}</span><small class="muted clip">{kept[file.path] ? 'Also in Files → From chats' : size(file.size)}</small></span>
+            <span><span class="clip">{file.name}</span><small class="muted">{saved?.label ?? size(file.size)}</small></span>
           </a>
-          <button type="button" class="quiet square" disabled={!!kept[file.path]} onclick={() => save(file)} aria-label="Keep {file.name} in Files" title="Keep in Files">{#if kept[file.path]}<Check size={17} />{:else}<FolderPlus size={17} />{/if}</button>
+          <button type="button" class="quiet square" disabled={saved?.pending} onclick={() => kept.save(folder, file)} aria-label="Keep {file.name} in Files" title="Keep in Files"><FolderPlus size={17} /></button>
           <a class="button quiet square" href={link} download={file.name} aria-label="Download {file.name}" title="Download"><Download size={17} /></a>
         </div>
       </div>
@@ -103,6 +99,7 @@
   }
   small {
     font-size: 0.8rem;
+    overflow-wrap: anywhere;
   }
   .square {
     width: 2.4rem;

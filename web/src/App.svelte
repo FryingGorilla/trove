@@ -6,12 +6,13 @@
   import { inUse as chatting } from './lib/chat.svelte.js';
   import { iso } from './lib/dates.js';
   import { inUse as terminalInUse } from './lib/terminal.svelte.js';
+  import { keepingFiles } from './lib/keep.js';
   import { keepVisible } from './lib/visible.js';
   import { hidden, keep, wall } from './lib/zone.js';
   import TimeZone from './views/TimeZone.svelte';
   import Calendar from './views/Calendar.svelte';
   import Chat from './views/Chat.svelte';
-  import Files from './views/Files.svelte';
+  import Files, { filesBusy, filesWaiting } from './views/Files.svelte';
   import Habits from './views/Habits.svelte';
   import Home from './views/Home.svelte';
   import Inbox from './views/Inbox.svelte';
@@ -89,7 +90,9 @@
     return () => clearInterval(timer);
   });
 
-  const waiting = $derived(cache.attention);
+  const waiting = $derived(tab !== 'files' && filesWaiting()
+    ? { ...cache.attention, files: [filesWaiting()] }
+    : cache.attention);
   // On the phone the pages behind "More" share its dot.
   const behind = $derived(Object.keys(waiting).some((name) => !tabs[name]?.bar));
 
@@ -108,6 +111,7 @@
     ['terminal', 'chat'].includes(tab) ||
     chatting() ||
     terminalInUse() ||
+    filesBusy() || keepingFiles() ||
     document.querySelector('.modal, .shade') ||
     [...document.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea, [contenteditable=true]')].some((e) => (e.value ?? e.textContent).trim());
   let newer = $state(false);

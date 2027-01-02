@@ -69,6 +69,8 @@ enum Answer {
     /// The bytes follow.
     File {
         size: u64,
+        // Older workspaces only announce the size.
+        version: Option<String>,
     },
     Files(Vec<Found>),
     Folders(Vec<Folder>),
@@ -106,6 +108,8 @@ pub struct Found {
     pub size: u64,
     /// When it was last changed, in seconds since 1970.
     pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -392,10 +396,19 @@ impl Workspace {
         folder: &str,
         path: &str,
     ) -> Result<(u64, impl AsyncRead + Send + Unpin + use<>), String> {
+        let (size, _, bytes) = self.read_version(folder, path).await?;
+        Ok((size, bytes))
+    }
+
+    pub(crate) async fn read_version(
+        &self,
+        folder: &str,
+        path: &str,
+    ) -> Result<(u64, Option<String>, impl AsyncRead + Send + Unpin + use<>), String> {
         let (folder, path) = (folder.into(), path.into());
         let (caller, answer) = self.answer(&Order::Read { folder, path }).await?;
         match answer {
-            Answer::File { size } => Ok((size, Bytes(caller).take(size))),
+            Answer::File { size, version } => Ok((size, version, Bytes(caller).take(size))),
             _ => Err("the workspace answered oddly".into()),
         }
     }
@@ -410,9 +423,12 @@ impl Workspace {
         let (folder, path) = (folder.into(), path.into());
         let order = Order::Write { folder, path, size };
         let mut caller = self.order(&order).await?;
-        // If it stops reading, it says why.
-        let sent = tokio::io::copy(&mut bytes.take(size), &mut caller.line).await;
-        if sent.as_ref().is_ok_and(|n| *n < size) {
+        // Drop the socket on a failed or short send. The receiver is still
+        // waiting for the missing bytes and cannot send a reply yet.
+        let sent = tokio::io::copy(&mut bytes.take(size), &mut caller.line)
+            .await
+            .map_err(|e| e.to_string())?;
+        if sent != size {
             return Err("the file came only in part".into());
         }
         match hear(&mut caller.line).await {
@@ -445,7 +461,9 @@ impl Workspace {
     }
 }
 
-/// Keeps the caller's place while its bytes are read.
+/// Keeps the caller's place while its bytes are read. The outer take(size)
+/// supplies EOF at the announced length. An earlier hangup means the file
+/// changed or the transfer failed, even if the prefix was valid text.
 struct Bytes(Caller);
 
 impl AsyncRead for Bytes {
@@ -454,7 +472,39 @@ impl AsyncRead for Bytes {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0.line).poll_read(cx, buf)
+        let room = buf.remaining();
+        std::task::ready!(std::pin::Pin::new(&mut self.0.line).poll_read(cx, buf))?;
+        if room != 0 && buf.remaining() == room {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "the file came only in part",
+            )));
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(test)]
+impl Workspace {
+    pub(crate) async fn answer_read(&self, size: u64, bytes: &[u8]) {
+        let (a, b) = UnixStream::pair().unwrap();
+        self.0.state().waiting.push_back(Caller {
+            line: Line::new(a),
+            _room: self.0.room.clone().try_acquire_owned().unwrap(),
+        });
+        self.0.came.notify_waiters();
+        let mut line = Line::new(b);
+        assert!(matches!(hear(&mut line).await, Ok(Order::Read { .. })));
+        say(
+            &mut line,
+            &Answer::File {
+                size,
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        line.write_all(bytes).await.unwrap();
     }
 }
 
@@ -467,7 +517,7 @@ mod tests {
     const CHAT: &str = "0123456789ab";
 
     /// Trove's side and the inside, which here is not closed off.
-    fn open() -> (tempfile::TempDir, Workspace) {
+    pub(super) fn open() -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();
         let workspace = Workspace::new(dir.path());
         tokio::spawn(workspace.clone().run());
@@ -578,6 +628,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(heard, ["step 1", "step 2"]);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_sender_does_not_wait_for_the_receiver() {
+        let (_dir, workspace) = open();
+        let chunks = tokio_stream::iter([
+            Ok(&b"part"[..]),
+            Err(std::io::Error::from(ErrorKind::ConnectionReset)),
+        ]);
+        let mut bytes = tokio_util::io::StreamReader::new(chunks);
+        let write = workspace.write(CHAT, "report", 12, &mut bytes);
+        assert!(
+            timeout(Duration::from_secs(3), write)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(workspace.list(CHAT).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_eof_must_match_the_announced_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path());
+        for size in [0, 5, 6, 7] {
+            let (read, ()) = tokio::join!(
+                workspace.read(CHAT, "picture.png"),
+                workspace.answer_read(size, b"123456"),
+            );
+            let (length, mut file) = read.unwrap();
+            assert_eq!(length, size);
+            let mut bytes = Vec::new();
+            let result = file.read_to_end(&mut bytes).await;
+            if size > 6 {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+            } else {
+                assert_eq!(result.unwrap(), size as usize);
+                assert_eq!(bytes, &b"123456"[..size as usize]);
+            }
+        }
     }
 
     #[tokio::test]

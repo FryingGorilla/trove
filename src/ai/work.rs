@@ -249,6 +249,23 @@ impl Work {
             .write(&self.folder, path, length, &mut bytes)
             .await
     }
+
+    async fn edit(&self, path: &str, old: &str, new: &str, all: bool) -> Result<(), String> {
+        let text = self.text(path).await?;
+        let text = change(&text, old, new, all)?;
+        self.write(path, &text).await
+    }
+    pub(crate) async fn attachment(&self, path: &str) -> Result<Attachment, String> {
+        let (size, version, _) = self.place.read_version(&self.folder, path).await?;
+        Ok(Attachment {
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            mime: picture(path).unwrap_or("application/octet-stream").into(),
+            path: path.into(),
+            size,
+            version,
+            ..Attachment::default()
+        })
+    }
 }
 
 impl Tools {
@@ -314,12 +331,7 @@ impl Tools {
             },
             "edit_file" => {
                 let (old, new) = (word("old"), word("new"));
-                let changed = async {
-                    let text = work.text(path).await?;
-                    let text = change(&text, old, new, input["all"] == true)?;
-                    work.write(path, &text).await
-                };
-                match changed.await {
+                match work.edit(path, old, new, input["all"] == true).await {
                     Ok(()) => {
                         let before = old.lines().map(|l| format!("- {l}\n"));
                         let after = new.lines().map(|l| format!("+ {l}\n"));
@@ -387,15 +399,11 @@ impl Tools {
         for given in paths {
             let path = inside(&work.folder, given)
                 .ok_or(format!("{given}: put it in this chat's folder first"))?;
-            let read = work.place.read(&work.folder, path).await;
-            let (size, _) = read.map_err(|why| format!("{given}: {why}"))?;
-            found.push(Attachment {
-                name: path.rsplit('/').next().unwrap_or(path).into(),
-                mime: picture(path).unwrap_or("application/octet-stream").into(),
-                path: path.into(),
-                size,
-                ..Attachment::default()
-            });
+            found.push(
+                work.attachment(path)
+                    .await
+                    .map_err(|why| format!("{given}: {why}"))?,
+            );
         }
         if found.is_empty() {
             return Err("name at least one file".into());
@@ -410,6 +418,23 @@ impl Tools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_short_read_stops_an_edit_before_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = Work {
+            place: Workspace::new(dir.path()),
+            folder: "0123abcd".into(),
+            has: String::new(),
+        };
+        // The prefix alone would be a successful match. Only a read is
+        // available, so attempting a write would time out waiting for a job.
+        let (result, ()) = tokio::join!(
+            work.edit("draft", "1", "2", false),
+            work.place.answer_read(7, br#"{"n":1"#),
+        );
+        assert_eq!(result.unwrap_err(), "the file came only in part");
+    }
 
     #[test]
     fn paths_stay_in_the_folder() {

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{Error, Result as Io, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -536,19 +536,12 @@ impl Inside {
     }
 
     async fn read(&self, line: &mut Line, folder: &str, path: &str) -> Io<()> {
-        let path = self.folder(folder)?.join(path);
-        // Looked at before it is opened: some things never stop giving.
-        let meta = std::fs::metadata(&path)?;
-        if !meta.is_file() {
-            return Err(Error::other("that is not a file"));
-        }
-        let file = tokio::fs::File::open(&path).await?;
-        let size = meta.len();
-        // From here on an error can only be shown by hanging up.
-        if say(line, &Answer::File { size }).await.is_ok() {
-            let _ = tokio::io::copy(&mut file.take(size), line).await;
-        }
-        Ok(())
+        let root = self.folder(folder)?;
+        let path = path.to_owned();
+        let file = tokio::task::spawn_blocking(move || crate::files::open_below(&root, &path))
+            .await?
+            .map_err(|_| Error::other("that is not a file"))?;
+        send_file(line, file).await
     }
 
     async fn write(&self, line: &mut Line, folder: &str, path: &str, size: u64) -> Io<()> {
@@ -556,14 +549,7 @@ impl Inside {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut file = tokio::fs::File::create(&path).await?;
-        let came = tokio::io::copy(&mut line.take(size), &mut file).await;
-        file.flush().await?;
-        if came? == size {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&path);
-        Err(Error::other("the file came only in part"))
+        receive_file(line, &self.work.join("tmp"), &path, size).await
     }
 
     fn list(&self, folder: &str) -> Io<Vec<Found>> {
@@ -600,6 +586,463 @@ impl Inside {
     }
 }
 
+// The workspace's temporary directory is on the same disk, outside the
+// chat folders. A disconnect or a cancelled job drops just this draft.
+struct Draft {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        if self
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == self.id)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+async fn receive_file(line: &mut Line, tmp: &Path, path: &Path, size: u64) -> Io<()> {
+    use crate::files::{open_writer, rename, rename_new, same_after_rename, version};
+    use std::fs::{OpenOptions, Permissions};
+    use std::os::fd::AsRawFd;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::other("missing parent"))?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(parent)?;
+    let dir_meta = dir.metadata()?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let to = pinned.join(
+        path.file_name()
+            .ok_or_else(|| Error::other("missing filename"))?,
+    );
+    let current = || identity(parent) == Some((dir_meta.dev(), dir_meta.ino()));
+    let matches = |path: &Path, expected: &std::fs::Metadata| {
+        path.symlink_metadata().is_ok_and(|m| {
+            same_after_rename(expected, &m)
+                && (
+                    expected.nlink(),
+                    expected.mode(),
+                    expected.uid(),
+                    expected.gid(),
+                ) == (m.nlink(), m.mode(), m.uid(), m.gid())
+        })
+    };
+
+    // Keep the old contents available to readers throughout the transfer.
+    // Check write permission without truncating or splitting aliases.
+    let old = match OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&to)
+    {
+        Ok(file) => {
+            let m = file.metadata()?;
+            if !m.is_file() || m.nlink() != 1 {
+                return Err(Error::other("cannot replace this file"));
+            }
+            Some(m)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let name = tmp.join(crate::auth::random_hex().map_err(Error::other)?);
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&name)?;
+    let m = file.metadata()?;
+    let draft = Draft {
+        path: name,
+        id: (m.dev(), m.ino()),
+    };
+    let mut file = tokio::fs::File::from_std(file);
+    if tokio::io::copy(&mut line.take(size), &mut file).await? != size {
+        return Err(Error::other("the file came only in part"));
+    }
+    file.flush().await?;
+    if let Some(m) = &old {
+        file.set_permissions(Permissions::from_mode(m.mode() & 0o777))
+            .await?;
+    }
+    file.sync_all().await?;
+    let saved = file.metadata().await?;
+    // Close our write handle before publishing the new inode to other writers.
+    drop(file);
+    if saved.len() != size
+        || saved.nlink() != 1
+        || crate::files::version(&draft.path.symlink_metadata()?) != crate::files::version(&saved)
+    {
+        return Err(Error::other("the draft changed during the transfer"));
+    }
+    if !current() {
+        return Err(Error::other(
+            "the destination folder changed during the transfer",
+        ));
+    }
+    let Some(old) = old else {
+        rename_new(&draft.path, &to)?;
+        return if current() && matches(&to, &saved) {
+            Ok(())
+        } else {
+            Err(Error::other(
+                "the destination changed during the save. Check the original folder.",
+            ))
+        };
+    };
+    // A concurrent fork can briefly inherit the write handle used to check
+    // permissions. Give it a chance to close before we touch either name.
+    if open_writer(&to) == Some(true) {
+        sleep(Duration::from_millis(12)).await;
+    }
+    match open_writer(&to) {
+        Some(false) => {}
+        Some(true) => return Err(Error::other("the file is still open for writing")),
+        None => {
+            return Err(Error::other(
+                "cannot check for another writer. Save under a different name",
+            ));
+        }
+    }
+    if !current() || version(&to.symlink_metadata()?) != version(&old) {
+        return Err(Error::other("the file changed during the transfer"));
+    }
+    #[cfg(test)]
+    if let Some(action) = BEFORE_WORKSPACE_EXCHANGE.take() {
+        action();
+    }
+    rename(&draft.path, &to, libc::RENAME_EXCHANGE)?;
+    // A writer that already has the old file open can still finish after
+    // exchange. Discard its inode only on a definite idle result.
+    let displaced = draft.path.symlink_metadata();
+    if matches(&draft.path, &old)
+        && open_writer(&draft.path) == Some(false)
+        && matches(&draft.path, &old)
+        && current()
+        && matches(&to, &saved)
+        && std::fs::remove_file(&draft.path).is_ok()
+    {
+        return Ok(());
+    }
+    if let Ok(displaced) = displaced
+        && matches(&to, &saved)
+        && draft
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == (displaced.dev(), displaced.ino()))
+        && rename(&draft.path, &to, libc::RENAME_EXCHANGE).is_ok()
+        && matches(&draft.path, &saved)
+        && to
+            .symlink_metadata()
+            .is_ok_and(|m| (m.dev(), m.ino()) == (displaced.dev(), displaced.ino()))
+    {
+        return Err(Error::other(
+            "the file or destination changed or is still open for writing",
+        ));
+    }
+
+    // Only on a contested rollback, leave the displaced entry recoverable
+    // alongside the selected destination. Draft::drop only unlinks our upload.
+    let recovery = format!(
+        "Recovered {}",
+        draft.path.file_name().unwrap().to_string_lossy()
+    );
+    if draft
+        .path
+        .symlink_metadata()
+        .is_ok_and(|m| (m.dev(), m.ino()) != draft.id)
+        && rename_new(&draft.path, &pinned.join(&recovery)).is_ok()
+    {
+        return Err(Error::other(format!(
+            "the save conflicted. Check {recovery} in the original folder"
+        )));
+    }
+    Err(Error::other(
+        "the save conflicted. Check the original folder and workspace temporary files",
+    ))
+}
+
+async fn send_file(line: &mut Line, file: std::fs::File) -> Io<()> {
+    // A generator may replace the name at any time. Announce the size of
+    // the very file we will read, even if the name now refers to another.
+    let before = file.metadata()?;
+    let size = before.len();
+    let mut file = tokio::fs::File::from_std(file);
+    // Keep the byte framing. Withhold the last byte until we know
+    // the whole read was stable. After the header, failure means hanging up.
+    let version = Some(crate::files::version(&before));
+    if say(line, &Answer::File { size, version }).await.is_err() || size == 0 {
+        return Ok(());
+    }
+    let prefix = tokio::io::copy(&mut (&mut file).take(size - 1), line).await;
+    let mut last = [0];
+    if prefix.ok() == Some(size - 1)
+        && file.read_exact(&mut last).await.is_ok()
+        && let Ok(after) = file.metadata().await
+        && crate::files::version(&before) == crate::files::version(&after)
+    {
+        let _ = line.write_all(&last).await;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn interrupted_writes_drop_only_the_private_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.txt");
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    for exists in [false, true] {
+        if exists {
+            std::fs::write(&path, "original report").unwrap();
+        }
+        let before = path.metadata().ok().as_ref().map(crate::files::version);
+        for cancel in [false, true] {
+            let (mut sender, receiver) = UnixStream::pair().unwrap();
+            sender.write_all(b"half").await.unwrap();
+            {
+                let mut line = Line::new(receiver);
+                let write = receive_file(&mut line, &tmp, &path, 12);
+                tokio::pin!(write);
+                tokio::select! {
+                    biased;
+                    _ = &mut write => panic!("missing bytes"),
+                    _ = std::future::ready(()) => {}
+                }
+                assert_eq!(
+                    path.metadata().ok().as_ref().map(crate::files::version),
+                    before
+                );
+                assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+                drop(sender);
+                if !cancel {
+                    assert!(write.await.is_err());
+                }
+            }
+            assert_eq!(
+                path.metadata().ok().as_ref().map(crate::files::version),
+                before
+            );
+            assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        }
+    }
+    assert_eq!(std::fs::read(path).unwrap(), b"original report");
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_WORKSPACE_EXCHANGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn workspace_exchange_preserves_a_save_after_the_final_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let path = dir.path().join("report");
+    std::fs::write(&path, "original").unwrap();
+    let next = dir.path().join("next");
+    std::fs::write(&next, "competing").unwrap();
+    let target = path.clone();
+    BEFORE_WORKSPACE_EXCHANGE.set(Some(Box::new(move || {
+        std::fs::rename(next, target).unwrap()
+    })));
+    let (mut sender, receiver) = UnixStream::pair().unwrap();
+    sender.write_all(b"new").await.unwrap();
+    assert!(
+        receive_file(&mut Line::new(receiver), &tmp, &path, 3)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"competing");
+    assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn workspace_upload_keeps_its_selected_parent_and_respects_an_open_writer() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("tmp");
+    let album = dir.path().join("Album");
+    let archive = dir.path().join("Archive");
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::create_dir(&album).unwrap();
+    let path = album.join("report");
+    for replace_parent in [true, false] {
+        let mut writer = if replace_parent {
+            None
+        } else {
+            std::fs::write(&path, "old").unwrap();
+            Some(std::fs::OpenOptions::new().write(true).open(&path).unwrap())
+        };
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        let mut line = Line::new(receiver);
+        let write = receive_file(&mut line, &tmp, &path, 3);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = &mut write => panic!("no bytes sent yet"),
+            _ = std::future::ready(()) => {}
+        }
+        if replace_parent {
+            std::fs::rename(&album, &archive).unwrap();
+            std::fs::create_dir(&album).unwrap();
+        } else if crate::files::open_writer(&path) != Some(true) {
+            // Leases are optional on the host filesystem.
+            return;
+        }
+        sender.write_all(b"new").await.unwrap();
+        assert!(write.await.is_err());
+        if let Some(writer) = writer.as_mut() {
+            writer.write_all(b"edit").unwrap();
+            writer.sync_all().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"edit");
+        } else {
+            assert!(!path.exists() && !archive.join("report").exists());
+        }
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn workspace_upload_keeps_an_open_write_only_file() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let path = dir.path().join("report");
+    std::fs::write(&path, "original").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+    let mut writer = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let (mut sender, receiver) = UnixStream::pair().unwrap();
+    sender.write_all(b"new").await.unwrap();
+    let result = receive_file(&mut Line::new(receiver), &tmp, &path, 3).await;
+    writer.write_all(b" edit").unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"original edit");
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_workspace_upload_does_not_replace_a_save_during_transfer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    for exists in [false, true] {
+        if exists {
+            std::fs::write(&path, "original").unwrap();
+        }
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        let mut line = Line::new(receiver);
+        let write = receive_file(&mut line, &tmp, &path, 3);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = &mut write => panic!("no bytes sent yet"),
+            _ = std::future::ready(()) => {}
+        }
+        std::fs::write(&path, "other save").unwrap();
+        sender.write_all(b"new").await.unwrap();
+        assert!(write.await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other save");
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reads_the_size_of_the_open_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft");
+    let next = dir.path().join("ready");
+    for data in [b"new-result".as_slice(), b"\xff", b""] {
+        std::fs::write(&path, "old").unwrap();
+        assert_eq!(path.metadata().unwrap().len(), 3);
+        std::fs::write(&next, data).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        let file = crate::files::open_below(dir.path(), "draft").unwrap();
+        std::fs::write(&next, "last").unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        let (a, b) = UnixStream::pair().unwrap();
+        send_file(&mut Line::new(a), file).await.unwrap();
+        let mut receiver = Line::new(b);
+        assert!(matches!(
+            hear(&mut receiver).await,
+            Ok(Answer::File { size, .. }) if size == data.len() as u64
+        ));
+        let mut bytes = Vec::new();
+        receiver.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, data);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn same_length_rewrite_during_keep_is_incomplete() {
+    change_during_keep(4 << 20).await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn shrinking_during_keep_is_incomplete() {
+    change_during_keep(3).await;
+}
+
+#[cfg(test)]
+async fn change_during_keep(new_length: usize) {
+    use std::io::Write;
+    use tokio_util::io::ReaderStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = crate::files::Files::new(dir.path());
+    let path = dir.path().join("draft");
+    // More than the socket can buffer. Rewrite in place after bytes arrive.
+    let bytes = 4 << 20;
+    std::fs::write(&path, vec![b'a'; bytes]).unwrap();
+    let file = crate::files::open_below(dir.path(), "draft").unwrap();
+    let (a, b) = UnixStream::pair().unwrap();
+    let sending = async move { send_file(&mut Line::new(a), file).await.unwrap() };
+    let keeping = async {
+        let mut line = Line::new(b);
+        let Answer::File { size, .. } = hear(&mut line).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(size, bytes as u64);
+        assert!(!line.fill_buf().await.unwrap().is_empty());
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        writer.write_all(&vec![b'b'; new_length]).unwrap();
+        writer.set_len(new_length as u64).unwrap();
+        writer.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let body = axum::body::Body::from_stream(ReaderStream::new(line.take(size)));
+        assert!(files.keep("From chats/draft", body, size).await.is_err());
+    };
+    tokio::join!(sending, keeping);
+    assert!(!files.root().join("From chats/draft").exists());
+    assert_eq!(std::fs::read(path).unwrap(), vec![b'b'; new_length]);
+}
+
 fn changed(meta: &std::fs::Metadata) -> i64 {
     let at = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     at.duration_since(UNIX_EPOCH)
@@ -625,6 +1068,7 @@ fn gather(top: &Path, folder: &Path, found: &mut Vec<Found>) {
                 path: path.to_string_lossy().into_owned(),
                 size: meta.len(),
                 at: changed(&meta),
+                version: Some(crate::files::version(&meta)),
             });
         }
     }
