@@ -3,7 +3,7 @@
   import { wall } from '../lib/zone.js';
   import { CalendarDays, CircleCheck, Flame, GraduationCap, Inbox, Newspaper, Plus } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
-  import { cache, loadAgenda, loadInbox } from '../lib/cache.svelte.js';
+  import { cache, loadAgenda, loadInbox, loadNews } from '../lib/cache.svelte.js';
   import { addDays, format } from '../lib/dates.js';
   import { COLORS, succeeded, timeline } from '../lib/loop.js';
   import { quick } from '../lib/quick.js';
@@ -29,7 +29,7 @@
   const load = {
     todos: async () => (cache.todos = await api('GET', 'todos')),
     habits: async () => (cache.habits = await api('GET', 'habits')),
-    news: async () => (cache.news = await api('GET', 'news')),
+    news: loadNews,
     inbox: loadInbox,
     school: async () => (cache.school = await api('GET', 'school')),
   };

@@ -83,6 +83,19 @@ export async function loadAttention() {
   }
 }
 
+// Asked for from several pages: what was asked for last is what stays, also
+// when an older answer comes after it.
+let news = 0;
+export async function loadNews() {
+  const mine = ++news;
+  try {
+    const found = await api('GET', 'news');
+    if (mine === news) cache.news = found;
+  } catch (error) {
+    if (mine === news) throw error;
+  }
+}
+
 // Every page's first contents are fetched before it is opened, so that it does
 // not fill in while you look at it.
 export function prefetch() {
@@ -101,7 +114,7 @@ export function prefetch() {
   loadPending();
   loadBrief();
   get('notes', 'notes');
-  get('news', 'news');
+  loadNews().catch(() => {});
   loadInbox().catch(() => {});
   get('school', 'school');
   get('chats', 'bridges');
