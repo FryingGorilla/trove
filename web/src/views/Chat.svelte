@@ -49,7 +49,7 @@
     chat.messages.at(-1)?.files?.length;
     chat.note;
     chat.asks.length;
-    if (following) tick().then(() => end?.scrollIntoView({ block: 'end' }));
+    if (following && started) tick().then(() => end?.scrollIntoView({ block: 'end' }));
   });
 
   const scrolled = () => (following = window.innerHeight + window.scrollY >= document.body.scrollHeight - 80);
@@ -87,7 +87,10 @@
     const focus = started;
     fresh(temporary);
     following = true;
-    if (focus) tick().then(() => document.querySelector('.composer textarea')?.focus());
+    if (focus) tick().then(() => {
+      window.scrollTo(0, 0);
+      document.querySelector('.composer textarea')?.focus({ preventScroll: true });
+    });
     listing = '';
     picked = -1;
   }
@@ -116,7 +119,7 @@
 
 {#if beside && listing !== 'chats'}
   <aside class="card chat-history" aria-label="Chat history">
-    <ChatList onnew={started ? () => start(false) : undefined} onopen={() => { following = true; tick().then(() => end?.scrollIntoView({ block: 'end' })); }} />
+    <ChatList onnew={() => start(false)} blank={!started} onopen={() => { following = true; tick().then(() => end?.scrollIntoView({ block: 'end' })); }} />
   </aside>
 {/if}
 
@@ -130,22 +133,22 @@
         </optgroup>
       {/each}
     </select>
-    {#if !beside && chat.chats.length}
-      <button type="button" class="named" onclick={() => (listing = 'chats')} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>History</span></button>
-    {/if}
-    {#if started}
-      {#if !beside}
-        <button type="button" class="named" onclick={() => start(false)} aria-label="New chat" title="New chat"><SquarePen size={18} /><span>New chat</span></button>
+    {#if !beside}
+      {#if chat.chats.length}
+        <button type="button" class="named" onclick={() => (listing = 'chats')} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>History</span></button>
       {/if}
-      {#if worked}<button type="button" class="named" onclick={() => (listing = 'files')} aria-label="Files in this chat" title="Files in this chat"><FolderOpen size={18} /><span>Files</span></button>{/if}
-    {:else}
-      <button type="button" class={{ on: chat.temporary }} onclick={() => start(!chat.temporary)} aria-pressed={chat.temporary} title="A chat that is not kept"><MessageCircleDashed size={18} />Temporary</button>
+      {#if started || chat.chats.length}
+        <button type="button" class="named" onclick={() => start(false)} disabled={!started} aria-label="New chat" title="New chat"><SquarePen size={18} /><span>New chat</span></button>
+      {/if}
     {/if}
   </div>
-  <button type="button" class="quiet may" aria-expanded={choosing} onclick={() => (choosing = !choosing)}>
-    <SlidersHorizontal size={14} />
-    <span>{[effort && `thinking ${effort}`, `web ${SAY[chosen.internet]}`, `read ${SAY[chosen.data]}`, `change ${SAY[chosen.write]}`, chat.works && `scripts ${chosen.scripts ? 'on' : 'off'}`].filter(Boolean).join(' · ')}</span>
-  </button>
+  <div class="tools">
+    <button type="button" class="quiet may" aria-expanded={choosing} onclick={() => (choosing = !choosing)}>
+      <SlidersHorizontal size={14} />
+      <span>{[effort && `thinking ${effort}`, `web ${SAY[chosen.internet]}`, `read ${SAY[chosen.data]}`, `change ${SAY[chosen.write]}`, chat.works && `scripts ${chosen.scripts ? 'on' : 'off'}`].filter(Boolean).join(' · ')}</span>
+    </button>
+    {#if worked}<button type="button" class="named quiet files" onclick={() => (listing = 'files')} aria-label="Files in this chat" title="Files in this chat"><FolderOpen size={16} /><span>Files</span></button>{/if}
+  </div>
   {#if choosing}
     <div class="options">
       <label title={current?.detail}>
@@ -213,7 +216,16 @@
 {:else if started}
   <p class="muted">No messages in this chat.</p>
 {:else}
-  <h1 class="new-chat">{chat.temporary ? 'Temporary chat' : 'New chat'}</h1>
+  <div class="new-chat">
+    <h1>{chat.temporary ? 'Temporary chat' : 'New chat'}</h1>
+    <button type="button" aria-pressed={chat.temporary} onclick={() => start(!chat.temporary)} title="A chat that is not kept"><MessageCircleDashed size={18} />Temporary</button>
+    {#if chat.temporary}
+      <p class="muted about">
+        Trove skips memory and forgets this chat when you start another or close Trove.
+        {#if maker}{maker} still receives your messages.{/if}
+      </p>
+    {/if}
+  </div>
 {/if}
 <Ask />
 <div bind:this={end} class="end"></div>
@@ -228,12 +240,6 @@
 {/if}
 
 <Composer model={current} onsend={() => (following = true)} />
-{#if chat.temporary && !started}
-  <p class="muted about">
-    Trove skips memory and forgets this chat when you start another or close Trove.
-    {#if maker}{maker} still receives your messages.{/if}
-  </p>
-{/if}
 
 <style>
   .named span {
@@ -244,15 +250,32 @@
       display: inline;
     }
   }
-  .on {
-    border-color: var(--accent);
-    color: var(--accent);
+  /* Keep the same top inset at the start and end of a conversation. */
+  .top {
+    margin-top: -1.1rem;
+    padding-top: 1.1rem;
+  }
+  @media (min-width: 52rem) {
+    .top { margin-top: -1.5rem; padding-top: 1.5rem; }
+  }
+  @media (min-width: 1000px) and (min-width: 52rem) {
+    .top { margin-top: -1.6rem; padding-top: 1.6rem; }
+    .bar select { max-width: 24rem; margin-right: auto; }
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    margin-top: 0.3rem;
+  }
+  .files {
+    flex: none;
+    margin-left: auto;
+    height: 2rem;
   }
   .may {
     max-width: 100%;
     height: auto;
     min-height: 2rem;
-    margin-top: 0.3rem;
     padding-inline: 0.65rem;
     justify-content: flex-start;
     text-align: left;
@@ -328,23 +351,18 @@
   }
   .chat-history :global(input) { flex: none; }
   .chat-history :global(.chats) { overflow-y: auto; overscroll-behavior: contain; }
-  .new-chat { text-align: center; margin-top: 20dvh; }
-  @media (min-width: 1000px) and (min-height: 640px) {
-    .new-chat { margin-top: clamp(6rem, 26dvh, 23rem); }
-    .new-chat ~ .end { height: 0; scroll-margin-bottom: 0; }
-    .new-chat ~ :global(.composer) { position: static; width: 100%; padding-inline: 0; }
+  .new-chat {
+    text-align: center;
+    margin-top: clamp(1.5rem, 35dvh - 7rem, 26rem);
   }
   .about {
     max-width: 32rem;
-    margin: 0.5rem auto;
-    text-align: center;
+    margin: 0.9rem auto;
   }
-  @media (max-width: 999px), (max-height: 639px) {
-    .new-chat ~ .end:has(~ .about) { height: 0; }
-    .about { padding-bottom: 9rem; }
-  }
-  @media (max-height: 480px) {
-    .new-chat { margin-top: 1.5rem; }
+  @media (max-height: 30rem) {
+    .new-chat { margin-top: 0.25rem; }
+    .new-chat h1 { position: absolute; clip-path: inset(50%); }
+    .about { font-size: 0.825rem; margin-top: 0.4rem; }
   }
   .window {
     display: flex;
