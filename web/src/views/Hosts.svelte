@@ -1,12 +1,14 @@
 <script>
   import { Cpu, Plus, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
+  import { chat, loadModels } from '../lib/chat.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
 
   let { refresh } = $props();
   const form = (found) => found.map((h) => ({ ...h, token: '' }));
   let hosts = $state(cache.hosts && form(cache.hosts));
   let said = $state('');
+  let checked = $state(localStorage.getItem('workspace') !== null);
 
   async function load() {
     hosts = form((cache.hosts = await api('GET', 'ai/hosts')));
@@ -14,6 +16,7 @@
   $effect(() => {
     refresh;
     load().catch(() => {});
+    loadModels().then(() => (checked = true), () => {});
   });
 
   const add = () => hosts.push({ name: hosts.length ? `pc${hosts.length + 1}` : 'pc', url: '', token: '', mac: '' });
@@ -39,6 +42,9 @@
 
 <h2><Cpu size={14} /> Computers with models</h2>
 <p class="muted">Any OpenAI-style model server: Trove’s agent, llama.cpp, Ollama, LM Studio. With a MAC address, a sleeping computer is woken when you send to it.</p>
+{#if checked && !chat.works}
+  <p>To run scripts and create files in chat, set up a workspace on the server. See “Scripts and files” in the README.</p>
+{/if}
 <form class="sheet" onsubmit={save}>
   {#each hosts ?? [] as host, i (i)}
     <fieldset>

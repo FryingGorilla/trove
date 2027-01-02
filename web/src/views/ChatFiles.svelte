@@ -1,7 +1,8 @@
 <script>
   import { Download, FolderPlus, Check, Trash2 } from '@lucide/svelte';
   import { ago, size } from '../lib/ago.js';
-  import { address, keep, list, removeFile } from '../lib/workspace.js';
+  import { chat, removeAttachment } from '../lib/chat.svelte.js';
+  import { address, keep, list } from '../lib/workspace.js';
 
   // All that is in a chat's folder: what you attached and what was made there.
   let { folder } = $props();
@@ -20,14 +21,14 @@
   });
 
   async function remove(file) {
-    await removeFile(folder, file.path);
+    await removeAttachment(folder, file.path);
     await load();
   }
 </script>
 
 <div class="head">
   <h2>Files in this chat</h2>
-  {#if files?.length}<button type="button" class="small quiet" onclick={() => (tidying = !tidying)}>{tidying ? 'Done' : 'Edit'}</button>{/if}
+  {#if files?.length}<button type="button" class="small quiet" disabled={chat.busy} onclick={() => (tidying = !tidying)}>{tidying ? 'Done' : 'Edit'}</button>{/if}
 </div>
 {#if problem}
   <p class="error" role="alert">{problem}</p>
@@ -40,7 +41,7 @@
           <small class="muted clip">{kept[file.path] ? 'Also in Files → From chats' : `${size(file.size)} · ${ago(file.at)}`}</small>
         </a>
         {#if tidying}
-          <button type="button" class="quiet square" onclick={() => confirm(`Delete “${file.path}”?`) && remove(file)} aria-label="Delete {file.path}" title="Delete"><Trash2 size={16} /></button>
+          <button type="button" class="quiet square" disabled={chat.busy} onclick={() => confirm(`Delete “${file.path}”?`) && remove(file)} aria-label="Delete {file.path}" title="Delete"><Trash2 size={16} /></button>
         {:else}
           <button type="button" class="quiet square" disabled={!!kept[file.path]} onclick={async () => (kept[file.path] = (await keep(folder, file.path)).path)} aria-label="Keep {file.path} in Files" title="Keep in Files">{#if kept[file.path]}<Check size={16} />{:else}<FolderPlus size={16} />{/if}</button>
           <a class="button square" href={address(folder, file)} download={file.path.split('/').at(-1)} aria-label="Download {file.path}" title="Download"><Download size={16} /></a>

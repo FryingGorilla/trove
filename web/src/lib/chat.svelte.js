@@ -5,7 +5,7 @@
 import { local } from './zone.js';
 import { api, request, session } from './api.svelte.js';
 import { loadAttention } from './cache.svelte.js';
-import { forget, named, put } from './workspace.js';
+import { forget, named, put, removeFile } from './workspace.js';
 
 const remembered = () => localStorage.getItem('model') || '';
 
@@ -93,7 +93,7 @@ export function fresh(temporary = false) {
   line?.stop.abort();
   line = null;
   if (chat.folder && chat.id === null) forget(chat.folder);
-  Object.assign(chat, { id: null, messages: [], at: 0, busy: false, note: '', asks: [], editing: null, temporary, folder: '' });
+  Object.assign(chat, { id: null, text: '', files: [], messages: [], at: 0, busy: false, note: '', asks: [], editing: null, temporary, folder: '' });
 }
 addEventListener('pagehide', (event) => {
   if (event.persisted || !chat.temporary) return;
@@ -137,6 +137,22 @@ export async function removeMessage(index) {
   chat.messages.splice(index, 1);
   if (!chat.messages.every(empty)) await save();
   else await remove(chat.id);
+}
+
+// A deleted file should not come back as a broken link when the chat reopens.
+export async function removeAttachment(folder, path) {
+  await removeFile(folder, path);
+  if (folder !== chat.folder) return;
+  chat.files = chat.files.filter((file) => file.path !== path);
+  let changed = false;
+  for (const message of chat.messages) {
+    if (!message.files?.some((file) => file.path === path)) continue;
+    message.files = message.files.filter((file) => file.path !== path);
+    changed = true;
+  }
+  if (!changed) return;
+  if (chat.messages.every(empty)) await remove(chat.id);
+  else await save();
 }
 
 // What you attached goes to the chat's folder as it is, for scripts to work on.
