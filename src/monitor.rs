@@ -246,14 +246,19 @@ fn sample(dir: &Path, cpu: f32) -> Sample {
     }
 }
 
-fn newest_backup(dir: &Path) -> Option<Duration> {
-    std::fs::read_dir(dir.join("backups"))
-        .ok()?
-        .filter_map(|e| e.ok()?.metadata().ok()?.modified().ok()?.elapsed().ok())
-        .min()
+pub(crate) fn backup_warning(dir: &Path) -> Option<&'static str> {
+    // An unfinished snapshot can be newer than the last usable copy.
+    let recent = std::fs::read_dir(dir.join("backups")).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "db"))
+            .filter_map(|entry| entry.metadata().ok()?.modified().ok()?.elapsed().ok())
+            .any(|age| age <= Duration::from_secs(48 * 3600))
+    });
+    (!recent).then_some("No Trove database backup in the last two days.")
 }
 
-fn warnings(now: &Sample, backup: Option<Duration>, vault: Option<bool>) -> Vec<&'static str> {
+fn warnings(now: &Sample, backup: Option<&'static str>, vault: Option<bool>) -> Vec<&'static str> {
     [
         (now.plugged == Some(false), "The charger is not connected."),
         (now.battery.is_some_and(|b| b < 20.0), "The battery is low."),
@@ -263,14 +268,11 @@ fn warnings(now: &Sample, backup: Option<Duration>, vault: Option<bool>) -> Vec<
         ),
         (now.disk > 90.0, "The disk is nearly full."),
         (now.memory > 90.0, "Memory is nearly full."),
-        (
-            backup.is_none_or(|age| age > Duration::from_secs(48 * 3600)),
-            "No backup in the last two days.",
-        ),
         (vault == Some(false), "Vaultwarden is not answering."),
     ]
     .into_iter()
     .filter_map(|(on, text)| on.then_some(text))
+    .chain(backup)
     .collect()
 }
 
@@ -376,7 +378,7 @@ pub fn routes(dir: &Path) -> Router<Db> {
                     .and_then(|t| t.split('.').next()?.parse().ok())
                     .unwrap_or_default();
                 Result::Ok(Json(Status {
-                    warnings: warnings(&now, newest_backup(&dir), vault),
+                    warnings: warnings(&now, backup_warning(&dir), vault),
                     now,
                     history,
                     sensors: sensors(),

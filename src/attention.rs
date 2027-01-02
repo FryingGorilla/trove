@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::error::Result;
 use crate::prefs::secret;
 use crate::store::Db;
-use crate::{ai, inbox, pair, school, vault};
+use crate::{ai, inbox, monitor, pair, school, vault};
 
 fn count(n: usize, one: &str, many: &str) -> Option<String> {
     match n {
@@ -79,6 +79,7 @@ fn found(conn: &Connection, dir: &Path) -> Result<Map<String, Value>> {
     if backup["nearly_full"] == true {
         settings.push("The backup storage is nearly full".to_string());
     }
+    settings.extend(monitor::backup_warning(dir).map(String::from));
     settings.extend(vault::needs_you(conn, dir).map(String::from));
     if !secret(conn, "google.problem").is_empty() {
         settings.push("Google Calendar keeps failing to sync".to_string());
@@ -121,7 +122,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, db, _) = crate::app(dir.path()).unwrap();
         let conn = db.lock();
+        assert!(found(&conn, dir.path()).unwrap().contains_key("settings"));
+        let backups = dir.path().join("backups");
+        let copy = std::fs::File::create(backups.join("daily-2027-01-02.db")).unwrap();
         assert!(found(&conn, dir.path()).unwrap().is_empty());
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(49 * 3600);
+        copy.set_modified(old).unwrap();
+        std::fs::File::create(backups.join("daily-2027-01-04.tmp")).unwrap();
+        assert_eq!(
+            found(&conn, dir.path()).unwrap()["settings"],
+            json!(["No Trove database backup in the last two days."])
+        );
         let status = json!({ "state": "failed" }).to_string();
         keep_secret(&conn, "backup.status", &status).unwrap();
         conn.execute(
