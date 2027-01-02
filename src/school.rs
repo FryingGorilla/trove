@@ -50,6 +50,12 @@ pub const MODULE: Module = Module {
             subject TEXT NOT NULL, due TEXT NOT NULL, text TEXT NOT NULL,
             todo INTEGER NOT NULL, PRIMARY KEY (subject, due, text))",
         "CREATE TABLE school_edits (id TEXT PRIMARY KEY, day TEXT NOT NULL, change TEXT NOT NULL)",
+        // SQLite can reuse a deleted task's number.
+        "ALTER TABLE school_tasks ADD COLUMN assigned TEXT NOT NULL DEFAULT '';
+         UPDATE school_tasks SET todo=0 WHERE todo NOT IN (SELECT id FROM todos);
+         CREATE TRIGGER forget_school_task AFTER DELETE ON todos BEGIN
+             UPDATE school_tasks SET todo=0 WHERE todo=old.id;
+         END",
     ],
     tables: &["school_choices", "school_tasks", "school_edits"],
     routes,
@@ -275,6 +281,8 @@ pub struct Sheet {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Homework {
+    #[serde(default)]
+    assigned: String,
     pub subject: String,
     pub due: String,
     pub text: String,
@@ -767,12 +775,14 @@ fn grades(page: &str) -> Stuudium {
                 let text = text.strip_prefix(&label).unwrap_or(&text).trim();
                 let Some(by) = due(lesson, &by) else { continue };
                 let by = by.to_string();
-                let again = found
-                    .homework
-                    .iter()
-                    .any(|h| h.subject == subject && h.due == by && h.text == text);
-                if !text.is_empty() && !again {
+                let again = found.homework.iter().any(|h| {
+                    subject_name(&h.subject) == subject_name(&subject)
+                        && h.due == by
+                        && wording(&h.text) == wording(text)
+                });
+                if real_work(text) && !again {
                     found.homework.push(Homework {
+                        assigned: lesson.to_string(),
                         subject: subject.clone(),
                         due: by,
                         text: text.into(),
@@ -798,77 +808,199 @@ fn grades(page: &str) -> Stuudium {
     found
 }
 
-fn task_title(subject: &str, text: &str) -> String {
-    format!("{subject}: {text}").chars().take(200).collect()
+fn wording(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['.', '!'])
+        .to_lowercase()
 }
 
-/// Homework still ahead becomes a task, once: one you delete or tick off is not
-/// made again, and one the teacher rewords is renamed.
-fn homework_tasks(db: &Db, homework: &[Homework], today: &str) -> crate::error::Result<()> {
-    let ahead = || homework.iter().filter(|h| h.due.as_str() >= today);
-    for work in ahead() {
-        let (title, by_hand) = {
-            let conn = db.lock();
-            let mut links = conn
-                .prepare("SELECT text, todo FROM school_tasks WHERE subject = ?1 AND due = ?2")?;
-            let links: Vec<(String, i64)> = links
-                .query_map((&work.subject, &work.due), |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            if links.iter().any(|(text, _)| *text == work.text) {
+fn real_work(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+        && !matches!(
+            wording(text).as_str(),
+            "puudub"
+                | "pole"
+                | "ei ole"
+                | "kodutöö puudub"
+                | "kodust tööd ei ole"
+                | "none"
+                | "no homework"
+        )
+}
+
+fn subject_name(subject: &str) -> String {
+    let lower = wording(subject);
+    if lower.contains("rühm") || lower.contains("grupp") || lower.contains("group") {
+        return lower
+            .split(['(', '[', ','])
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+    }
+    lower
+}
+
+impl Homework {
+    fn title(&self) -> String {
+        let title = format!("{}: {}", self.subject, self.text);
+        if title.chars().count() <= 72 {
+            return title;
+        }
+        let short: String = title.chars().take(71).collect();
+        let short = short.rsplit_once(' ').map_or(&short[..], |(words, _)| {
+            if words.chars().count() > 40 {
+                words
+            } else {
+                &short
+            }
+        });
+        format!("{short}…")
+    }
+
+    fn notes(&self) -> &str {
+        if self.title().ends_with('…') {
+            &self.text
+        } else {
+            ""
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.due == other.due
+            && subject_name(&self.subject) == subject_name(&other.subject)
+            && wording(&self.text) == wording(&other.text)
+    }
+
+    // Prefer the lesson on which the work was set. Older links only have a due day.
+    fn follows(&self, old: &Self) -> bool {
+        if subject_name(&self.subject) != subject_name(&old.subject) {
+            return false;
+        }
+        if !self.assigned.is_empty() && !old.assigned.is_empty() {
+            return self.assigned == old.assigned;
+        }
+        self.due == old.due
+            || wording(&self.text) == wording(&old.text)
+                && day(&self.due)
+                    .zip(day(&old.due))
+                    .is_some_and(|(a, b)| (a - b).num_days().abs() <= 21)
+    }
+}
+
+fn homework_tasks(db: &Db, homework: &[Homework], today: &str) -> Result<()> {
+    sync_work(db, homework, today, None)
+}
+
+fn sync_work(db: &Db, homework: &[Homework], today: &str, only: Option<&Homework>) -> Result<()> {
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let mut links = tx
+        .prepare("SELECT subject,due,text,assigned,todo FROM school_tasks")?
+        .query_map([], |r| {
+            Ok((
+                Homework {
+                    subject: r.get(0)?,
+                    due: r.get(1)?,
+                    text: r.get(2)?,
+                    assigned: r.get(3)?,
+                },
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut handled: Vec<&Homework> = Vec::new();
+    for work in homework.iter().filter(|w| {
+        w.due.as_str() >= today && real_work(&w.text) && only.is_none_or(|one| one.same(w))
+    }) {
+        if handled.iter().any(|w| w.same(work)) {
+            continue;
+        }
+        handled.push(work);
+        let exact = links.iter().position(|(old, _)| {
+            old.subject == work.subject && old.due == work.due && old.text == work.text
+        });
+        let same = exact.or_else(|| links.iter().position(|(old, _)| work.same(old)));
+        // Two separate exercises can share a deadline. Only move a unique match.
+        let matched = same.or_else(|| {
+            let mut candidates = links
+                .iter()
+                .enumerate()
+                .filter(|(_, (old, _))| work.follows(old) && !homework.iter().any(|h| h.same(old)));
+            let (i, _) = candidates.next()?;
+            candidates.next().is_none().then_some(i)
+        });
+        let title = work.title();
+        let todo = if let Some(i) = matched {
+            let (old, id) = &links[i];
+            if exact.is_some() && !old.assigned.is_empty() && old.assigned == work.assigned {
                 continue;
             }
-            let title = task_title(&work.subject, &work.text);
-            // Words that are gone from the page: these took their place.
-            let gone = links.iter().find(|(text, _)| {
-                !ahead().any(|h| h.subject == work.subject && h.due == work.due && h.text == *text)
-            });
-            if let Some((was, todo)) = gone {
-                // A title you changed yourself stays yours.
-                conn.execute(
-                    "UPDATE todos SET title = ?1 WHERE id = ?2 AND title = ?3 AND done_at = ''",
-                    (&title, todo, task_title(&work.subject, was)),
-                )?;
-                conn.execute(
-                    "UPDATE school_tasks SET text = ?4 WHERE subject = ?1 AND due = ?2 AND text = ?3",
-                    (&work.subject, &work.due, was, &work.text),
-                )?;
-                continue;
-            }
-            let by_hand: Option<i64> = conn
+            let id = *id;
+            let legacy: String = format!("{}: {}", old.subject, old.text)
+                .chars()
+                .take(200)
+                .collect();
+            // Leave edits by the pupil, completed tasks and deletions alone.
+            tx.execute(
+                "UPDATE todos SET
+                title=CASE WHEN title IN (?1,?2) THEN ?3 ELSE title END,
+                due=CASE WHEN due=?4 THEN ?5 ELSE due END,
+                notes=CASE WHEN notes='' OR notes=?6 THEN ?7 ELSE notes END
+                WHERE id=?8 AND done_at='' AND list='school'",
+                (
+                    &legacy,
+                    old.title(),
+                    &title,
+                    &old.due,
+                    &work.due,
+                    &old.text,
+                    work.notes(),
+                    id,
+                ),
+            )?;
+            tx.execute(
+                "DELETE FROM school_tasks WHERE subject=?1 AND due=?2 AND text=?3",
+                (&old.subject, &old.due, &old.text),
+            )?;
+            links.swap_remove(i);
+            id
+        } else {
+            let by_hand = tx
                 .query_row(
-                    "SELECT id FROM todos WHERE title = ?1 AND due = ?2 LIMIT 1",
-                    (&title, &work.due),
+                    "SELECT id FROM todos WHERE title=?1 AND due=?2 AND notes=?3 LIMIT 1",
+                    (&title, &work.due, work.notes()),
                     |r| r.get(0),
                 )
                 .optional()?;
-            (title, by_hand)
-        };
-        let todo = match by_hand {
-            Some(id) => id,
-            None => {
-                let long = work.subject.chars().count() + work.text.chars().count() + 2 > 200;
-                crate::todos::insert(
-                    db,
-                    &crate::todos::New {
-                        title,
-                        due: work.due.clone(),
-                        list: "school".into(),
-                        notes: if long {
-                            work.text.clone()
-                        } else {
-                            String::new()
-                        },
-                        ..Default::default()
-                    },
-                )?
+            if let Some(id) = by_hand {
+                id
+            } else {
+                tx.execute(
+                    "INSERT INTO todos(title,due,list,notes) VALUES(?1,?2,'school',?3)",
+                    (&title, &work.due, work.notes()),
+                )?;
+                tx.last_insert_rowid()
             }
         };
-        db.lock().execute(
-            "INSERT INTO school_tasks VALUES (?1, ?2, ?3, ?4)",
-            (&work.subject, &work.due, &work.text, todo),
+        tx.execute(
+            "INSERT INTO school_tasks(subject,due,text,todo,assigned) VALUES(?1,?2,?3,?4,?5)",
+            (&work.subject, &work.due, &work.text, todo, &work.assigned),
         )?;
     }
+    tx.commit()?;
     Ok(())
+}
+
+async fn add_work(State(db): State<Db>, Json(work): Json<Homework>) -> Result<StatusCode> {
+    let (marks, _): (Stuudium, _) = cached(&db.lock(), "stuudium");
+    if !marks.homework.iter().any(|w| w.same(&work)) {
+        return Err(Error::Bad("Refresh the homework first".into()));
+    }
+    sync_work(&db, &marks.homework, "", Some(&work))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn student(page: &str) -> Option<String> {
@@ -2033,6 +2165,7 @@ fn routes() -> Router<Db> {
         .route("/api/school/events", get(events))
         .route("/api/school/choose", post(choose))
         .route("/api/school/lesson", post(revise))
+        .route("/api/school/homework", post(add_work))
         .route(addon::DOOR, get(needed).put(sign_in))
 }
 
@@ -2059,6 +2192,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, db, _) = crate::app(dir.path()).unwrap();
         let work = |text: &str, due: &str| Homework {
+            assigned: String::new(),
             subject: "Maths".into(),
             due: due.into(),
             text: text.into(),
@@ -2090,6 +2224,59 @@ mod tests {
         ];
         homework_tasks(&db, &two, "2026-12-29").unwrap();
         assert_eq!(titles(), ["Maths: essay"]);
+    }
+
+    #[test]
+    fn moved_work_across_groups_and_reused_task_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let work = |group: &str, due: &str, text: &str| Homework {
+            assigned: "2030-10-01".into(),
+            subject: format!("Art ({group} rühm)"),
+            due: format!("2030-10-{due}"),
+            text: text.into(),
+        };
+        let sync = |items: &[Homework]| homework_tasks(&db, items, "2030-10-01").unwrap();
+        let count = || {
+            db.lock()
+                .query_row("SELECT count(*) FROM todos", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let a = "Sketch the museum courtyard";
+        sync(&[
+            work("I", "12", a),
+            work("II", "12", a),
+            work("I", "12", "Puudub."),
+            work("I", "12", "–"),
+        ]);
+        assert_eq!(count(), 1);
+        let full = "Sketch the courtyard and label the trees. Bring pencils, paper and a clipboard for the next outdoor lesson.";
+        sync(&[work("I", "15", full)]);
+        assert_eq!(count(), 1);
+        let (due, title, notes): (String, String, String) = db
+            .lock()
+            .query_row("SELECT due,title,notes FROM todos", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(due, "2030-10-15");
+        assert_eq!(notes, full);
+        assert!(title.chars().count() <= 72);
+        db.lock().execute("DELETE FROM todos", []).unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO todos(title,list,due) VALUES('Packing','school','2030-10-15')",
+                [],
+            )
+            .unwrap();
+        sync(&[work("II", "17", a)]);
+        assert_eq!(count(), 1);
+        assert_eq!(
+            db.lock()
+                .query_row("SELECT due FROM todos", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "2030-10-15"
+        );
     }
 
     #[test]

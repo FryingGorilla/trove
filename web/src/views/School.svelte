@@ -173,7 +173,7 @@
   $effect(() => () => (adding = false));
 
   async function addTask(work, i) {
-    await api('POST', 'todos', { title: `${work.subject}: ${work.text}`.slice(0, 200), due: work.due, list: 'school' });
+    await api('POST', 'school/homework', work);
     added = [...added, i];
   }
 
