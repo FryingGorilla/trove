@@ -2,6 +2,9 @@
   import { Bell, BellOff, Send } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache, loadSubscription } from '../lib/cache.svelte.js';
+  import Waiting from './Waiting.svelte';
+
+  let { refresh } = $props();
 
   // Push needs a secure page: https, or this computer itself.
   const able = 'serviceWorker' in navigator && 'PushManager' in window && isSecureContext;
@@ -13,6 +16,7 @@
   const mine = $derived(cache.subscription);
   let busy = $state(false);
   let said = $state('');
+  let failed = $state(false);
 
   async function load() {
     cache.notify = await api('GET', 'notify');
@@ -20,8 +24,12 @@
     await loadSubscription();
   }
 
+  let loaded = false;
   $effect(() => {
-    load();
+    refresh;
+    if (loaded) return;
+    failed = false;
+    load().then(() => (loaded = true), () => (failed = true));
   });
 
   async function attempt(work) {
@@ -107,6 +115,8 @@
       <label class="inline"><input type="checkbox" bind:checked={settings.quiet} />Quiet outside waking hours</label>
       <label class="inline"><input type="checkbox" bind:checked={settings.titles} />Show names (they appear on the lock screen)</label>
     </div>
+  {:else}
+    <Waiting {failed} rows={11} />
   {/if}
   {#if said}<p role="status">{said}</p>{/if}
 </section>

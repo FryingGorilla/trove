@@ -2,20 +2,23 @@
   import { LogIn, LogOut } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
 
   const names = { claude: 'Claude', codex: 'Codex' };
+  let failed = $state(false);
   let accounts = $derived(cache.accounts);
   // The sign-in in progress: { id, output, ended }.
   let signing = $state(null);
   let code = $state('');
   let socket;
 
-  const load = () => api('GET', 'ai/accounts').then((a) => (cache.accounts = a), () => {});
+  const load = () => api('GET', 'ai/accounts').then((a) => (cache.accounts = a), () => (failed = true));
 
   $effect(() => {
     refresh;
+    failed = false;
     load();
   });
 
@@ -71,7 +74,11 @@
     <li>
       <div class="line account">
         <strong>{name}</strong>
-        <span class={['badge', { good: accounts?.[id] === true }]}>{!accounts ? 'checking…' : accounts[id] === null ? 'not installed' : accounts[id] ? 'signed in' : 'signed out'}</span>
+        {#if !accounts && !failed}
+          <Waiting inline text="Checking…" />
+        {:else}
+          <span class={['badge', { good: accounts?.[id] === true }]}>{!accounts ? 'unavailable' : accounts[id] === null ? 'not installed' : accounts[id] ? 'signed in' : 'signed out'}</span>
+        {/if}
         {#if accounts?.[id] === true}<button class="quiet small row-end" onclick={() => signOut(id)}><LogOut size={15} />Sign out</button>{/if}
         {#if accounts?.[id] === false}<button class="small row-end" onclick={() => start(id)}><LogIn size={15} />Sign in</button>{/if}
       </div>

@@ -3,11 +3,13 @@
   import { api } from '../lib/api.svelte.js';
   import { chat, loadModels } from '../lib/chat.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
   const form = (found) => found.map((h) => ({ ...h, token: '' }));
   let hosts = $state(cache.hosts && form(cache.hosts));
   let said = $state('');
+  let failed = $state(false);
   let checked = $state(localStorage.getItem('workspace') !== null);
 
   async function load() {
@@ -15,7 +17,8 @@
   }
   $effect(() => {
     refresh;
-    load().catch(() => {});
+    failed = false;
+    load().catch(() => (failed = true));
     loadModels().then(() => (checked = true), () => {});
   });
 
@@ -57,7 +60,7 @@
       <button type="button" class="small quiet" onclick={() => remove(i)}><Trash2 size={14} />Forget</button>
     </fieldset>
   {:else}
-    <p class="muted">{hosts ? 'None yet.' : 'Loading…'}</p>
+    {#if hosts}<p class="muted">None yet.</p>{:else}<Waiting {failed} spinner={false} rows={4} />{/if}
   {/each}
   <div class="row">
     <button type="button" onclick={add} disabled={!hosts}><Plus size={16} />Add a computer</button>

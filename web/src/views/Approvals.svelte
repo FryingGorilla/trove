@@ -4,15 +4,18 @@
   import { api } from '../lib/api.svelte.js';
   import { cache, loadApprovals as load } from '../lib/cache.svelte.js';
   import ModelPicker from './ModelPicker.svelte';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
   const rules = $derived(cache.approvals?.rules);
   const reviewer = $derived(cache.approvals?.reviewer);
   let problem = $state('');
+  let failed = $state(false);
 
   $effect(() => {
     refresh;
-    load().catch(() => {});
+    failed = false;
+    load().catch(() => (failed = true));
   });
 
   async function run(work) {
@@ -40,7 +43,7 @@
       <button class="small quiet" onclick={() => forget(r.rule)} aria-label="Stop allowing {r.says}"><Trash2 size={14} />Remove</button>
     </li>
   {:else}
-    <li class="muted">{rules ? 'Nothing yet. “Always allow” on a question adds it here.' : 'Loading…'}</li>
+    <li class="muted">{#if rules}Nothing yet. “Always allow” on a question adds it here.{:else}<Waiting inline {failed} />{/if}</li>
   {/each}
 </ul>
 {#if problem}<p class="error" role="alert">{problem}</p>{/if}

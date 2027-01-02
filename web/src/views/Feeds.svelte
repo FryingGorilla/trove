@@ -3,8 +3,10 @@
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { importFiles } from '../lib/import.js';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
+  let failed = $state(false);
 
   const feeds = $derived(cache.feeds ?? []);
   let name = $state('');
@@ -15,7 +17,8 @@
 
   $effect(() => {
     refresh;
-    load();
+    failed = false;
+    load().catch(() => (failed = true));
   });
 
   async function follow(event) {
@@ -45,6 +48,9 @@
 </script>
 
 <h2>Google Calendar and other calendars</h2>
+{#if !cache.feeds}
+  <Waiting {failed} text="Loading calendars…" rows={2} spinner={false} />
+{/if}
 <ul>
   {#each feeds as feed (feed.id)}
     <li class="line">

@@ -3,13 +3,16 @@
   import { Bug, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
+  let failed = $state(false);
 
-  const load = () => api('GET', 'errors').then((e) => (cache.errors = e), () => {});
+  const load = () => api('GET', 'errors').then((e) => (cache.errors = e), () => (failed = true));
 
   $effect(() => {
     refresh;
+    failed = false;
     load();
   });
 
@@ -34,4 +37,12 @@
       <button class="quiet" onclick={clear}><Trash2 size={15} />Clear</button>
     {/if}
   </details>
+{:else}
+  <div class="icon unread"><Bug size={17} />Error log <Waiting inline {failed} text="· loading…" /></div>
 {/if}
+
+<style>
+  .unread {
+    padding: 0.5rem 0;
+  }
+</style>

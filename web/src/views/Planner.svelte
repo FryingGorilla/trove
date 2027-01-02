@@ -2,6 +2,7 @@
   import { api } from '../lib/api.svelte.js';
   import { cache, loadGoogle } from '../lib/cache.svelte.js';
   import { long, minute } from '../lib/time.js';
+  import Waiting from './Waiting.svelte';
 
   // How you like your days, and your own standing instructions.
   let { refresh } = $props();
@@ -9,10 +10,12 @@
   // A copy to type into; the cache holds what the server last said.
   let settings = $state(cache.planner && { ...cache.planner });
   let saved = $state(false);
+  let failed = $state(false);
 
   $effect(() => {
     refresh;
-    api('GET', 'planner').then((s) => (settings = { ...(cache.planner = s) }));
+    failed = false;
+    api('GET', 'planner').then((s) => (settings = { ...(cache.planner = s) }), () => (failed = true));
     loadGoogle();
   });
 
@@ -44,4 +47,7 @@
     <label class="inline"><input type="checkbox" bind:checked={settings.copy_tasks} />Copy timed tasks to Google Calendar</label>
   </form>
   {#if cache.google}<p class="muted">Google Calendar is {cache.google.connected ? "connected" : "set up under General"}.</p>{/if}
+{:else}
+  <h2>Your days</h2>
+  <Waiting {failed} rows={12} />
 {/if}

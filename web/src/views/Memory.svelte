@@ -2,6 +2,7 @@
   import { Plus, Trash2 } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
+  import Waiting from './Waiting.svelte';
 
   // What the models have picked up about you. Everything in it is here to edit.
   let { refresh } = $props();
@@ -9,6 +10,7 @@
   const memory = $derived(cache.memory);
   let fresh = $state('');
   let kind = $state('routine');
+  let failed = $state(false);
 
   const KINDS = { routine: 'routine', preference: 'preference', chat: 'chat style', goal: 'goal', fact: 'fact' };
   const GROUPS = [
@@ -21,7 +23,8 @@
 
   $effect(() => {
     refresh;
-    load();
+    failed = false;
+    load().catch(() => (failed = true));
   });
 
   async function configure(values) {
@@ -87,4 +90,7 @@
     <input bind:value={fresh} placeholder="I like a walk after eating" aria-label="Add to memory" />
     <button><Plus size={16} />Add</button>
   </form>
+{:else}
+  <h2>Memory</h2>
+  <Waiting {failed} spinner={false} rows={5} />
 {/if}

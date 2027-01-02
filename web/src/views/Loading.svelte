@@ -1,13 +1,13 @@
 <script>
   import { LoaderCircle } from '@lucide/svelte';
 
-  let { label, rows = 3 } = $props();
+  let { label, rows = 3, spinner = true } = $props();
 </script>
 
 <div class="skeleton" role="status" aria-label={label}>
   {#each Array(rows) as _, i (i)}
     <div aria-hidden="true">
-      <span class="icon-slot">{#if i === 0}<LoaderCircle size={18} />{/if}</span>
+      <span class="icon-slot">{#if spinner && i === 0}<LoaderCircle size={18} />{/if}</span>
       <span class="title-slot"></span>
       <span class="detail-slot"></span>
     </div>

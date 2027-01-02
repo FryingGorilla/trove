@@ -63,6 +63,12 @@
   }
 </script>
 
+<div class="segment wide" role="group" aria-label="Settings part">
+  {#each [['general', 'General'], ['planner', 'Planner & AI'], ['server', 'Server']] as [value, label] (value)}
+    <button aria-pressed={part === value} onclick={() => show(value)}>{label}</button>
+  {/each}
+</div>
+
 {#if otherWarnings.length}<p class="why-dot">{otherWarnings.join(' · ')}</p>{/if}
 {#if vaultWarning && part !== 'server'}
   <div class="why-dot row">
@@ -70,12 +76,6 @@
     <button onclick={openVault}>Go to Password manager</button>
   </div>
 {/if}
-
-<div class="segment wide" role="group" aria-label="Settings part">
-  {#each [['general', 'General'], ['planner', 'Planner & AI'], ['server', 'Server']] as [value, label] (value)}
-    <button aria-pressed={part === value} onclick={() => show(value)}>{label}</button>
-  {/each}
-</div>
 
 <div class="settings-grid {part}">
 {#if part === 'general'}
@@ -100,8 +100,8 @@
     <section class="card"><Feeds {refresh} /></section>
   </div>
   <div class="connections">
-    <Notify />
-    <Google />
+    <Notify {refresh} />
+    <Google {refresh} />
   </div>
   <div>
     <section class="card"><Devices {refresh} /></section>

@@ -3,15 +3,18 @@
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import Chart from './Chart.svelte';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
   const server = $derived(cache.status);
+  let failed = $state(false);
   let hours = $state(cache.status?.hours ?? 24);
 
   $effect(() => {
     refresh;
+    failed = false;
     const range = hours;
-    const load = () => api('GET', `status?hours=${range}`).then((s) => (cache.status = { ...s, hours: range }), () => {});
+    const load = () => api('GET', `status?hours=${range}`).then((s) => (cache.status = { ...s, hours: range }), () => (failed = true));
     load();
     const timer = setInterval(load, 15_000);
     return () => clearInterval(timer);
@@ -71,4 +74,7 @@
       </ul>
     </details>
   {/if}
+{:else}
+  <h2>Server</h2>
+  <Waiting {failed} rows={11} />
 {/if}

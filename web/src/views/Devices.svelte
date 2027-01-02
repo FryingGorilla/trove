@@ -3,8 +3,10 @@
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { since } from '../lib/ago.js';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
+  let failed = $state(false);
   const devices = $derived(cache.devices);
   let name = $state('');
   let made = $state(null);
@@ -13,7 +15,8 @@
   const load = async () => (cache.devices = await api('GET', 'devices'));
   $effect(() => {
     refresh;
-    load().catch(() => {});
+    failed = false;
+    load().catch(() => (failed = true));
   });
 
   async function add(event) {
@@ -40,6 +43,9 @@
 
 <h2><KeyRound size={14} /> Devices and apps</h2>
 <p class="muted">The phone app gets its own token when you sign in. Make one here for a file sync app (as its password).</p>
+{#if !cache.devices}
+  <Waiting {failed} text="Loading devices…" rows={2} spinner={false} />
+{/if}
 <ul>
   {#each devices ?? [] as device (device.id)}
     <li class="line">

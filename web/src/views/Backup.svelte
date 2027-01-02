@@ -2,12 +2,14 @@
   import { local } from '../lib/zone.js';
   import { CloudUpload, Play, Trash2 } from '@lucide/svelte';
   import { api, request } from '../lib/api.svelte.js';
+  import Waiting, { remember } from './Waiting.svelte';
 
   let { refresh } = $props();
 
   let backup = $state(null);
   let unavailable = $state(false);
   let loading = $state(false);
+  const arrived = $derived(!!backup && !unavailable);
   const configured = $derived(backup?.configured);
   const status = $derived(backup?.status || {});
   const success = $derived(status.success);
@@ -117,12 +119,12 @@
   const bytes = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.ceil(b / 1e3)} kB`);
 </script>
 
-<h2><CloudUpload size={14} /> Copies off the device</h2>
-{#if unavailable}
+<h2 {@attach remember('backup', arrived)}><CloudUpload size={14} /> Copies off the device</h2>
+{#if unavailable && !loading}
   <p class="error" role="alert">Could not check the backup destination. Check again before sending or changing it.</p>
   <button onclick={load} disabled={loading}>Check again</button>
-{:else if !backup}
-  <p class="muted">Checking backups…</p>
+{:else if !backup || unavailable}
+  <Waiting text="Checking backups…" spinner={false} space="backup" rows={6} />
 {:else}
   {#if !backup.installed}
     <p class="error">rclone is not installed on the server. Run the server setup again, or <code>apk add rclone</code>.</p>

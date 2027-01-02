@@ -2,6 +2,9 @@
   import { Check, Copy, Unlink } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache, loadGoogle } from '../lib/cache.svelte.js';
+  import Waiting from './Waiting.svelte';
+
+  let { refresh } = $props();
 
   const google = $derived(cache.google);
   let url = $state('');
@@ -9,9 +12,17 @@
   let said = $state('');
   let copied = $state(false);
   let box = $state(null);
+  let asked = $state(false);
 
+  let loaded = false;
   $effect(() => {
-    loadGoogle();
+    refresh;
+    if (loaded) return;
+    asked = false;
+    loadGoogle().then(() => {
+      asked = true;
+      loaded = !!cache.google;
+    });
   });
 
   async function copy() {
@@ -71,6 +82,8 @@
       </li>
     </ol>
     <p class="muted">The script holds a key made for this server. Keep it and the address to yourself.</p>
+  {:else}
+    <Waiting failed={asked} spinner={false} rows={5} />
   {/if}
   {#if said}<p role="status">{said}</p>{/if}
 </section>

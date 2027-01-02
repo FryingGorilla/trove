@@ -11,6 +11,7 @@
   import { since } from '../lib/ago.js';
   import { api } from '../lib/api.svelte.js';
   import { run } from '../lib/terminal.svelte.js';
+  import Waiting, { remember } from './Waiting.svelte';
 
   let { refresh, warning } = $props();
   let checkedWarning = $state();
@@ -24,10 +25,13 @@
   let keyMessage = $state('');
   let revealing = $state(false);
   let unavailable = $state(false);
+  let loading = $state(false);
+  const arrived = $derived(!!vault && !unavailable && checkedWarning === warning);
 
   async function load() {
     const reason = warning;
     const request = ++latest;
+    loading = true;
     try {
       const current = await api('GET', 'vault');
       if (request !== latest) return;
@@ -39,6 +43,8 @@
       if (request !== latest) return;
       unavailable = true;
       hide();
+    } finally {
+      if (request === latest) loading = false;
     }
   }
 
@@ -131,15 +137,15 @@
   }
 </script>
 
-<h2><Lock size={14} /> Password manager</h2>
+<h2 {@attach remember('vault', arrived)}><Lock size={14} /> Password manager</h2>
 {#if warning && (unavailable || !vault || checkedWarning !== warning)}
   <p class="error icon" role="alert"><TriangleAlert size={16} />{warning}.</p>
 {/if}
-{#if unavailable}
+{#if unavailable && !loading}
   <p role="alert">Could not check the vault.</p>
   <button onclick={load}>Try again</button>
-{:else if !vault}
-  <p class="muted">Looking…</p>
+{:else if !vault || unavailable}
+  <Waiting text="Looking…" space="vault" rows={8} />
 {:else}
   {#if vault.recovering}
     <p class="error" role="alert">Setup or recovery is unfinished. Daily copies are paused.</p>

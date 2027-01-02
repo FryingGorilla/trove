@@ -3,14 +3,17 @@
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { local } from '../lib/zone.js';
+  import Waiting from './Waiting.svelte';
 
   let { refresh } = $props();
 
   const about = $derived(cache.version);
+  let failed = $state(false);
 
   $effect(() => {
     refresh;
-    api('GET', 'version').then((a) => (cache.version = a), () => {});
+    failed = false;
+    api('GET', 'version').then((a) => (cache.version = a), () => (failed = true));
   });
 
   // "1a2b3c4 2026-12-30": the commit and its day.
@@ -35,4 +38,6 @@
       </ul>
     </details>
   {/if}
+{:else}
+  <Waiting {failed} spinner={false} rows={2} />
 {/if}
