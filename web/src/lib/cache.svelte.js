@@ -6,7 +6,7 @@ import { follow } from './theme.svelte.js';
 
 // What was last loaded, so that changing tabs shows it at once instead of an
 // empty page. null means not loaded yet, which is not the same as empty.
-export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, subscription: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, pairing: null, brief: null, attention: {}, hosts: null, approvals: null, devices: null, vault: null, backup: null, version: null });
+export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, subscription: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, pairing: null, brief: null, attention: {}, hosts: null, approvals: null, devices: null, backup: null, version: null });
 
 // Keep the right on/off button in view while the server is asked again.
 export async function loadSubscription() {
@@ -72,11 +72,16 @@ export const loadApprovals = async () => {
 };
 
 // What waits for you, by page: the menu's dots.
-export const loadAttention = () =>
-  api('GET', 'attention').then(
-    (found) => (cache.attention = found),
-    () => {},
-  );
+let attentionRequest = 0;
+export async function loadAttention() {
+  const request = ++attentionRequest;
+  try {
+    const found = await api('GET', 'attention');
+    if (request === attentionRequest) cache.attention = found;
+  } catch {
+    // Keep the last known reasons while the server is unreachable.
+  }
+}
 
 // Every page's first contents are fetched before it is opened, so that it does
 // not fill in while you look at it.
@@ -113,7 +118,6 @@ export function prefetch() {
   get('errors', 'errors');
   get('devices', 'devices');
   get('hosts', 'ai/hosts');
-  get('vault', 'vault');
   get('backup', 'backup');
   get('version', 'version');
   api('GET', 'status?hours=24').then((s) => (cache.status ??= { ...s, hours: 24 }), () => {});

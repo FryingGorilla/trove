@@ -1,4 +1,6 @@
 <script>
+  import { tick } from 'svelte';
+  import { cache } from '../lib/cache.svelte.js';
   import { Download, LogOut, Monitor, Moon, Smartphone, Sun, Upload } from '@lucide/svelte';
   import { api, setSignedIn } from '../lib/api.svelte.js';
   import { setTheme, theme } from '../lib/theme.svelte.js';
@@ -20,6 +22,18 @@
   let { refresh } = $props();
   let message = $state('');
   let part = $state(localStorage.getItem('settings-part') || 'general');
+
+  const warnings = $derived(cache.attention.settings ?? []);
+  const vaultWarning = $derived(warnings.find((why) => /\bvault(?:warden)?\b/i.test(why)));
+  const otherWarnings = $derived(warnings.filter((why) => why !== vaultWarning));
+  let passwordManager = $state();
+
+  async function openVault() {
+    show('server');
+    await tick();
+    passwordManager?.focus({ preventScroll: true });
+    passwordManager?.scrollIntoView({ block: 'start' });
+  }
 
   function show(value) {
     part = value;
@@ -48,6 +62,14 @@
     message = 'Restored.';
   }
 </script>
+
+{#if otherWarnings.length}<p class="why-dot">{otherWarnings.join(' · ')}</p>{/if}
+{#if vaultWarning && part !== 'server'}
+  <div class="why-dot row">
+    <span>{vaultWarning}.</span>
+    <button onclick={openVault}>Go to Password manager</button>
+  </div>
+{/if}
 
 <div class="segment wide" role="group" aria-label="Settings part">
   {#each [['general', 'General'], ['planner', 'Planner & AI'], ['server', 'Server']] as [value, label] (value)}
@@ -106,7 +128,7 @@
 {:else}
   <div>
     <section class="card"><About {refresh} /></section>
-    <section class="card"><Vault {refresh} /></section>
+    <section class="card" tabindex="-1" bind:this={passwordManager}><Vault {refresh} warning={vaultWarning} /></section>
   </div>
   <div>
     <section class="card"><Backup {refresh} /></section>

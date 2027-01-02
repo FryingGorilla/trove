@@ -3,7 +3,8 @@
 //! `vaultwarden.json` in the data directory; Trove has no rights over the
 //! system and changes nothing itself. To move in an existing vault, Trove only
 //! keeps the upload: the same script puts it in place.
-use std::os::unix::fs::MetadataExt;
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -110,6 +111,50 @@ pub fn newest_copy(copies: &Path) -> Option<(String, i64)> {
         .max_by_key(|(_, at)| *at)
 }
 
+// A legacy installation can have good backups in a directory that only
+// the administrator can enter. Don't describe a failed check as a loss.
+fn inspect_copies(copies: &Path) -> std::io::Result<Option<(String, i64)>> {
+    let mut newest = None;
+    for folder in std::fs::read_dir(copies)? {
+        let folder = folder?;
+        let kind = folder.file_type()?;
+        if kind.is_symlink() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        let Ok(day) = folder.file_name().into_string() else {
+            continue;
+        };
+        let db = match folder.path().join("db.sqlite3").symlink_metadata() {
+            Ok(db) => db,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if db.is_symlink() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if !db.is_file() || db.len() == 0 {
+            continue;
+        }
+        // Seeing a timestamp doesn't mean Trove can read the file to send
+        // it off the device. Check access without reading the contents.
+        let opened = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(folder.path().join("db.sqlite3"))?
+            .metadata()?;
+        if opened.is_file()
+            && opened.len() > 0
+            && newest.as_ref().is_none_or(|(_, at)| opened.mtime() > *at)
+        {
+            newest = Some((day, opened.mtime()));
+        }
+    }
+    Ok(newest)
+}
+
 /// What is wrong with the copies: the newest one `here`, and the one known to be
 /// `away` from this device. They are made since `set_up`.
 fn overdue(set_up: i64, here: Option<i64>, away: Option<i64>, now: i64) -> Option<&'static str> {
@@ -129,19 +174,57 @@ pub fn needs_you(conn: &Connection, dir: &Path) -> Option<&'static str> {
     if !Path::new("/etc/init.d/vaultwarden").exists() {
         return None;
     }
-    let copies = Path::new(COPIES);
-    // Set up only now, it has had no night yet. Once a copy was made, and with it
-    // the folder above, there is no excuse for none.
-    let set_up = match copies.parent().is_some_and(Path::exists) {
-        true => 0,
-        false => made(&dir.join("vaultwarden.json")).unwrap_or_default(),
-    };
-    overdue(
-        set_up,
-        newest_copy(copies).map(|(_, at)| at),
+    backup_status(
+        Path::new(COPIES),
+        dir,
         offsite::vault_sent(conn),
         chrono::Utc::now().timestamp(),
     )
+    .warning
+}
+
+#[derive(Default)]
+struct BackupStatus {
+    copied: Option<i64>,
+    warning: Option<&'static str>,
+    unreadable: bool,
+}
+
+fn backup_status(copies: &Path, dir: &Path, sent: Option<i64>, now: i64) -> BackupStatus {
+    let (copied, since) = match inspect_copies(copies) {
+        Ok(newest) => (newest.map(|(_, at)| at), 0),
+        // A new installation may not yet have a folder for its first export.
+        Err(e) if e.kind() == ErrorKind::NotFound && !copies.exists() => {
+            // The parent is created by the original job. Once present,
+            // rewriting settings must not grant grace after a lost export.
+            let since = if sent.is_none()
+                && copies
+                    .parent()
+                    .is_some_and(|p| matches!(p.try_exists(), Ok(false)))
+            {
+                made(&dir.join("vaultwarden.json")).unwrap_or_default()
+            } else {
+                0
+            };
+            (None, since)
+        }
+        Err(e) => {
+            return BackupStatus {
+                copied: None,
+                warning: Some(if e.kind() == ErrorKind::PermissionDenied {
+                    "Trove lacks permission to check the vault backup folder"
+                } else {
+                    "Trove could not check the vault backup folder"
+                }),
+                unreadable: true,
+            };
+        }
+    };
+    BackupStatus {
+        copied,
+        warning: overdue(since, copied, sent, now),
+        unreadable: false,
+    }
 }
 
 async fn status(dir: PathBuf, db: Db) -> Json<Value> {
@@ -162,16 +245,30 @@ async fn status(dir: PathBuf, db: Db) -> Json<Value> {
         .map(|v| v.trim().trim_matches('"').to_string())
         .filter(|v| v.len() < 40);
     let found = setup(&dir);
-    let conn = db.lock();
+    let sent = offsite::vault_sent(&db.lock());
+    let backup = if Path::new("/etc/init.d/vaultwarden").exists() {
+        backup_status(
+            Path::new(COPIES),
+            &dir,
+            sent,
+            chrono::Utc::now().timestamp(),
+        )
+    } else {
+        BackupStatus {
+            copied: newest_copy(Path::new(COPIES)).map(|(_, at)| at),
+            ..BackupStatus::default()
+        }
+    };
     Json(json!({
         "set_up": found.is_some(),
         "running": running,
         "version": version,
         "url": found.as_ref().map(|s| s.url.clone()).filter(|u| u.starts_with("https://")),
         "import": dir.join(UPLOAD).is_file(),
-        "copied": newest_copy(Path::new(COPIES)).map(|(_, at)| at),
-        "sent": offsite::vault_sent(&conn),
-        "overdue": needs_you(&conn, &dir),
+        "copied": backup.copied,
+        "sent": sent,
+        "overdue": backup.warning,
+        "backup_unreadable": backup.unreadable,
     }))
 }
 
@@ -235,6 +332,76 @@ mod tests {
         assert!(why(Some(ago(20)), Some(ago(49))).contains("off the device"));
         // A new vault has until the night after the next.
         assert_eq!(overdue(ago(20), None, None, now), None);
+    }
+
+    #[test]
+    fn a_new_vault_and_an_inaccessible_backup_are_different() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let setup = data.join("vaultwarden.json");
+        std::fs::write(&setup, "{}").unwrap();
+        let now = made(&setup).unwrap();
+        let parent = data.join("backups");
+        let copies = parent.join("vaultwarden");
+        let warning = |at| backup_status(&copies, data, None, at).warning;
+        assert_eq!(warning(now + 3600), None);
+        assert!(
+            backup_status(&copies, data, Some(now - 4 * 86400), now)
+                .warning
+                .unwrap()
+                .contains("no copy")
+        );
+        assert!(warning(now + PATIENCE + 1).unwrap().contains("no copy"));
+        let day = copies.join("2027-01-04");
+        std::fs::create_dir_all(&day).unwrap();
+        assert!(warning(now).unwrap().contains("no copy"));
+        let db = day.join("db.sqlite3");
+        std::fs::write(&db, "").unwrap();
+        assert!(warning(now).unwrap().contains("no copy"));
+        std::fs::write(&db, "sample").unwrap();
+        if data.metadata().unwrap().uid() != 0 {
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let status = backup_status(&copies, data, None, now);
+            assert!(status.unreadable);
+            assert!(status.copied.is_none());
+            // The sender must still attempt the readable day's export and
+            // report transfer errors, even with an unreadable earlier day.
+            let next = copies.join("2027-01-05");
+            std::fs::create_dir(&next).unwrap();
+            let latest = next.join("db.sqlite3");
+            std::fs::write(&latest, "sample").unwrap();
+            let at = std::time::UNIX_EPOCH + Duration::from_secs((now + 1) as u64);
+            std::fs::File::open(&latest)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+            assert_eq!(newest_copy(&copies), Some(("2027-01-05".into(), now + 1)));
+            assert!(backup_status(&copies, data, None, now).unreadable);
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(warning(now), None);
+        // No search permission, as with a parent owned by a different user.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let denied = warning(now);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if data.metadata().unwrap().uid() != 0 {
+            assert!(denied.unwrap().contains("permission"));
+        }
+        assert_eq!(warning(now), None);
+        std::fs::rename(&copies, data.join("saved")).unwrap();
+        assert!(warning(now).unwrap().contains("no copy"));
+        std::fs::create_dir(&copies).unwrap();
+        std::os::unix::fs::symlink(data.join("saved/2027-01-04"), day).unwrap();
+        assert!(backup_status(&copies, data, None, now).unreadable);
+        let invalid = data.join("not-a-folder");
+        std::fs::write(&invalid, "sample").unwrap();
+        assert!(
+            backup_status(&invalid, data, None, now)
+                .warning
+                .unwrap()
+                .contains("could not check")
+        );
     }
 
     #[test]

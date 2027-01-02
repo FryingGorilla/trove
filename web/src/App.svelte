@@ -150,7 +150,7 @@
     <TimeZone />
     {#if !['home', 'chat', 'terminal'].includes(tab)}<h1>{tabs[tab].label}</h1>{/if}
     <!-- What the dot is about, where the page does not say it itself. -->
-    {#if ['inbox', 'settings'].includes(tab) && waiting[tab]}<p class="why-dot">{waiting[tab].join(' · ')}</p>{/if}
+    {#if tab === 'inbox' && waiting[tab]}<p class="why-dot">{waiting[tab].join(' · ')}</p>{/if}
     <View {today} {refresh} />
   </main>
 

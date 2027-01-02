@@ -1,20 +1,40 @@
 <script>
   import { Copy, ExternalLink, KeyRound, Lock, SquareTerminal, TriangleAlert, Upload } from '@lucide/svelte';
+  import { cache } from '../lib/cache.svelte.js';
   import { since } from '../lib/ago.js';
   import { api } from '../lib/api.svelte.js';
-  import { cache } from '../lib/cache.svelte.js';
   import { run } from '../lib/terminal.svelte.js';
 
-  let { refresh } = $props();
+  let { refresh, warning } = $props();
 
-  const vault = $derived(cache.vault);
+  let vault = $state(null);
+  let unavailable = $state(false);
+  let checkedWarning = $state();
+  let latest = 0;
   let token = $state('');
   let copied = $state(false);
 
-  const load = () => api('GET', 'vault').then((v) => (cache.vault = v), () => {});
+  async function load() {
+    const reason = warning;
+    const request = ++latest;
+    try {
+      const current = await api('GET', 'vault');
+      if (request !== latest) return;
+      checkedWarning = reason;
+      vault = current;
+      unavailable = false;
+    } catch {
+      if (request !== latest) return;
+      unavailable = true;
+      token = '';
+    }
+  }
 
   $effect(() => {
+    // While this card is open, a newer copy may have been made or sent
+    // even if the notification hasn't changed.
     refresh;
+    cache.attention;
     load();
   });
 
@@ -59,7 +79,8 @@
   }
 
   async function reveal() {
-    token = (await api('POST', 'vault/token')).token;
+    const key = await api('POST', 'vault/token');
+    if (!unavailable) token = key.token;
     copied = false;
   }
 
@@ -73,17 +94,29 @@
 </script>
 
 <h2><Lock size={14} /> Password manager</h2>
-{#if !vault}
+{#if warning && (unavailable || !vault || checkedWarning !== warning)}
+  <p class="error icon" role="alert"><TriangleAlert size={16} />{warning}.</p>
+{/if}
+{#if unavailable}
+  <p role="alert">Could not check the vault.</p>
+  <button onclick={load}>Try again</button>
+{:else if !vault}
   <p class="muted">Looking…</p>
 {:else}
   <p>
     <span class={['badge', { good: vault.running }]}>{vault.running ? `Vaultwarden ${vault.version ?? ''} running` : vault.set_up ? 'installed, not running' : 'not installed'}</span>
   </p>
-  {#if vault.overdue}
+  {#if vault.overdue && checkedWarning === warning}
     <p class="error icon" role="alert"><TriangleAlert size={16} />{vault.overdue}.</p>
-    <p class="muted">{vault.overdue.includes('off the device') ? '“Copies off the device” below says why, and sends them again.' : 'The setup below makes a copy at once, and says so if it cannot.'}</p>
+    {#if vault.backup_unreadable}
+      <p class="muted">A backup may already exist. Check the daily backup job and folder permissions on the server. Keep any known good copy.</p>
+    {:else if vault.overdue.includes('off the device')}
+      <p class="muted">Check “Copies off the device” below to send them again.</p>
+    {:else}
+      <p class="muted">Check the daily backup job on the server. Keep any known good copy.</p>
+    {/if}
   {/if}
-  {#if vault.copied}
+  {#if vault.copied && checkedWarning === warning}
     <p class="muted">Last copied {since(vault.copied)}{vault.sent === vault.copied ? ', and sent off the device' : vault.sent ? `. The newest one off the device: ${since(vault.sent)}` : ''}.</p>
   {/if}
   {#if vault.url}
