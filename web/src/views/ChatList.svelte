@@ -23,6 +23,9 @@
   });
 
   async function pick(id) {
+    if (id === chat.id) return onopen();
+    if ((chat.text || chat.files.length) && !confirm('Discard the unsent message and its attachments?')) return;
+    if (chat.temporary && chat.messages.length && !confirm('Leave this temporary chat? Its messages will be lost.')) return;
     await open(id);
     onopen();
   }

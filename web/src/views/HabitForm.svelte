@@ -16,8 +16,8 @@
   }
 </script>
 
-<form class="sheet habitform" onsubmit={submit}>
-  <section class="card sheet">
+<form class="sheet habitform card" onsubmit={submit}>
+  <section class="sheet">
     <h2>{habit?.id ? 'Habit' : 'New habit'}</h2>
     <label>Name<input bind:value={form.name} placeholder="Exercise" required /></label>
     <label>Question<input bind:value={form.question} placeholder="Did you exercise today?" /></label>
@@ -27,7 +27,7 @@
       {/each}
     </div>
   </section>
-  <section class="card sheet">
+  <section class="sheet">
     <h2>Goal</h2>
     <div class="segment" role="group" aria-label="Kind">
       <button type="button" aria-pressed={!form.measured} onclick={() => (form.measured = false)}>Yes or no</button>
@@ -49,13 +49,14 @@
       <label>In days<input type="number" min="1" max="365" bind:value={form.period} /></label>
     </div>
   </section>
-  <section class="card sheet">
-    <h2>Planning</h2>
-    <label>How long<Length bind:value={form.minutes} /></label>
-    <label class="inline"><input type="checkbox" bind:checked={form.plan} />AI may schedule</label>
-  </section>
-  <div class="row">
-    <button class="primary">Save</button>
-    <button type="button" onclick={cancel}>Cancel</button>
-  </div>
+  <footer>
+    <div class="planning">
+      <label>Duration<Length bind:value={form.minutes} /></label>
+      <label class="inline"><input type="checkbox" bind:checked={form.plan} />AI may schedule</label>
+    </div>
+    <div class="row">
+      <button class="primary">Save</button>
+      <button type="button" onclick={cancel}>Cancel</button>
+    </div>
+  </footer>
 </form>

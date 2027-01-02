@@ -346,7 +346,7 @@
 {/if}
 
 {#if settings}
-  <section class="card">
+  <section class="card homework">
     <h2>Homework <span>· Stuudium {#if school.stuudium?.fetched}· {since(school.stuudium.fetched)}{/if}</span></h2>
     <label class="inline"><input type="checkbox" checked={settings.homework_tasks} onchange={(e) => change({ homework_tasks: e.currentTarget.checked })} />Add new homework to Tasks</label>
     <ul>
@@ -369,7 +369,7 @@
 {/if}
 
 {#if school?.events?.length || school?.infoleht?.length}
-  <section class="card">
+  <section class="card coming">
     <h2>Coming up <span>· Stuudium and the infoleht</span></h2>
     <ul>
       {#each all ? upcoming : upcoming.slice(0, 8) as event, i (i)}
@@ -491,8 +491,8 @@
 </div>
 
 <style>
-  /* Keep the bulletin archive and settings below the day's work. A long
-     newsletter only takes up space when its title is opened. */
+  /* Only the last row in each stack stretches to match its neighbours.
+     A short homework list leaves the bulletins directly within reach. */
   @media (min-width: 1000px) and (min-width: 52rem) {
     .school-grid {
       display: grid;
@@ -500,34 +500,33 @@
       align-items: start;
       column-gap: var(--gap);
     }
-    .timetable {
-      grid-column: 1 / -1;
-    }
+    .school-grid > * { min-width: 0; }
+    .school-grid:has(.timetable) { grid-template-rows: auto max-content max-content 1fr; }
+    .timetable { grid-column: 1 / -1; }
+    .school-grid:has(.timetable) .coming { grid-area: 2 / 2 / 5; }
+    .school-grid:has(.timetable) :is(.homework, .bulletins, .school-controls) { grid-column: 1; }
+    .school-grid:has(.timetable):not(:has(.coming)) .school-controls { grid-column: 2; }
   }
   @media (min-width: 1660px) and (min-width: 52rem) {
     .school-grid:has(.timetable) {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+      grid-template-rows: max-content 1fr auto;
     }
-    .timetable {
-      grid-column: span 2;
-    }
+    .timetable { grid-area: 1 / 1 / 3; }
+    .school-grid:has(.timetable) .homework { grid-area: 1 / 2; }
+    .school-grid:has(.timetable) .coming { grid-area: 2 / 2; }
+    .school-grid:has(.timetable) .school-controls { grid-column: 2; }
   }
-  @media (min-width: 2320px) and (min-width: 52rem) {
+  @media (min-width: 2060px) and (min-width: 52rem) {
     .school-grid:has(.timetable) {
-      grid-template-columns: 1.2fr 1.2fr minmax(0, 1fr) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 2.4fr) minmax(0, 1fr) minmax(0, 1.08fr);
+      grid-template-rows: max-content max-content 1fr;
     }
-    .timetable, .school-controls {
-      min-width: 0;
-    }
-    .school-grid:has(.bulletins) .school-controls {
-      grid-column: span 2;
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      align-items: start;
-      column-gap: var(--gap);
-    }
-    .school-grid:has(.timetable) .bulletins {
-      grid-column: span 2;
+    .timetable { grid-row: 1 / 4; }
+    .school-grid:has(.timetable) .coming { grid-area: 1 / 3 / 4; }
+    .school-grid:has(.timetable) .bulletins { grid-column: 2; }
+    .school-grid:has(.timetable):not(:has(.coming)) {
+      grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
     }
   }
   .weeks button, .days button { padding-inline: 0.2rem; }

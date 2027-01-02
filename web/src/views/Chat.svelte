@@ -1,5 +1,6 @@
 <script>
   import { tick, untrack } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
   import { Brain, Check, Copy, Database, FileText, FolderOpen, Globe, History, MessageCircleDashed, PencilLine, RotateCcw, SlidersHorizontal, SquarePen, SquareTerminal, Trash2, X } from '@lucide/svelte';
   import { catchUp, change, chat, choose, edit, fresh, loadModels, open, removeMessage, retry, seen, settings } from '../lib/chat.svelte.js';
   import { address } from '../lib/workspace.js';
@@ -12,6 +13,9 @@
   let { refresh } = $props();
 
   let end;
+  const wide = new MediaQuery('(min-width: 1540px) and (min-width: 96rem)');
+  const beside = $derived(wide.current && chat.chats.length > 0);
+  const started = $derived(chat.messages.length > 0 || chat.id !== null);
   // Follow the reply only while the reader is at the bottom.
   let following = true;
   let choosing = $state(false); // what it may do
@@ -77,7 +81,11 @@
   const worked = $derived(chat.folder && chat.messages.some((m) => m.files?.some((f) => f.path) || m.steps?.some((s) => s.detail)));
 
   function start(temporary) {
+    if ((chat.text || chat.files.length) && !confirm('Discard the unsent message and its attachments?')) return;
+    if (chat.temporary && started && !confirm('Leave this temporary chat? Its messages will be lost.')) return;
     fresh(temporary);
+    following = true;
+    tick().then(() => document.querySelector('.composer textarea')?.focus());
     listing = '';
     picked = -1;
   }
@@ -104,6 +112,12 @@
 
 <svelte:window onscroll={scrolled} onhashchange={() => go().catch(() => {})} onkeydown={(e) => e.key === 'Escape' && (listing = '')} />
 
+{#if beside && listing !== 'chats'}
+  <aside class="card chat-history" aria-label="Chat history">
+    <ChatList onopen={() => { following = true; tick().then(() => end?.scrollIntoView({ block: 'end' })); }} />
+  </aside>
+{/if}
+
 <div class="top">
   <div class="bar">
     <select aria-label="Model" value={chat.model} onchange={(e) => choose(e.currentTarget.value)}>
@@ -114,9 +128,11 @@
         </optgroup>
       {/each}
     </select>
-    {#if chat.messages.length}
+    {#if !beside && chat.chats.length}
+      <button type="button" class="named" onclick={() => (listing = 'chats')} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>History</span></button>
+    {/if}
+    {#if started}
       {#if worked}<button type="button" class="named" onclick={() => (listing = 'files')} aria-label="Files in this chat" title="Files in this chat"><FolderOpen size={18} /><span>Files</span></button>{/if}
-      <button type="button" class="named" onclick={() => (listing = 'chats')} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>Chats</span></button>
       <button type="button" class="named" onclick={() => start(false)} aria-label="New chat" title="New chat"><SquarePen size={18} /><span>New chat</span></button>
     {:else}
       <button type="button" class={{ on: chat.temporary }} onclick={() => start(!chat.temporary)} aria-pressed={chat.temporary} title="A chat that is not kept"><MessageCircleDashed size={18} />Temporary</button>
@@ -197,10 +213,10 @@
     <p>Trove does not keep it, and your memories are neither used nor changed. It is gone once you start another chat or close Trove.</p>
     {#if maker}<p class="muted">{maker} still gets what you write, as in any chat.</p>{/if}
   </section>
-{:else if chat.chats.length}
-  <section class="card earlier"><ChatList /></section>
+{:else if started}
+  <p class="muted">No messages in this chat.</p>
 {:else}
-  <p class="muted">Ask something below.</p>
+  <h1 class="new-chat">New chat</h1>
 {/if}
 <Ask />
 <div bind:this={end} class="end"></div>
@@ -313,7 +329,23 @@
   .about p {
     margin-bottom: 0;
   }
-  .earlier,
+  .chat-history {
+    position: fixed;
+    top: 1.6rem;
+    left: calc(12rem + var(--gutter));
+    width: min(21rem, (100% - 70rem) / 2 - var(--gutter));
+    max-height: calc(100dvh - 3.2rem);
+    display: flex;
+    flex-direction: column;
+  }
+  .chat-history :global(input) { flex: none; }
+  .chat-history :global(.chats) { overflow-y: auto; overscroll-behavior: contain; }
+  .new-chat { text-align: center; margin-top: 20dvh; }
+  @media (min-width: 1000px) and (min-height: 640px) {
+    .new-chat { margin-top: clamp(6rem, 26dvh, 23rem); }
+    .new-chat ~ .end { height: 0; scroll-margin-bottom: 0; }
+    .new-chat ~ :global(.composer) { position: static; width: 100%; padding-inline: 0; }
+  }
   .about {
     margin-top: 0.75rem;
   }

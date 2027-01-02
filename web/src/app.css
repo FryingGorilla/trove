@@ -155,8 +155,9 @@ nav.menu [data-dot]::after { content: ''; position: absolute; top: 0.4rem; left:
   nav.menu a[data-dot]::after { position: static; margin-left: auto; box-shadow: none; }
   nav.menu a[aria-current] { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .more-button, .shade { display: none; }
-  /* Anchor each page and the chat composer to the same edge as Terminal. */
+  /* Keep navigation at the edge, including on pages with a reading column. */
   main { padding-top: 1.5rem; margin-left: 0; }
+  main.page-chat { margin-inline: auto; }
   main.page-calendar, main.page-notes, main.page-home, main.page-school { max-width: 66rem; }
   main.page-settings, main.page-files, main.page-inbox, main.page-news { max-width: 48rem; }
 }
@@ -180,7 +181,7 @@ nav.menu [data-dot]::after { content: ''; position: absolute; top: 0.4rem; left:
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
 .end { height: 8rem; scroll-margin-bottom: 4rem; }
 .composer { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--nav) + env(safe-area-inset-bottom)); width: min(42rem, 100%); padding: 0.5rem 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; background: var(--bg); }
-@media (min-width: 52rem) { .composer { left: 12rem; transform: none; width: min(42rem, 100% - 12rem); } }
+@media (min-width: 52rem) { .composer { inset-inline: 12rem 0; margin-inline: auto; transform: none; width: min(42rem, 100% - 12rem); padding-inline: 0.9rem; } }
 .compose { display: flex; gap: 0.35rem; align-items: flex-end; }
 .compose .square { width: var(--control); padding: 0; flex: none; }
 .composer textarea { flex: 1; min-height: var(--control); max-height: 40vh; margin: 0; resize: none; }
@@ -290,7 +291,12 @@ progress { width: 100%; height: 0.6rem; }
 .summary .meter { grid-column: 1 / -1; margin: 0.6rem 0 0; }
 .hint { font-size: 0.75rem; text-align: center; }
 .actions { margin-top: 0; }
-.habitform .card { margin: 0; }
+.habitform > section { min-width: 0; }
+.habitform > section + section, .habitform footer { border-top: 1px solid var(--line); padding-top: var(--gap); }
+.habitform footer { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: var(--gap); }
+.habitform .planning { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem 1.5rem; }
+.habitform .planning .length { min-width: 8rem; }
+.habitform footer .row { margin-left: auto; }
 .habitform h2 { margin: 0; }
 .habitform .segment { justify-self: start; }
 .habit-notice { position: sticky; top: 0; z-index: 4; background: var(--surface); padding: 0.6rem; border: 1px solid var(--line); border-radius: 10px; font-size: 0.85rem; overflow-wrap: anywhere; }
@@ -579,7 +585,9 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
   .page-habits .habits { max-width: none; }
   .habitrow .day { flex: 1 1 0; }
   .habitrow .name { flex: 0 0 28%; }
-  .habitform > .row { align-self: end; }
+  main.page-habits:has(.habitform) { max-width: 69rem; margin-inline: auto; }
+  .habitform.card { padding: clamp(1.25rem, 2vw, 2rem); column-gap: 2rem; }
+  .habitform > section + section { padding-top: 0; border-top: 0; }
   .detail > :is(.row, h1, p, .stats) { grid-column: 1 / -1; }
   .detail .grid { grid-auto-columns: minmax(0, 1fr); max-width: 46rem; }
   .detail .card:has(.grid) { grid-column: 1 / -1; }
