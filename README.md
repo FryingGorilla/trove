@@ -351,79 +351,110 @@ token from Settings > General). For two-way sync that works offline,
 
 ## Backups
 
-The database is snapshotted every night into `data/backups/`, on the same disk.
-Under Settings > Server they are also sent away with rclone (MEGA, WebDAV, SFTP,
-S3, or anything from `rclone config`), encrypted first, along with your files and
-the vault's backups. Where the provider says how big the account is, as MEGA
-does, Trove shows it and warns at 85% full. They go once a night, after 3:00 by
-the server's clock, so that the vault's copy from 2:00 is in them. Trove warns when
-the newest copy of the vault, here or there, is missing or over two days old. With
-two-factor sign-in on MEGA, type a code once when saving; the server stays signed in.
+Trove keeps 14 daily database snapshots under `data/backups/` on the server.
+Under Settings > Server > Copies off the device, you can send them elsewhere
+with rclone (MEGA, WebDAV, SFTP, S3 or another configured remote). Keep
+encryption on and choose whether to include Files. With MEGA two-factor
+sign-in, enter a code once when saving. Trove tests the destination before
+switching and warns at 85% full when the provider reports space.
 
-Write down on paper, or keep where you can get at it without the server and the
-vault: the encryption phrase, how to sign in to the storage, and the vault's master
-password. [Restoring the vault](#restoring-the-vault) needs all three.
+Daily sends start after 03:00 on the server. **Send now** uses the latest
+completed snapshots. Trove checks the latest database copy at the destination
+before expiring daily copies over 60 days old. Earlier dates are filled in
+where possible. Check Recovery for the last successful send and watch the space
+used by older file versions and vault copies.
+
+Keep your storage address and folder, sign-in and recovery codes, encryption
+phrase and vault master password somewhere you can reach without the server
+or the vault. See [Restoring the vault](#restoring-the-vault).
 
 ## Passwords
 
-Settings > Server > Password manager installs Vaultwarden (it opens the Terminal
-with the setup command typed in), shows its state and links to its own settings
-page.
+Settings > Server > Password manager opens Terminal with the Vaultwarden
+setup command ready to run. Press Enter. After creating your first account,
+run setup again and verify that sign-ups are closed in Vaultwarden settings.
+Settings saved there can override the server configuration.
+
+To upgrade an existing installation, use **Update or reconfigure** between
+backups and press Enter in Terminal. This updates the daily job and makes
+a fresh copy. Check **Last copied** afterward. The new job publishes a
+read-only copy for Trove under `/var/lib/trove-vault-backup/vaultwarden`.
+A permissions warning on an older installation means Trove cannot check its
+copy. Keep any known good backups. Reconfiguring leaves waiting uploads alone.
 
 ### Moving in an existing Vaultwarden
 
 Your accounts, passwords, two-step login and attachments all come along.
 
-1. Set Vaultwarden up here first (the button above); no need to make an account.
-2. On the old server, stop Vaultwarden and pack its data folder (`/data` in
-   Docker, usually `/var/lib/vaultwarden` or `/var/lib/bitwarden_rs` elsewhere):
+1. Set up Vaultwarden here first. You can skip creating an account.
+2. Stop the old Vaultwarden server. Pack its entire data folder including any
+   database sidecars, attachments and Sends. In Docker this is usually `/data`.
+   On other systems adjust the example for the old server's data path.
 
        tar -czf vault.tar.gz -C /var/lib/vaultwarden .
 
 3. In Trove, under Settings > Server > Password manager, choose that file, then
-   press "Import it" and Enter in the Terminal. It asks before replacing a vault
-   that has accounts, keeps the old one in
-   `/var/lib/vaultwarden/before-import-*`, and puts it back if the imported one
-   does not start.
-4. Point your Bitwarden apps at the new address and log in again.
+   press "Import it" and Enter in Terminal. Check the account count and
+   confirm replacement only for the intended upload. The installer keeps
+   previous files under `/var/lib/vaultwarden/before-import-*` and attempts
+   recovery if startup fails. If setup is interrupted, preserve every copy
+   and check `/etc/conf.d/.vaultwarden-import/paths` before proceeding.
+4. Verify the fresh backup, sign-up settings, accounts and attachments.
+   Point your Bitwarden apps at the new address and log in again.
 
 The old server's `config.json` (settings changed on its `/admin` page, such as
-mail) is left out: set those again here. Only the default SQLite database can be
-moved this way; from MySQL or PostgreSQL, or from another password manager,
+mail) is left out. Set those again here. This setup expects the default SQLite
+database and storage paths. For MySQL, PostgreSQL or another password manager,
 export your passwords there and use Tools > Import data in the vault.
 
 ### Restoring the vault
 
-From the encrypted copies off the device, on any computer with
-[rclone](https://rclone.org/downloads/):
+On a computer with [rclone](https://rclone.org/downloads/), work in a new
+private directory. Keep your original copies until you have checked the
+recovered vault.
 
-1. Run `rclone config` and make two remotes:
-   - `offsite`: your storage (for MEGA, type `mega`), signed in as you told Trove.
-   - `sealed`: type `crypt`, with `offsite:trove-backup` as the remote (the folder you
-     chose in Trove) and the encryption phrase as the password. Leave the second
-     password empty, and everything else as it is.
+1. Run `rclone config`. Configure `offsite` for the same provider and account.
+   For encrypted backups set up a [crypt remote](https://rclone.org/crypt/)
+   called `sealed` over `offsite:trove-backup`, substituting your chosen
+   folder. Use the original encryption phrase, no second password and the
+   other defaults. For unencrypted copies replace `sealed:` below with
+   `offsite:trove-backup/` using the correct folder.
+2. List the generations and choose the one recorded in Recovery or the
+   newest complete one for the correct vault.
 
-2. Fetch the newest copy and pack it:
+       rclone lsf sealed:vaultwarden-generations --dirs-only
 
-       rclone lsf sealed:vaultwarden
-       rclone copy sealed:vaultwarden vault
+3. Replace `GENERATION` below with that directory name. Check for a
+   `complete` marker. It records verification at send time. A missing
+   marker means you should try another generation.
+
+       source_dir=sealed:vaultwarden-generations/GENERATION
+       rclone cat "$source_dir/complete"
+
+4. Download the corresponding snapshot into an empty directory and
+   [check its contents](https://rclone.org/commands/rclone_check/).
+
+       mkdir -m 700 vault &&
+           rclone copy "$source_dir/snapshot" vault &&
+           rclone check "$source_dir/snapshot" vault --download &&
+           sqlite3 -readonly vault/db.sqlite3 'PRAGMA integrity_check'
+
+   Continue only if all commands succeed, SQLite reports `ok` and the
+   expected files are present. If in doubt, try an earlier complete copy.
+   Pack the verified snapshot.
+
        tar -czf vault.tar.gz -C vault .
 
-   The first line shows the day of the copy. If it says "directory not found", the
-   phrase or the folder is not right.
+5. Follow steps 1, 3 and 4 of [the import guide](#moving-in-an-existing-vaultwarden).
+   On a new server, set up Trove first. Use your previous email and master
+   password to sign in.
 
-3. Import `vault.tar.gz` like a vault from elsewhere, from step 1 and step 3 of
-   [the guide above](#moving-in-an-existing-vaultwarden). On a new server, set up
-   Trove first.
-4. Log in with the email address and master password you had. If the server's address
-   is another one now, give it to your Bitwarden apps.
-
-Earlier copies are in `sealed:vaultwarden-old`, in folders named by the day they were
-replaced: fetch one of those instead, such as
-`sealed:vaultwarden-old/2027-01-03/2027-01-02`. If the server still works and only the
-vault is damaged, nothing needs decrypting: its last two weeks are on it, in
-`/var/lib/vaultwarden/backups`. If you send the copies unencrypted, skip `sealed` and
-use `offsite:trove-backup/vaultwarden`.
+For older installations, look for dated folders under `sealed:vaultwarden`
+and `sealed:vaultwarden-old`. Check that a folder is complete before using
+it. If the server still works, its private daily copies are under
+`/var/lib/vaultwarden/backups`. Use a consistent [SQLite snapshot](https://www.sqlite.org/backup.html)
+for database-only recovery. A lone database may omit recent changes and
+leaves out attachments and Send files.
 
 ## Terminal
 

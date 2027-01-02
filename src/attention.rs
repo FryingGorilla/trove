@@ -124,14 +124,28 @@ mod tests {
         let conn = db.lock();
         assert!(found(&conn, dir.path()).unwrap().contains_key("settings"));
         let backups = dir.path().join("backups");
-        let copy = std::fs::File::create(backups.join("daily-2027-01-02.db")).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let path =
+            |days| backups.join(format!("daily-{}.db", today - chrono::Duration::days(days)));
+        std::fs::File::create(path(0)).unwrap();
+        std::fs::write(backups.join("before-restore.db"), "saved").unwrap();
+        std::fs::write(backups.join("daily-incomplete.db"), "writing").unwrap();
+        std::fs::write(path(0).with_extension("tmp"), "writing").unwrap();
+        std::fs::create_dir(path(1)).unwrap();
+        std::os::unix::fs::symlink(backups.join("before-restore.db"), path(2)).unwrap();
+        assert!(found(&conn, dir.path()).unwrap().contains_key("settings"));
+        drop(conn);
+        crate::backup::daily(&db, &backups).unwrap();
+        let conn = db.lock();
         assert!(found(&conn, dir.path()).unwrap().is_empty());
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(49 * 3600);
-        copy.set_modified(old).unwrap();
-        std::fs::File::create(backups.join("daily-2027-01-04.tmp")).unwrap();
+        std::fs::File::open(path(0))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         assert_eq!(
             found(&conn, dir.path()).unwrap()["settings"],
-            json!(["No Trove database backup in the last two days."])
+            json!(["No daily database snapshot in the last two days. Check Settings → Server."])
         );
         let status = json!({ "state": "failed" }).to_string();
         keep_secret(&conn, "backup.status", &status).unwrap();

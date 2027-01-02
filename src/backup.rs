@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{StatusCode, header};
@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Local;
 use rusqlite::types::Value as Sql;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -136,24 +136,189 @@ fn snapshot(conn: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Takes today's snapshot if it is missing and drops the oldest ones.
-fn daily(db: &Db, dir: &Path) -> Result<()> {
-    let path = dir.join(format!("daily-{}.db", Local::now().date_naive()));
-    if !path.exists() {
-        snapshot(&db.lock(), &path)?;
+/// Check a standalone SQLite copy without opening it for writing.
+pub(crate) fn check_snapshot(path: &Path) -> Result<()> {
+    let intact = || -> Result<bool> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.len() < 512 {
+            return Ok(false);
+        }
+        for suffix in ["-wal", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            match std::fs::symlink_metadata(sidecar) {
+                Ok(meta) if !meta.is_file() || meta.len() != 0 => return Ok(false),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+        Ok(integrity == "ok"
+            && conn.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))? > 0)
+    };
+    if intact().unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(Error::Internal(
+            "The SQLite snapshot failed its integrity check.".into(),
+        ))
     }
-    let mut old: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            name.starts_with("daily-") && name.ends_with(".db")
-        })
-        .collect();
-    old.sort();
-    for path in old.iter().take(old.len().saturating_sub(KEEP)) {
-        std::fs::remove_file(path)?;
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Daily {
+    pub name: String,
+    day: chrono::NaiveDate,
+    pub made: SystemTime,
+    identity: String,
+}
+
+impl Daily {
+    pub fn recent(&self) -> bool {
+        Local::now().date_naive() - self.day <= chrono::Duration::days(2)
+            && self
+                .made
+                .elapsed()
+                .is_ok_and(|age| age <= Duration::from_secs(48 * 3600))
+    }
+
+    pub fn verified(&self, dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join(".daily-verified"))
+            .is_ok_and(|identity| identity == self.identity)
+    }
+}
+
+/// Daily snapshot candidates, oldest first. This only inspects metadata.
+pub(crate) fn dailies(dir: &Path) -> std::io::Result<Vec<Daily>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut copies = Vec::new();
+    let today = Local::now().date_naive();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(day) = name
+            .strip_prefix("daily-")
+            .and_then(|n| n.strip_suffix(".db"))
+            .and_then(crate::day)
+        else {
+            continue;
+        };
+        if day > today {
+            continue;
+        }
+        // DirEntry::metadata doesn't follow symbolic links.
+        let meta = entry.metadata()?;
+        if meta.is_file() && meta.len() > 0 {
+            copies.push(Daily {
+                identity: format!(
+                    "{name} {} {} {} {} {}",
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.ctime(),
+                    meta.ctime_nsec()
+                ),
+                name,
+                day,
+                made: meta.modified()?,
+            });
+        }
+    }
+    copies.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(copies)
+}
+
+/// Takes today's snapshot if it is missing and drops the oldest ones.
+pub(crate) fn daily(db: &Db, dir: &Path) -> Result<()> {
+    let path = dir.join(format!("daily-{}.db", Local::now().date_naive()));
+    let published = match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() => {
+            return Err(Error::Internal(
+                "daily snapshot is not a regular file".into(),
+            ));
+        }
+        Ok(meta) if meta.len() > 0 => false,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {
+            let staged = path.with_extension("unchecked");
+            snapshot(&db.lock(), &staged)?;
+            check_snapshot(&staged)?;
+            std::fs::rename(staged, &path)?;
+            true
+        }
+    };
+    let old = dailies(dir)?;
+    let Some(latest) = old.last().filter(|copy| copy.recent()) else {
+        return Err(Error::Internal(
+            "No recent daily snapshot. Keeping older copies.".into(),
+        ));
+    };
+    if !latest.verified(dir) {
+        if dir.join(&latest.name) != path || (!published && check_snapshot(&path).is_err()) {
+            return Err(Error::Internal(
+                "The daily snapshot failed its integrity check. Keeping it and older copies."
+                    .into(),
+            ));
+        }
+        let verified = dir.join(".daily-verified");
+        let tmp = verified.with_extension("tmp");
+        std::fs::write(&tmp, &latest.identity)?;
+        std::fs::rename(tmp, verified)?;
+    }
+    for copy in old.iter().take(old.len().saturating_sub(KEEP)) {
+        std::fs::remove_file(dir.join(&copy.name))?;
     }
     Ok(())
+}
+
+#[test]
+fn an_interrupted_daily_snapshot_is_replaced_before_retention() {
+    let root = tempfile::tempdir().unwrap();
+    let (db, _) = crate::database(root.path()).unwrap();
+    let dir = root.path().join("backups");
+    let today = Local::now().date_naive();
+    let copy = |days| dir.join(format!("daily-{}.db", today - chrono::Duration::days(days)));
+    for day in 1..=KEEP {
+        std::fs::write(copy(day as i64), "earlier").unwrap();
+    }
+    let empty = copy(KEEP as i64 + 1);
+    std::fs::write(&empty, "").unwrap();
+    std::fs::write(copy(0), "").unwrap();
+    std::fs::write(copy(0).with_extension("tmp"), "interrupted").unwrap();
+    daily(&db, &dir).unwrap();
+    let copies = dailies(&dir).unwrap();
+    assert_eq!(copies.len(), KEEP);
+    assert!(copies.last().unwrap().recent());
+    assert!(
+        std::fs::read(copy(0))
+            .unwrap()
+            .starts_with(b"SQLite format 3")
+    );
+    assert!(empty.exists());
+    assert!(copy(KEEP as i64 - 1).exists());
+    assert!(copies.last().unwrap().verified(&dir));
+
+    // Keep a nonempty broken snapshot and suspend retention.
+    let today = copy(0);
+    std::fs::File::options()
+        .write(true)
+        .open(&today)
+        .unwrap()
+        .set_len(512)
+        .unwrap();
+    let corrupt = std::fs::read(&today).unwrap();
+    let past = copy(KEEP as i64);
+    std::fs::write(&past, "older copy").unwrap();
+    assert!(daily(&db, &dir).is_err());
+    assert!(!dailies(&dir).unwrap().last().unwrap().verified(&dir));
+    assert_eq!(std::fs::read(today).unwrap(), corrupt);
+    assert!(past.exists());
 }
 
 /// Keeps the daily snapshots up to date. It never returns.

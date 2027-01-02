@@ -247,15 +247,19 @@ fn sample(dir: &Path, cpu: f32) -> Sample {
 }
 
 pub(crate) fn backup_warning(dir: &Path) -> Option<&'static str> {
-    // An unfinished snapshot can be newer than the last usable copy.
-    let recent = std::fs::read_dir(dir.join("backups")).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "db"))
-            .filter_map(|entry| entry.metadata().ok()?.modified().ok()?.elapsed().ok())
-            .any(|age| age <= Duration::from_secs(48 * 3600))
-    });
-    (!recent).then_some("No Trove database backup in the last two days.")
+    let backups = dir.join("backups");
+    match crate::backup::dailies(&backups) {
+        Ok(copies) => match copies.last().filter(|copy| copy.recent()) {
+            Some(copy) if copy.verified(&backups) => None,
+            Some(_) => Some(
+                "The daily database snapshot has not passed verification. Check Settings → Server.",
+            ),
+            None => {
+                Some("No daily database snapshot in the last two days. Check Settings → Server.")
+            }
+        },
+        Err(_) => Some("Could not check the daily database snapshots. See Settings → Server."),
+    }
 }
 
 fn warnings(now: &Sample, backup: Option<&'static str>, vault: Option<bool>) -> Vec<&'static str> {
