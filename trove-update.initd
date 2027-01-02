@@ -1,0 +1,11 @@
+#!/sbin/openrc-run
+description="Installs new builds of Trove from GitHub"
+supervisor=supervise-daemon
+command=/usr/local/sbin/trove-update
+command_args="--watch"
+output_log=/var/log/trove-update.log
+error_log=/var/log/trove-update.log
+
+depend() {
+	after localmount net trove
+}

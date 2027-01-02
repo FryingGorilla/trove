@@ -1,0 +1,48 @@
+#!/sbin/openrc-run
+description="Trove personal server"
+supervisor=supervise-daemon
+command=/usr/local/bin/trove
+command_args="--data /var/lib/trove"
+command_user="trove-app:trove-app"
+# Claude Code and Codex keep their sign-ins under HOME.
+export HOME=/var/lib/trove
+export TROVE_CLAUDE=/usr/local/bin/claude TROVE_CODEX=/usr/local/bin/codex
+output_log=/var/log/trove.log
+error_log=/var/log/trove.log
+respawn_delay=2
+umask=077
+
+depend() {
+	after localmount
+}
+
+start_pre() {
+	# On boot this runs before the updater can detect a legacy rollback.
+	local deploy=/var/lib/trove-deploy prior revision live_size prior_size
+	for prior in "$deploy/previous" "$deploy/previous.old"; do
+		[ -d "$prior" ] || continue
+		if [ ! -f /var/lib/trove/trove.db ] || [ ! -s /var/lib/trove/trove.db ]; then
+			eerror "Missing or empty trove.db. Preserve $prior and recover the database first."
+			return 1
+		fi
+		[ ! -f "$deploy/previous/managed" ] && [ ! -f "$prior/managed" ] &&
+			[ ! -f "$prior/legacy-complete" ] || continue
+		if [ "$prior" = "$deploy/previous" ] && [ -s "$deploy/seen" ] && [ -d "$deploy/repo/.git" ] &&
+			revision=$(git -C "$deploy/repo" rev-parse --verify HEAD 2>/dev/null) &&
+			[ "$revision" = "$(cat "$deploy/seen")" ]; then
+			continue
+		fi
+		if { [ -f "$prior/trove.db" ] &&
+			! { live_size=$(stat -c %s "/var/lib/trove/trove.db") &&
+				prior_size=$(stat -c %s "$prior/trove.db") &&
+				[ "$live_size" -ge "$prior_size" ]; }; } ||
+			{ { [ -e "$prior/trove.db-wal" ] || [ -e "/var/lib/trove/trove.db-wal" ]; } &&
+			cmp -s "$prior/trove.db" "/var/lib/trove/trove.db" &&
+			! cmp -s "$prior/trove.db-wal" "/var/lib/trove/trove.db-wal"; }; then
+			eerror "Possible incomplete legacy rollback. Preserve both database sets and reconcile $prior before starting Trove."
+			return 1
+		fi
+	done
+	checkpath -d -o trove-app:trove-app -m 0700 /var/lib/trove
+	checkpath -f -o trove-app:trove-app -m 0600 /var/log/trove.log
+}
