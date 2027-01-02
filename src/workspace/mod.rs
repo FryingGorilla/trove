@@ -481,6 +481,22 @@ mod tests {
         ran.unwrap()
     }
 
+    #[tokio::test]
+    async fn without_pidfds_or_other_recent_calls() {
+        filter::old_kernel();
+        let (_dir, workspace) = open();
+        // Spawn and wait, open the proxy, and pick up the file without statx.
+        let command = "test -n \"$http_proxy\" && (echo hello > greeting)";
+        let ran = workspace
+            .command(CHAT, command, 10, true, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(ran.code, Some(0), "{}", ran.output);
+        let found = workspace.list(CHAT).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((&*found[0].path, found[0].size), ("greeting", 6));
+    }
+
     /// How many processes have this in their command line.
     fn alive(what: &str) -> usize {
         let all = std::fs::read_dir("/proc").unwrap().flatten();

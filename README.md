@@ -151,11 +151,16 @@ minutes), and again whenever you want its programs brought up to date:
     # or, where the server updates itself from GitHub
     sudo sh /var/lib/trove-deploy/repo/workspace.sh
 
-Then any file can be attached to a message. What the model did is listed above its
-reply, and opens to the command and what came of it; the files it gives you are
-below. "Files" shows all there are in a chat. They go when the chat is deleted,
-unless you keep them in Trove's own Files. "Run scripts and make files" above the
-chat switches it off.
+If setup fails, chat still works without scripts. Check that Trove is running
+and look in `/var/log/trove-workspace.log`. Run the same command again to
+repair the workspace. It keeps the disk with your files. The service reports
+success once the worker has connected to Trove.
+
+With the workspace running, any file can be attached to a message. What the model
+did is listed above its reply and opens to the command and what came of it. The
+files it gives you are below. "Files" shows all there are in a chat. They go when
+the chat is deleted, unless you keep them in Trove's own Files. "Run scripts and
+make files" above the chat switches it off.
 
 It is a small Linux of its own (Alpine, with Python, Node, FFmpeg, ImageMagick,
 Pandoc, Typst, Tesseract and more). Nothing of yours is in it but what you attach.

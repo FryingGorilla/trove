@@ -630,6 +630,13 @@ async fn models(ai: Arc<Ai>) -> Json<Value> {
     notes.extend(local.note);
     let hears = models.iter().any(|m| m.hears);
     let workspace = ai.workspace.there().is_some();
+    if !workspace && Path::new("/etc/init.d/trove-workspace").exists() {
+        notes.push(
+            "The workspace is offline. You can still chat. To run scripts and make files again, \
+             rerun workspace.sh on the server."
+                .into(),
+        );
+    }
     Json(json!({ "models": models, "notes": notes, "hears": hears, "workspace": workspace }))
 }
 

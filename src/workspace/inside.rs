@@ -63,9 +63,19 @@ pub async fn serve(hub: PathBuf, work: PathBuf) -> Result<(), String> {
         filter::close_off().map_err(|e| format!("cannot close the workspace off: {e}"))?;
     }
     if std::process::id() == 1 {
-        // Nothing in here may look into this program or change it.
-        // SAFETY: changes one flag of this process.
-        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) };
+        // Check the signal after the last exec, before accepting any jobs.
+        // Nothing in here may look into this process or change it.
+        let mut signal: libc::c_int = 0;
+        // SAFETY: writes one int to signal and changes one process flag.
+        unsafe {
+            if libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut signal) != 0 || signal != libc::SIGKILL
+            {
+                return Err("the workspace would outlive its supervisor".into());
+            }
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0) != 0 {
+                return Err(Error::last_os_error().to_string());
+            }
+        }
     }
     for part in ["chats", "home", "tmp"] {
         std::fs::create_dir_all(work.join(part)).map_err(|e| format!("{part}: {e}"))?;
@@ -199,6 +209,11 @@ impl Inside {
         let mut line = BufReader::new(stream.map_err(|e| e.to_string())?);
         let has = self.has.clone();
         say(&mut line, &Hello::Ready { has }).await?;
+        if std::process::id() == 1 {
+            // OpenRC waits for this on the first connection only.
+            static READY: std::sync::Once = std::sync::Once::new();
+            READY.call_once(|| eprintln!("workspace ready"));
+        }
         let mut look = interval(Duration::from_secs(5));
         let order = {
             let order = hear::<Order>(&mut line);

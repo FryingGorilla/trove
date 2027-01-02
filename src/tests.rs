@@ -468,7 +468,10 @@ async fn a_reply_goes_on_without_the_page() {
     };
     let hi = json!({ "role": "user", "content": "Hi" });
     let (first, second, third) = ("aaaaaaaa", "bbbbbbbb", "cccccccc");
-    let asked = json!({ "provider": "claude", "model": "haiku", "reply": first, "messages": [hi] });
+    // The page still thinks the workspace is there. Ordinary chat must work
+    // even though no worker has connected.
+    let asked = json!({ "provider": "claude", "model": "haiku", "reply": first, "messages": [hi],
+        "scripts": true, "workspace": "abcdef12" });
     ask(asked).await;
     assert_eq!(s.get("/api/chats").await[0]["writing"], true);
     let chat = s.get("/api/chats/1").await;

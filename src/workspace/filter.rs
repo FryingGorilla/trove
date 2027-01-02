@@ -165,6 +165,25 @@ pub fn close_off() -> Result<()> {
     install(&mut steps)
 }
 
+/// On arm64 and x86-64, cut off the syscall table just before memfd_create.
+/// A little stricter than Linux 3.18. Applies only to this test thread and
+/// its children, in addition to the real workspace filter.
+#[cfg(test)]
+pub(super) fn old_kernel() {
+    install(&mut [
+        load(CALL),
+        step(
+            libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K,
+            libc::SYS_memfd_create as u32,
+            0,
+            1,
+        ),
+        end(refuse(libc::ENOSYS)),
+        end(ALLOW),
+    ])
+    .unwrap();
+}
+
 /// Makes no memory of its own: also used between fork and exec.
 fn install(steps: &mut [sock_filter]) -> Result<()> {
     let program = libc::sock_fprog {
