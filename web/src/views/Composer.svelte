@@ -169,7 +169,19 @@
     border: 0;
     padding: 0.75rem 0.95rem 0.25rem;
     background: transparent;
+  }
+  /* The text and tools share a single field. Keep Tab focus on individual buttons. */
+  .box textarea:focus {
     outline: none;
+  }
+  :global([data-keys]) .box:has(textarea:focus) {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+  @media (forced-colors: active) {
+    .box:has(textarea:focus) {
+      outline: 2px solid Highlight;
+    }
   }
   .tools {
     display: flex;
