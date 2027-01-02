@@ -68,6 +68,7 @@ pub enum Change {
     MarkHabit {
         id: i64,
         day: String,
+        #[serde(deserialize_with = "Option::deserialize")]
         value: Option<i64>,
     },
 }
@@ -96,7 +97,7 @@ pub fn schema() -> Value {
                     "body": { "type": "string" },
                     "checklist": { "type": "array", "items": { "type": "string" } },
                     "value": { "type": ["integer", "null"], "description":
-                        "Habit: 1 done, -1 skipped, null to clear; measured habits: amount x 1000" }
+                        "Required for mark_habit. Use 1 for done, -1 for skipped, null to clear, or the measured amount x 1000." }
                 } } } } })
 }
 
@@ -336,6 +337,7 @@ pub fn check(db: &Db, changes: &[Change], google: &[Found]) -> Result<Vec<String
                 format!("Habit time: {name} {}", when(day, start))
             }
             Change::MarkHabit { id, day, value } => {
+                habits::check_mark(&conn, *id, day, *value).map_err(said)?;
                 let name: String = conn
                     .query_row("SELECT name FROM habits WHERE id = ?1", [id], |r| r.get(0))
                     .map_err(|_| format!("there is no habit {id}"))?;
@@ -351,12 +353,21 @@ pub fn check(db: &Db, changes: &[Change], google: &[Found]) -> Result<Vec<String
     Ok(lines)
 }
 
-pub fn apply(db: &Db, changes: Vec<Change>) -> Result<(), String> {
-    let said = |e: crate::error::Error| match e {
+fn said(e: crate::error::Error) -> String {
+    match e {
         crate::error::Error::Bad(why) => why,
         crate::error::Error::NotFound => "not found".into(),
         _ => "could not save".into(),
-    };
+    }
+}
+
+pub fn apply(db: &Db, changes: Vec<Change>) -> Result<(), String> {
+    // The habit may have changed kind since the preview.
+    for change in &changes {
+        if let Change::MarkHabit { id, day, value } = change {
+            habits::check_mark(&db.lock(), *id, day, *value).map_err(said)?;
+        }
+    }
     for change in changes {
         match change {
             Change::AddTodo {
@@ -463,6 +474,48 @@ pub fn apply(db: &Db, changes: Vec<Change>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_marks_reject_the_whole_proposal_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        db.lock()
+            .execute_batch(
+                "INSERT INTO habits (name) VALUES ('Stretch');
+                 INSERT INTO habit_days VALUES (1, '2026-03-02', 1);",
+            )
+            .unwrap();
+        let batch = |mark: Value| {
+            serde_json::from_value::<Vec<Change>>(json!([
+                { "do": "add_note", "body": "Practice" }, mark
+            ]))
+        };
+        let mut mark = json!({ "do": "mark_habit", "id": 1, "day": "2026-03-02" });
+        assert!(batch(mark.clone()).is_err());
+        mark["value"] = json!(0);
+        let changes = batch(mark.clone()).unwrap();
+        assert!(check(&db, &changes, &[]).is_err());
+        // A valid proposal can also become invalid during approval.
+        db.lock()
+            .execute("UPDATE habits SET measured = 1", [])
+            .unwrap();
+        assert!(check(&db, &changes, &[]).is_ok());
+        db.lock()
+            .execute("UPDATE habits SET measured = 0", [])
+            .unwrap();
+        assert!(apply(&db, changes).is_err());
+        let counts: (i64, i64) = db
+            .lock()
+            .query_row(
+                "SELECT (SELECT count(*) FROM notes), value FROM habit_days",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (0, 1));
+        mark["value"] = Value::Null;
+        assert!(check(&db, &batch(mark).unwrap(), &[]).is_ok());
+    }
 
     #[test]
     fn a_plan_may_not_put_two_things_at_once() {

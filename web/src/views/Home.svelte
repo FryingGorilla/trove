@@ -5,11 +5,11 @@
   import { api } from '../lib/api.svelte.js';
   import { cache, loadAgenda, loadInbox, loadNews } from '../lib/cache.svelte.js';
   import { addDays, format } from '../lib/dates.js';
-  import { COLORS, succeeded, timeline } from '../lib/loop.js';
+  import { COLORS, automatic, totals } from '../lib/loop.js';
   import { quick } from '../lib/quick.js';
   import { clock, long, minute, now } from '../lib/time.js';
   import { ago } from '../lib/ago.js';
-  import HabitMark from './HabitMark.svelte';
+  import HabitMark, { habitNotice, loadHabits, markHabit } from './HabitMark.svelte';
   import Pending from './Pending.svelte';
   import Brief from './Brief.svelte';
   import QuickAsk from './QuickAsk.svelte';
@@ -21,14 +21,14 @@
 
   const calendar = $derived(cache.calendar);
   const todos = $derived(cache.todos ?? calendar?.todos ?? []);
-  const habits = $derived((cache.habits ?? calendar?.habits ?? []).filter((h) => !h.archived));
+  const habits = $derived((cache.habits ?? calendar?.habits ?? []).filter((h) => !h.archived).map((habit) => ({ habit, auto: automatic(habit, today) })));
   const tomorrow = $derived(addDays(today, 1));
   const lessons = $derived(cache.agenda?.lessons ?? []);
   const others = $derived([...(cache.agenda?.own ?? []), ...(cache.agenda?.far ?? [])]);
 
   const load = {
     todos: async () => (cache.todos = await api('GET', 'todos')),
-    habits: async () => (cache.habits = await api('GET', 'habits')),
+    habits: loadHabits,
     news: loadNews,
     inbox: loadInbox,
     school: async () => (cache.school = await api('GET', 'school')),
@@ -86,13 +86,7 @@
     await load.todos();
   }
 
-  async function mark(habit, value) {
-    await api('PUT', `habits/${habit.id}/days/${today}`, { value });
-    await load.habits();
-  }
-
-  const done = (h) => succeeded(h, h.days[today]) || timeline(h, today).some((d) => d.day === today && d.auto);
-  const habitsDone = $derived(habits.filter(done).length);
+  const counts = $derived(totals(habits, today));
 
   const news = $derived(cache.news?.items?.slice(0, 5) ?? []);
   const unread = $derived(cache.inbox?.apps?.filter((a) => a.unseen) ?? []);
@@ -160,18 +154,21 @@
     {#if habits.length}
       <section class="card">
         <div class="line">
-          <h2>Habits <span>· {habitsDone} of {habits.length}</span></h2>
+          <h2>Habits <span>· {counts.done} of {counts.due}{counts.skipped ? ` · ${counts.skipped} skipped` : ''}</span></h2>
           <a class="more row-end" href="#habits"><Flame size={14} />All</a>
         </div>
+        {@render habitNotice()}
         <ul>
-          {#each habits as habit (habit.id)}
-            <li class="line">
-              <span class="text" style:color={COLORS[habit.color]}>{habit.name}</span>
-              <span class="habit-mark" style:--habit={COLORS[habit.color]}><HabitMark {habit} day={today} auto={!succeeded(habit, habit.days[today]) && done(habit)} set={(v) => mark(habit, v)} /></span>
+          {#each habits as { habit, auto } (habit.id)}
+            <li class="line home-habit" style:--habit={COLORS[habit.color]}>
+              <span class="text">{habit.name}</span>
+              <span class="habit-mark"><HabitMark {habit} day={today} {auto} set={(v) => markHabit(habit.id, today, v)} /></span>
             </li>
           {/each}
         </ul>
       </section>
+    {:else}
+      {@render habitNotice()}
     {/if}
   </div>
   <div>
@@ -300,7 +297,8 @@
     white-space: nowrap;
   }
   .habit-mark {
-    width: 2.75rem;
+    min-width: 2.75rem;
+    max-width: 50%;
     display: flex;
     justify-content: center;
   }

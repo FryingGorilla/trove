@@ -4,18 +4,22 @@
   import { addDays, format, iso } from '../lib/dates.js';
   import { mirror } from '../lib/mirror.js';
   import { keep, wall, zone } from '../lib/zone.js';
+  import HabitMark, { habitNotice, loadHabits, markHabit, scheduleHabit } from './HabitMark.svelte';
 
   // Kept while you look at another page: a change may still be on its way.
   const own = mirror(
     async () => {
-      const [todos, events, habits, feeds, planner] = await Promise.all(['todos', 'events', 'habits', 'feeds', 'planner'].map((p) => api('GET', p)));
+      const [todos, events, feeds, planner] = await Promise.all([
+        ...['todos', 'events', 'feeds', 'planner'].map((p) => api('GET', p)),
+        loadHabits(),
+      ]);
       // The server writes to Google in your time zone.
       const here = zone(planner.zone);
       if (planner.zone !== here) await api('PUT', 'planner', Object.assign(planner, { zone: here }));
       keep(here);
-      return { todos, events, habits, feeds, planner };
+      return { todos, events, feeds, planner };
     },
-    (found) => (cache.calendar = { google: [], connected: false, ...cache.calendar, ...found }),
+    (found) => (cache.calendar = { google: [], connected: false, ...cache.calendar, ...found, habits: cache.habits ?? [] }),
   );
   const reach = () => [addDays(iso(wall()), -90), addDays(iso(wall()), 180)];
   const google = mirror(
@@ -62,10 +66,9 @@
   import { CalendarCheck, ChevronLeft, ChevronRight, Flame, Plus, Sparkles, Trash2, X } from '@lucide/svelte';
   import { plan } from '../lib/chat.svelte.js';
   import { events as parse } from '../lib/ics.js';
-  import { COLORS, succeeded, timeline } from '../lib/loop.js';
+  import { COLORS, SKIP, automatic, reading as habitReading, succeeded } from '../lib/loop.js';
   import { quick } from '../lib/quick.js';
   import { clock, long, minute, now, passing } from '../lib/time.js';
-  import HabitMark from './HabitMark.svelte';
 
   let { today, refresh } = $props();
 
@@ -169,6 +172,12 @@
   const busy = $derived(new Set([...events.map((e) => e.day), ...data.todos.filter((t) => !t.done && t.due).map((t) => t.due)]));
 
   const LENGTH = $derived(data.planner?.length ?? 30);
+  const habits = $derived(
+    (cache.habits ?? data.habits).filter((h) => !h.archived).map((h) => {
+      const auto = automatic(h, day, today);
+      return { ...h, auto, done: auto || succeeded(h, habitReading(h, day)) };
+    }),
+  );
 
   // What is on the day's timeline.
   const timed = $derived([
@@ -178,11 +187,11 @@
     ...data.todos
       .filter((t) => t.due === day && t.start)
       .map((t) => ({ ...t, kind: 'task', key: `task${t.id}`, from: minute(t.start), to: minute(t.start) + (t.minutes || LENGTH) })),
-    ...data.habits
-      .filter((h) => !h.archived && h.slots[day])
+    ...habits
+      .filter((h) => h.slots[day])
       .map((h) => {
         const from = minute(h.slots[day].start);
-        return { ...h, kind: 'habit', key: `habit${h.id}`, title: h.name, done: succeeded(h, h.days[day]), from, to: from + (h.slots[day].minutes || LENGTH) };
+        return { ...h, kind: 'habit', key: `habit${h.id}`, title: h.name, from, to: from + (h.slots[day].minutes || LENGTH) };
       }),
   ]);
 
@@ -243,13 +252,6 @@
   const allDay = $derived(events.filter((e) => e.day === day && (!e.start || passing(e))));
   const untimed = $derived(data.todos.filter((t) => t.due === day && !t.start));
   const overdue = $derived(data.todos.filter((t) => !t.done && t.due && t.due < today));
-  const habits = $derived(
-    day > today
-      ? []
-      : data.habits
-          .filter((h) => !h.archived)
-          .map((h) => ({ ...h, done: succeeded(h, h.days[day]) || timeline(h, today).some((d) => d.day === day && d.auto) })),
-  );
 
   // Waking time that nothing has claimed; for today, only what is left of it.
   const free = $derived.by(() => {
@@ -285,7 +287,7 @@
   }
 
   function press(event, block, mode) {
-    if (event.button > 0 || event.target.closest('input, button.act, .mark')) return;
+    if (event.button > 0 || event.target.closest('input, button.act, .mark, .measurement')) return;
     event.stopPropagation();
     const finger = event.pointerType !== 'mouse';
     if (chosen !== block.key) chosen = null;
@@ -385,11 +387,6 @@
     if (item.kind === 'task') change(kept.todos, { title, due: date, start, minutes: +length });
     else if (item.kind === 'event') change(kept.events, { title, day: date, start, end });
     else if (item.kind === 'google') change(kept.google, { title, day: date, start, end });
-    else if (item.kind === 'habit') {
-      const habit = kept.habits.find((h) => h.id === item.id);
-      if (start) habit.slots[date] = { start, minutes: +length };
-      else delete habit.slots[date];
-    }
   }
 
   // Writes a block's title, day, time and length wherever it lives.
@@ -400,7 +397,7 @@
     if (item.kind === 'task') await change(() => api('PATCH', `todos/${item.id}`, { title, due: date, start, minutes: +length }));
     else if (item.kind === 'event') await change(() => api('PATCH', `events/${item.id}`, { title, day: date, start, end }));
     else if (item.kind === 'google') await changeGoogle(() => moveGoogle(item.id, { title, day: date, start, end }));
-    else if (item.kind === 'habit') await change(() => api('PUT', `habits/${item.id}/slots/${date}`, { start, minutes: +length }));
+    else if (item.kind === 'habit') await scheduleHabit(item.id, date, { start, minutes: +length });
   }
 
   async function save(event) {
@@ -412,7 +409,7 @@
 
   async function remove(item) {
     editing = null;
-    if (item.kind === 'habit') await change(() => api('PUT', `habits/${item.id}/slots/${day}`, { start: '', minutes: 0 }));
+    if (item.kind === 'habit') await scheduleHabit(item.id, item.date, { start: '', minutes: 0 });
     else if (item.kind === 'task') await change(() => api('DELETE', `todos/${item.id}`));
     else if (item.kind === 'event') await change(() => api('DELETE', `events/${item.id}`));
     else if (item.kind === 'google') await changeGoogle(() => api('DELETE', `google/events/${latest(item.id)}`));
@@ -436,10 +433,6 @@
     if (!asEvent) await change(() => post('todos', { title, due: date, start, minutes, priority, list, repeat }));
     else if (data.connected) await changeGoogle(() => post('google/events', { title, day: date, start, end }));
     else await change(() => post('events', { title, day: date, start, end }));
-  }
-
-  async function mark(habit, value) {
-    await change(() => api('PUT', `habits/${habit.id}/days/${day}`, { value }));
   }
 
   async function tick(todo) {
@@ -580,12 +573,14 @@
       </div>
     {/if}
 
-    {#if habits.length}
+    {#if day <= today && habits.length}
       <div class="card">
         <h2>Habits</h2>
         <div class="chips">
           {#each habits as habit (habit.id)}
-            <span class={['chip', 'habitchip', { on: habit.done }]} style:--habit={COLORS[habit.color]}><Flame size={13} />{habit.name}{habit.done ? ' ✓' : ''}</span>
+            <span class={['chip', 'habitchip', { on: habit.done }]} style:--habit={COLORS[habit.color]}>
+              <Flame size={13} />{habit.name}{habit.auto ? ' · automatic' : habit.done ? ' ✓' : habit.days[day] === SKIP ? ' · skipped' : ''}
+            </span>
           {/each}
         </div>
       </div>
@@ -593,6 +588,7 @@
   </div>
 
   <div class="card main">
+    {@render habitNotice()}
     {#if problem}<p class="error" role="alert">{problem}</p>{/if}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="timeline" bind:this={grid} style:height="{(last - first) * HOUR}rem">
@@ -614,10 +610,10 @@
             aria-label="{block.title}, {clock(block.from)} to {clock(block.to)}"
             title="{block.title} · {clock(block.from)}–{clock(block.to)}"
             onpointerdown={(e) => press(e, block, 'move')}
-            onclick={(e) => dragged || e.target.closest('input, button') || open(block)}
+            onclick={(e) => dragged || e.target.closest('input, button, .measurement') || open(block)}
             onkeydown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(block)}
           >
-            {#if block.kind === 'habit'}<HabitMark habit={block} {day} set={(value) => mark(block, value)} />{/if}
+            {#if block.kind === 'habit'}<HabitMark habit={block} {day} auto={block.auto} set={(value) => markHabit(block.id, day, value)} />{/if}
             {#if block.kind === 'task'}<input type="checkbox" class="pri{block.priority}" checked={block.done} onchange={() => tick(block)} aria-label="Done: {block.title}" />{/if}
             <span>{block.title}<small>{clock(block.from)}–{clock(block.to)}{block.feed ? ` · ${block.feed}` : ''}</small></span>
             {#if !fixed(block.kind)}<i class="resize" onpointerdown={(e) => press(e, block, 'size')}></i>{/if}

@@ -14,11 +14,11 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::calendar;
 use crate::error::{Error, Result};
 use crate::google::Google;
 use crate::push::{self, Browser};
 use crate::store::{Db, Module};
+use crate::{calendar, habits};
 
 pub const MODULE: Module = Module {
     name: "notify",
@@ -137,15 +137,14 @@ fn day_of(conn: &Connection, day: NaiveDate, google: &[(String, String)]) -> Res
         title: title.clone(),
         start: start.clone(),
     }));
-    // Habits not yet marked today, with their time if they have one.
-    let habits = names(
-        conn,
-        "SELECT h.name, coalesce(s.start, '') FROM habits h
-         LEFT JOIN habit_slots s ON s.habit_id = h.id AND s.day = ?1
-         WHERE h.archived = 0 AND NOT EXISTS
-             (SELECT 1 FROM habit_days d WHERE d.habit_id = h.id AND d.day = ?1)",
-        &date,
-    )?;
+    let habits: Vec<Timed> = habits::for_day(conn, &date)?
+        .into_iter()
+        .filter(habits::DailyHabit::unfinished)
+        .map(|h| Timed {
+            title: h.name,
+            start: h.start.unwrap_or_default(),
+        })
+        .collect();
 
     let mut due = Vec::new();
     let named = |title: &str, otherwise: &str| {
@@ -185,12 +184,16 @@ fn day_of(conn: &Connection, day: NaiveDate, google: &[(String, String)]) -> Res
         let all: Vec<&str> = items.iter().take(8).map(|i| i.title.as_str()).collect();
         all.join(", ")
     };
+    let habit_count = if habits.len() == 1 {
+        "1 habit".into()
+    } else {
+        format!("{} habits", habits.len())
+    };
     if let Some(morning) = at(day, &s.morning) {
         let count = format!(
-            "{} tasks, {} events, {} habits",
+            "{} tasks, {} events, {habit_count}",
             tasks.len(),
-            events.len(),
-            habits.len()
+            events.len()
         );
         let body = if s.titles && !tasks.is_empty() {
             format!("{count}. {}", list(&tasks))
@@ -211,7 +214,7 @@ fn day_of(conn: &Connection, day: NaiveDate, google: &[(String, String)]) -> Res
         due.push(Due {
             key: format!("evening {date}"),
             at: evening,
-            title: format!("{} habits left today", habits.len()),
+            title: format!("{habit_count} left today"),
             body: named(&list(&habits), ""),
             url: "/#habits".into(),
         });
@@ -529,6 +532,48 @@ pub fn routes(notify: &Notify) -> Router<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn habit_reminders_and_summaries_only_include_unfinished_goals() {
+        let db = crate::store::open(
+            Path::new(":memory:"),
+            &[
+                crate::todos::MODULE,
+                habits::MODULE,
+                crate::calendar::MODULE,
+                MODULE,
+            ],
+        )
+        .unwrap();
+        let conn = db.lock();
+        save(
+            &conn,
+            &Settings {
+                morning: "08:00".into(),
+                evening: "20:00".into(),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO habits (name, measured, target, period, archived) VALUES
+                ('Pages', 1, 10, 7, 0), ('Stretch', 0, 0, 7, 0), ('Walk', 0, 0, 1, 0),
+                ('Steps', 1, 10, 1, 0), ('Rest', 0, 0, 1, 1), ('Distance', 1, 5, 7, 0);
+             INSERT INTO habit_days VALUES
+                (1, '2026-03-01', 4000), (1, '2026-03-02', 6000), (2, '2026-03-01', 1),
+                (3, '2026-03-02', -1), (4, '2026-03-02', 10000),
+                (6, '2026-03-01', 5000), (6, '2026-03-02', 2000);
+             INSERT INTO habit_slots SELECT id, '2026-03-02', '17:00', 30 FROM habits;",
+        )
+        .unwrap();
+        let day = crate::day("2026-03-02").unwrap();
+        let due = day_of(&conn, day, &[]).unwrap();
+        assert_eq!(due.len(), 3);
+        assert_eq!(due[0].title, "Pages");
+        assert_eq!(due[1].body, "0 tasks, 0 events, 1 habit");
+        assert_eq!(due[2].title, "1 habit left today");
+        assert_eq!(due[2].body, "Pages");
+    }
 
     #[test]
     fn says_things_at_their_time_and_only_awake() {

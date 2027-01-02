@@ -1,7 +1,9 @@
 <script>
   import { Archive, ArrowLeft, Pencil, Trash2 } from '@lucide/svelte';
   import { addDays, format } from '../lib/dates.js';
-  import { COLORS, SKIP, frequencyText, scores, streaks, succeeded, timeline } from '../lib/loop.js';
+  import { COLORS, amountText, scores, streaks, succeeded, timeline } from '../lib/loop.js';
+  import { long } from '../lib/time.js';
+  import HabitMark from './HabitMark.svelte';
 
   let { habit, today, back, edit, archive, remove, set } = $props();
 
@@ -9,12 +11,19 @@
   const score = $derived(scores(habit, days));
   const runs = $derived(streaks(habit, days));
   const percent = (v) => Math.round(v * 100);
-  const ago = (n) => score[score.length - 1 - n] ?? 0;
+  const ago = (n) => score[score.length - 1 - n];
   const change = (n) => {
+    if (ago(n) === undefined) return 'unavailable';
     const d = percent(ago(0)) - percent(ago(n));
-    return `${d > 0 ? '+' : ''}${d}%`;
+    return `${d > 0 ? '+' : ''}${d}`;
   };
-  const total = $derived(days.filter((d) => succeeded(habit, d.value)).length);
+  const successful = (d) => succeeded(habit, d.value);
+  const total = $derived(days.filter(successful).length);
+  const recent = $derived(days.slice(-habit.period));
+  const atGoal = $derived(recent.filter(successful).length);
+  const amount = $derived(recent.reduce((sum, d) => d.value > 0 ? sum + BigInt(d.value) : sum, 0n));
+  const scorePeriods = $derived(habit.times < habit.period ? 2 : 1);
+  const slot = $derived(habit.slots[today]);
 
   // Score at the end of each of the last 26 weeks.
   const curve = $derived(
@@ -43,7 +52,11 @@
     const start = addDays(today, -weekday - 19 * 7);
     return Array.from({ length: 19 * 7 + weekday + 1 }, (_, i) => addDays(start, i));
   });
-  const automatic = $derived(new Set(days.filter((d) => d.auto).map((d) => d.day)));
+  const automatic = $derived(new Set(days.slice(-grid.length).filter((d) => d.auto).map((d) => d.day)));
+
+  function newest(node) {
+    node.scrollLeft = node.scrollWidth;
+  }
 </script>
 
 <div class="detail" style:--habit={COLORS[habit.color]}>
@@ -55,14 +68,47 @@
     <button class="square danger" onclick={remove} aria-label="Delete" title="Delete"><Trash2 size={16} /></button>
   </div>
   <h1>{habit.name}</h1>
-  <p class="muted">{habit.question}{habit.question ? ' · ' : ''}{frequencyText(habit)}{habit.measured ? ` · at least ${habit.target} ${habit.unit}` : ''}</p>
+  {#if habit.question}<p>{habit.question}</p>{/if}
+  <p>
+    {#if habit.measured}
+      {habit.target ? `Reach at least ${habit.target} ${habit.unit}` : 'Record any amount, including zero'}
+    {:else}
+      Mark done
+    {/if}
+    {#if habit.times === habit.period}
+      every day.
+    {:else}
+      on {habit.times === 1 ? '1 day' : `${habit.times} separate days`} in {habit.period} days.
+    {/if}
+  </p>
+  <p class="muted facts">
+    <span>{habit.minutes ? `${long(habit.minutes)} · ` : ''}{habit.plan ? 'AI may schedule' : 'AI scheduling off'}</span>
+    {#if slot}<span>Today at {slot.start}{slot.minutes ? ` (${long(slot.minutes)})` : ''}</span>{/if}
+  </p>
 
-  <div class="card stats">
-    <div><strong>{percent(ago(0))}%</strong><span>Score</span></div>
-    <div><strong>{change(30)}</strong><span>Month</span></div>
-    <div><strong>{change(365)}</strong><span>Year</span></div>
-    <div><strong>{total}</strong><span>Total</span></div>
-    <div><strong>{runs.current}</strong><span>Streak</span></div>
+  <div class="card progress">
+    <div class="stats">
+      <div><strong>{percent(ago(0))}%</strong><span>{habit.measured ? 'Amount score' : 'Score'}</span></div>
+      <div><strong>{total}</strong><span>Successful days</span></div>
+      <div><strong>{runs.current}</strong><span>Streak</span></div>
+    </div>
+    {#if habit.measured}
+      <p class="facts">
+        <span>{habit.period === 1 ? 'Today' : `Last ${habit.period} days`} · {amountText(amount)} {habit.unit} in total</span>
+        <span>{atGoal} {atGoal === 1 ? 'day' : 'days'} at goal · aim for {habit.times}</span>
+      </p>
+      {#if habit.target}
+        <p class="muted">Partial amounts help your score. A successful day reaches the target on its own.</p>
+      {:else}
+        <p class="muted">With no minimum, each entry counts as a success. Even blank days earn full score credit.</p>
+      {/if}
+      {#if habit.times < habit.period}
+        <p class="muted">Reminders pause while you have at least {habit.times === 1 ? '1 successful day' : `${habit.times} successful days`} in the last {habit.period} days.</p>
+      {/if}
+    {:else if habit.times < habit.period}
+      <p class="muted">Once you meet the frequency, blank days in that period extend your streak automatically. Only days you mark done count as successful.</p>
+    {/if}
+    <p class="muted">{habit.measured || habit.times === habit.period ? 'A streak counts consecutive successful days. ' : ''}Skips leave your score and streak unchanged.</p>
   </div>
 
   <div class="card">
@@ -75,10 +121,21 @@
       {/each}
     </svg>
     <div class="ends muted"><span>0 – 100%</span><span>this week</span></div>
+    <p class="muted">
+      {#if habit.measured && habit.target}
+        Each day the score compares {habit.period === 1 ? "that day's amount" : `the total over the last ${scorePeriods * habit.period} days`} with {scorePeriods * habit.target}{habit.unit ? ' ' + habit.unit : ''}.
+        {#if habit.times > 1}You can earn full credit with fewer than {habit.times} successful days.{/if}
+      {:else if !habit.measured}
+        Your score tracks how often you meet your goal.
+      {/if}
+      Recent days count more.
+    </p>
+    <p class="muted">Change in percentage points</p>
+    <div class="muted facts"><span>30 days · {change(30)}</span><span>365 days · {change(365)}</span></div>
   </div>
 
   <div class="card">
-    <h2>History</h2>
+    <h2>Successful days by month</h2>
     <div class="bars">
       {#each monthly as [month, count] (month)}
         <div title="{format(`${month}-01`, { month: 'long', year: 'numeric' })}: {count}">
@@ -92,15 +149,9 @@
 
   <div class="card">
     <h2>Calendar <span class="muted">· tap to change</span></h2>
-    <div class="grid">
+    <div class="grid" {@attach newest}>
       {#each grid as day (day)}
-        {@const value = habit.days[day]}
-        <button
-          class={{ on: succeeded(habit, value), auto: automatic.has(day), skip: value === SKIP }}
-          aria-label="{day}{succeeded(habit, value) ? ', done' : ''}"
-          title={day}
-          onclick={() => !habit.measured && set(day, value === 1 ? SKIP : value === SKIP ? null : 1)}
-        >{+day.slice(8)}</button>
+        <HabitMark {habit} {day} history auto={automatic.has(day)} set={(value) => set(day, value)} />
       {/each}
     </div>
   </div>

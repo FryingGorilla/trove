@@ -279,11 +279,7 @@ fn gather(conn: &Connection, forecast: Option<&Value>, outside: &[Found]) -> Res
         found.push(task?);
     }
 
-    let left: Vec<String> = habits::list_all(conn)?
-        .into_iter()
-        .filter(|h| !h.archived && !h.days.contains_key(&day))
-        .map(|h| h.name)
-        .collect();
+    let left = habits::unfinished_names(conn, &day)?;
     if !left.is_empty() {
         found.push(source(
             format!("habits:{day}"),

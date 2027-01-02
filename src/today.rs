@@ -103,20 +103,7 @@ async fn today(weather: Weather, google: Google, db: Db) -> Result<Json<Value>> 
         })?
         .collect::<rusqlite::Result<Vec<Value>>>()?;
 
-    let habits: Vec<Value> = habits::list_all(&conn)?
-        .into_iter()
-        .filter(|h| !h.archived)
-        .map(|h| {
-            let value = h.days.get(&day).copied();
-            let done = match h.measured {
-                true => value.is_some_and(|v| v >= 0 && v as f64 / 1000.0 >= h.target),
-                false => value == Some(1),
-            };
-            json!({ "id": h.id, "name": h.name, "color": h.color, "measured": h.measured,
-                "done": done, "skipped": value == Some(-1),
-                "start": h.slots.get(&day).map(|s| s.start.clone()) })
-        })
-        .collect();
+    let habits = habits::for_day(&conn, &day)?;
 
     let headlines = news::top(&conn, 5)?;
     let unseen = inbox::recent(&conn, 1000, true)?.len();

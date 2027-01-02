@@ -258,6 +258,9 @@ progress { width: 100%; height: 0.6rem; }
 .says { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; }
 
 /* Habits, after Loop: a ring for the score, then one column a day. */
+.habitrow, .detail, .home-habit, .habitchip, .block.habit {
+  --habit-ink: color-mix(in srgb, var(--habit) 58%, light-dark(black, white));
+}
 .habitrow { display: flex; align-items: center; min-height: 3.75rem; padding-left: 0.75rem; border-top: 1px solid var(--line); }
 .habitrow.head { min-height: 0; border-top: 0; text-align: center; font-size: 0.72rem; line-height: 1.3; color: var(--muted); }
 .habitrow.head .day { display: flex; flex-direction: column; padding: 0.5rem 0 0.35rem; }
@@ -266,10 +269,19 @@ progress { width: 100%; height: 0.6rem; }
 .habitrow .day.today { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 .habitrow .mark { width: 100%; min-width: 0; }
 .habitrow .mark b { font-size: 0.75rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.home-habit .mark { flex: auto; }
 .habitrow .name { flex: 1; min-width: 0; border: 0; padding: 0.4rem 0.5rem 0.4rem 0; justify-content: flex-start; text-align: left; gap: 0.6rem; }
-.habitrow button.name { color: var(--habit); font-weight: 600; }
+.habitrow button.name, .home-habit .text { color: var(--habit-ink); font-weight: 600; }
 .habitrow .name > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .habitrow .name small { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 0.72rem; font-weight: 400; color: var(--muted); }
+/* On a phone the names get the room: slimmer day columns, and both wrap. */
+@media (max-width: 30rem) {
+  .habitrow { padding-left: 0.5rem; }
+  .habitrow .day { flex-basis: 44px; }
+  .habitrow .name { gap: 0.4rem; padding-right: 0.25rem; }
+  .habitrow .name > span { white-space: normal; overflow-wrap: anywhere; }
+  .habitrow .mark b { font-size: 0.7rem; line-height: 1.2; white-space: normal; overflow-wrap: anywhere; }
+}
 .list { padding: 0; overflow: hidden; }
 .summary { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: var(--gap); }
 .summary h2 { margin: 0; }
@@ -281,6 +293,7 @@ progress { width: 100%; height: 0.6rem; }
 .habitform .card { margin: 0; }
 .habitform h2 { margin: 0; }
 .habitform .segment { justify-self: start; }
+.habit-notice { position: sticky; top: 0; z-index: 4; background: var(--surface); padding: 0.6rem; border: 1px solid var(--line); border-radius: 10px; font-size: 0.85rem; overflow-wrap: anywhere; }
 .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap); }
 .presets { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .presets .chip { height: 2.1rem; }
@@ -289,34 +302,50 @@ progress { width: 100%; height: 0.6rem; }
 .colours button[aria-checked='true'] { outline: 2px solid var(--fg); outline-offset: 2px; }
 .ring { width: 1.75rem; height: 1.75rem; flex: none; transform: rotate(-90deg); }
 .ring circle { fill: none; stroke-width: 5; stroke: var(--line); }
-.ring circle + circle { stroke: var(--habit); }
+.ring circle + circle { stroke: var(--habit-ink); }
+.ring .dot { stroke: none; fill: var(--habit); }
 .mark { border: 0; padding: 0; flex-direction: column; gap: 0; color: var(--muted); opacity: 0.55; }
-.mark.on { color: var(--c); opacity: 1; }
-.mark.auto:not(.on) { color: var(--c); opacity: 0.4; }
-.detail h1 { margin: 0.5rem 0 0; font-size: 1.4rem; color: var(--habit); }
+button.mark { opacity: 1; }
+.mark.on, .mark.auto { color: var(--habit-ink); }
+.mark b { font-size: 0.8rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.mark.partial b { font-weight: 400; }
+.measurement { width: min(22rem, 92vw); margin: auto; padding: 1.1rem; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--fg); font: 1rem/1.5 system-ui, sans-serif; overflow-wrap: anywhere; cursor: auto; user-select: text; }
+.measurement::backdrop { background: rgb(0 0 0 / 0.45); }
+.measurement h2, .measurement p { margin: 0; }
+.detail { overflow-wrap: anywhere; }
+.detail h1 { margin: 0.5rem 0 0; font-size: 1.4rem; color: var(--habit-ink); }
 .detail .muted { margin: 0.25rem 0; }
 .detail h2 .muted { font-weight: 400; font-size: inherit; }
-.stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); text-align: center; }
-.stats strong { display: block; font-size: 1.15rem; color: var(--habit); }
+.detail .progress { margin-top: var(--gap); }
+.detail .facts { display: flex; flex-wrap: wrap; column-gap: 1.25rem; }
+.stats { display: grid; grid-template-columns: 1fr 1.5fr 1fr; text-align: center; margin-bottom: 0.6rem; }
+.stats strong { display: block; font-size: 1.15rem; color: var(--habit-ink); }
 .stats span { font-size: 0.75rem; color: var(--muted); }
 .detail .card svg { width: 100%; height: 6rem; overflow: visible; }
 .detail .card svg line { stroke: var(--line); vector-effect: non-scaling-stroke; }
-.detail .card svg polyline { fill: none; stroke: var(--habit); stroke-width: 2; vector-effect: non-scaling-stroke; }
-.detail .card svg circle { fill: var(--habit); }
+.detail .card svg polyline { fill: none; stroke: var(--habit-ink); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.detail .card svg circle { fill: var(--habit-ink); }
 .ends { display: flex; justify-content: space-between; font-size: 0.7rem; }
 .bars { display: grid; grid-template-columns: repeat(12, 1fr); gap: 2px; align-items: end; text-align: center; }
 .bars > div { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; }
-.bars i { width: 70%; min-height: 2px; background: var(--habit); border-radius: 4px 4px 0 0; }
+.bars i { width: 70%; min-height: 2px; background: var(--habit-ink); border-radius: 4px 4px 0 0; }
 .bars small { font-size: 0.7rem; }
-.grid { display: grid; grid-template-rows: repeat(7, 1.75rem); grid-auto-flow: column; grid-auto-columns: 1.75rem; gap: 2px; overflow-x: auto; justify-content: end; }
-.grid button { min-height: 0; padding: 0; border: 0; border-radius: 5px; font-size: 0.7rem; color: var(--muted); background: color-mix(in srgb, var(--fg) 6%, transparent); }
-.grid button.on { background: var(--habit); color: #fff; }
-.grid button.auto:not(.on) { background: color-mix(in srgb, var(--habit) 35%, transparent); color: var(--fg); }
-.grid button.skip { background: repeating-linear-gradient(45deg, transparent 0 3px, color-mix(in srgb, var(--habit) 45%, transparent) 3px 6px); }
+.detail .grid { display: grid; grid-template-rows: repeat(7, 1.75rem); grid-auto-flow: column; grid-auto-columns: 1.75rem; gap: 2px; overflow-x: auto; justify-content: safe end; padding: 2px; }
+.grid > button { height: auto; min-height: 0; padding: 0; border: 0; border-radius: 5px; font-size: 0.75rem; color: var(--muted); background: color-mix(in srgb, var(--fg) 6%, transparent); }
+.grid > button.on { background: var(--habit-ink); color: var(--surface); }
+.grid > button.auto { background: color-mix(in srgb, var(--habit) 35%, transparent); color: var(--fg); }
+.grid > button.partial { box-shadow: inset 0 -3px var(--habit-ink); color: var(--fg); }
+.grid > button.skip { color: var(--fg); background: repeating-linear-gradient(45deg, transparent 0 3px, color-mix(in srgb, var(--habit) 24%, transparent) 3px 6px); }
+@media (forced-colors: active) {
+  .grid > button.on { border: 2px solid ButtonText; font-weight: 700; }
+  .grid > button.auto { border: 2px dashed ButtonText; }
+  .grid > button.partial { border-bottom: 3px solid ButtonText; }
+  .grid > button.skip { text-decoration: line-through 2px; }
+}
 .streak { display: flex; align-items: center; gap: 0.5rem; font-size: 0.75rem; margin: 0.25rem 0; }
 .streak > span { flex: 0 0 3.5rem; text-align: center; font-size: 0.75rem; }
 .streak > div { flex: 1; display: flex; justify-content: center; }
-.streak b { min-width: 2rem; text-align: center; color: #fff; background: var(--habit); border-radius: 4px; }
+.streak b { min-width: 2rem; text-align: center; color: var(--surface); background: var(--habit-ink); border-radius: 4px; }
 
 /* Notes, after Keep. */
 .masonry { columns: 2 10rem; column-gap: 0.5rem; }
@@ -343,7 +372,6 @@ progress { width: 100%; height: 0.6rem; }
 .note.editor, .card-note { height: auto; }
 .card-note { padding: 0.75rem; white-space: normal; }
 .masonry { columns: 2 14rem; }
-.grid button { height: auto; }
 .habits { max-width: 36rem; }
 
 /* Calendar */
@@ -393,15 +421,18 @@ progress { width: 100%; height: 0.6rem; }
 .block.school.cancelled { background: var(--surface); color: var(--muted); text-decoration: line-through; }
 .block.school.maybe { background: var(--surface); border: 1px dashed var(--school); }
 .block.habit { border-left-color: var(--habit); background: color-mix(in srgb, var(--habit) 15%, var(--surface)); }
+.block.habit.done { text-decoration: none; }
 .block.dragged { z-index: 3; cursor: grabbing; box-shadow: 0 6px 18px rgb(0 0 0 / 0.3); }
 .block.done > span { text-decoration: line-through; color: var(--muted); }
 .block > span { flex: 1; min-width: 0; overflow: hidden; overflow-wrap: anywhere; }
 .block small { display: block; color: var(--muted); font-size: 0.7rem; }
+.block.habit small, .block.habit.done > span, .block.habit .mark.partial { color: var(--fg); }
 .block.short { align-items: center; padding-block: 0; }
 .block.short small { display: inline; margin-left: 0.4rem; }
 .block.short > span { white-space: nowrap; text-overflow: ellipsis; }
-.block input { width: 0.95rem; height: 0.95rem; margin: 0.05rem 0 0; }
-.block .mark { flex: none; height: 1.1rem; min-width: 1.5rem; padding: 0; }
+.block input[type='checkbox'] { width: 0.95rem; height: 0.95rem; margin: 0.05rem 0 0; }
+/* On a short block the resize strip runs behind the habit button. */
+.block.habit .mark { position: relative; z-index: 1; flex: none; height: min(100%, 1.75rem); min-width: 1.75rem; max-width: 45%; border-radius: 0; }
 .resize { position: absolute; inset: auto 0 0; height: 0.5rem; cursor: ns-resize; }
 /* A block lifted by a finger follows it at once, and so do its handles. */
 .block.chosen { z-index: 3; touch-action: none; outline: 2px solid var(--accent); outline-offset: -1px; }
@@ -418,7 +449,7 @@ progress { width: 100%; height: 0.6rem; }
 .loose.lifted { opacity: 0.45; }
 .carried { position: fixed; z-index: 30; max-width: 16rem; padding: 0.5rem 0.75rem; overflow: hidden; border: 1px solid var(--accent); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 18px rgb(0 0 0 / 0.3); font-size: 0.85rem; text-overflow: ellipsis; white-space: nowrap; transform: translate(-50%, -140%); pointer-events: none; }
 .habitchip { max-width: 100%; overflow-wrap: anywhere; color: var(--muted); }
-.habitchip.on { color: var(--habit); border-color: var(--habit); font-weight: 600; }
+.habitchip.on { color: var(--habit-ink); border-color: var(--habit); font-weight: 600; }
 
 /* Inside a note */
 .embed { position: relative; max-width: 100%; margin: 0.25rem 0; }
