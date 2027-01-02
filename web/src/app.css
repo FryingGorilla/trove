@@ -558,6 +558,7 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
   nav.menu a { padding-block: 0.65rem; }
   main[class] { padding: 1.6rem var(--gutter) 2rem; max-width: none; }
   main.page-todos { max-width: 66rem; }
+  main.page-files { max-width: 79rem; margin-inline: auto; }
   main.page-chat { max-width: 58rem; }
   .composer { width: min(58rem, 100% - 12rem); padding-inline: var(--gutter); }
   main:is(.page-inbox, .page-habits) { max-width: 116rem; }
@@ -602,10 +603,10 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
 
   .entries, .stories { display: grid; column-gap: 2rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 30rem), 1fr)); }
   .entries > li, .stories > li { min-width: 0; border-bottom: 1px solid var(--line); }
-  .entries > :only-child, .stories > :only-child { grid-column: 1 / -1; max-width: 48rem; border: 0; }
+  .entries > :only-child, .stories > :only-child { grid-column: 1 / -1; border: 0; }
+  .stories > :only-child { max-width: 48rem; }
   .stories .about { margin-top: 0.25rem; }
   .page-news .end { height: auto; }
-  .page-files details { max-width: 48rem; }
 }
 @media (min-width: 1000px) and (min-width: 52rem) and (pointer: fine) {
   :root { --control: 2.4rem; }

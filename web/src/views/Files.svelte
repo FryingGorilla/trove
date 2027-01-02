@@ -1,6 +1,6 @@
 <script>
   import { local } from '../lib/zone.js';
-  import { ChevronRight, Download, EllipsisVertical, File, FileAudio, FileImage, FileText, FileVideo, Folder, FolderInput, FolderPlus, HardDrive, Pencil, RefreshCw, Trash2, Upload, X } from '@lucide/svelte';
+  import { ChevronRight, Download, EllipsisVertical, File, FileAudio, FileImage, FileText, FileVideo, Folder, FolderInput, FolderOpen, FolderPlus, HardDrive, Pencil, RefreshCw, Trash2, Upload, X } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { size } from '../lib/ago.js';
@@ -16,6 +16,7 @@
   let menu = $state(null);
   let over = $state(false);
   let uploads = $state([]);
+  let picker;
   let problem = $state('');
 
   const q = (p) => encodeURIComponent(p);
@@ -135,7 +136,8 @@
 <svelte:window onhashchange={() => location.hash.startsWith('#files') && (path = fromHash())} />
 
 <div class="row top-row">
-  <label class="button primary"><Upload size={16} />Upload<input type="file" multiple onchange={picked} hidden /></label>
+  <button class="primary" onclick={() => picker.click()}><Upload size={16} />Upload</button>
+  <input type="file" multiple bind:this={picker} onchange={picked} hidden />
   <button onclick={makeFolder}><FolderPlus size={16} />New folder</button>
   <span class="spacer"></span>
   {#if total !== null}<span class="muted">{size(total)} in use</span>{/if}
@@ -190,13 +192,21 @@
         {/if}
       </li>
     {:else}
-      <li class="muted empty-note">{entries === null ? 'Loading…' : 'Nothing here. Drop files, or press Upload.'}</li>
+      <li class="muted empty-note">
+        {#if entries === null}
+          Loading…
+        {:else}
+          <FolderOpen size={32} strokeWidth={1.5} />
+          <strong>This folder is empty</strong>
+          <span>Drop files here or choose Upload.</span>
+        {/if}
+      </li>
     {/each}
   </ul>
 </section>
 
 <details class="card">
-  <summary class="icon"><RefreshCw size={16} />Sync with your devices</summary>
+  <summary class="icon"><RefreshCw size={16} />Sync with your devices<span class="spacer"></span><ChevronRight size={16} /></summary>
   <p>These files are served over WebDAV at:</p>
   <p><code class="address">{dav}</code></p>
   <p class="muted">Sign in with any user name and, as the password, a device token from <a href="#settings">Settings → Devices</a>.</p>
@@ -292,9 +302,30 @@
     gap: 0.75rem;
     padding: 0.35rem 0;
   }
-  .empty-note {
-    padding: 1.5rem 0;
+  .entries .empty-note {
+    display: grid;
+    justify-items: center;
+    gap: 0.3rem;
+    padding: clamp(2rem, 5vw, 4rem) 0;
+    border: 0;
     text-align: center;
+  }
+  .empty-note strong {
+    color: var(--fg);
+    margin-top: 0.5rem;
+    font-size: 1rem;
+  }
+  details.card {
+    padding-block: 0.5rem;
+  }
+  details[open] {
+    padding-bottom: 1.1rem;
+  }
+  details[open] summary :global(svg:last-child) {
+    transform: rotate(90deg);
+  }
+  details > :is(p, ul) {
+    max-width: 48rem;
   }
   .address {
     user-select: all;
