@@ -47,9 +47,124 @@ reads the repository with its own read-only deploy key:
     s7/ssh.sh 'sudo sh trove-app/setup.sh'    # once; installs the updater
 
 The updater replaces only the program, which runs as its own user, and runs
-nothing it downloads as root. Changes to the setup scripts therefore wait for you:
-`sudo sh /var/lib/trove-deploy/repo/setup.sh`. A build copied by hand with
-`deploy.sh` lasts until the next push.
+nothing it downloads as root. For manual setup, run `sudo sh trove-app/setup.sh`
+from a fresh, verified local bundle. Refresh an existing legacy watcher first
+so it honors the deployment lock. The updater's checkout may contain a
+refused build after rollback. A build copied by hand with `deploy.sh` lasts
+until the next push.
+
+**Existing automatic installations need a one-time updater refresh** for
+recovery after an interruption or a rollback with a running workspace.
+Wait for any active poll to finish and stop the watcher while it is idle.
+Run the following on the server as root. Confirm the watcher and its last
+poll have stopped before copying any files. A healthy Trove can keep running
+during the script refresh.
+
+Record the watcher's runlevels with `rc-update show`, then remove it from all
+recorded runlevels before publishing either script. The standard installation
+uses `default`. If a refresh was interrupted, confirm the watcher is still
+disabled and stopped, then resume with the same verified staged copies.
+
+    rc-update del trove-update default &&
+        rc-service trove-update stop &&
+        sync
+
+If a legacy rollback may have been interrupted, keep the watcher idle until
+you have backed up and examined the live and previous database sets. Stop
+Trove before copying live database files. Preserve `previous` and
+`previous.old` if present, with each database's own WAL and SHM. Compare
+copies before deciding which complete set to restore. Even a nonempty main
+database can be missing committed WAL entries or may have been partly copied.
+With no completion receipt, a shorter live main file or matching main files
+with different WALs require manual reconciliation. Check the saved sets on
+copies, then restore the complete verified database set that matches the
+installed program. Keep Trove stopped while replacing that set, including
+setting aside any live sidecars that do not belong to it. Archive the original
+live and previous sets privately and keep the ambiguous snapshot outside
+`previous` and `previous.old` before restarting. If the executable is missing
+with no active recovery, use a verified local bundle after recovering the
+corresponding database. While a
+journaled rollback is active, let the watcher finish before running setup.
+
+Get an independently verified current release bundle containing the new
+scripts. Check `VERSION` against the known-good build from CI and verify the
+bundle against its trusted checksums. Use a private local copy outside the
+watcher's checkout. This refresh installs only the scripts and works with the
+older installed program after a rejection. Automatic updates leave older
+`trove-app` copies alone.
+
+    deploy=/var/lib/trove-deploy
+    # Set bundle to the private copy and expected to its verified VERSION.
+    test -n "${bundle:-}" && test -n "${expected:-}" &&
+        test "$(cat "$bundle/VERSION")" = "$expected" &&
+        (cd "$bundle" && sha256sum -c SHA256SUMS) &&
+        grep -q '^check_legacy_restore()' "$bundle/update.sh" &&
+        stage=$(mktemp -d "$deploy/refresh.XXXXXX") &&
+        cp -p "$bundle/update.sh" "$bundle/trove.initd" "$stage/" &&
+        cp -p /usr/local/sbin/trove-update "$stage/update.installed" &&
+        cp -p /etc/init.d/trove "$stage/trove.initd.installed" &&
+        printf 'Refresh files saved in %s\n' "$stage"
+
+Continue only if this block succeeds. Review the saved scripts and merge any
+local changes into the staged copies. Keep the new database checks in
+`trove.initd` and the existing OpenRC configuration files. Check availability
+of `flock` (a command or BusyBox applet), `sync`, `mv -T` and `ln -T`, then
+publish both scripts. Keep the staging directory until the refresh is complete.
+
+    sh -n "$stage/update.sh" &&
+        sh -n "$stage/trove.initd" &&
+        install -m 755 "$stage/update.sh" /usr/local/sbin/trove-update.new &&
+        install -m 755 "$stage/trove.initd" /etc/init.d/trove.new &&
+        mv /etc/init.d/trove.new /etc/init.d/trove &&
+        mv /usr/local/sbin/trove-update.new /usr/local/sbin/trove-update &&
+        sync
+
+After both replacements and `sync` succeed, restore the recorded runlevels
+and start the watcher. For the standard installation, run
+
+    rc-update add trove-update default
+    rc-service trove-update start
+
+If rollback during boot left an older workspace service stopped, wait until
+Trove is healthy, then start the workspace service by hand.
+Refresh the workspace service from the verified release bundle as described
+under Scripts and files.
+
+    rc-service trove-workspace start
+
+Check `/var/log/trove-update.log` and free space if it stalls. Updates need
+room for a program backup and two copies of the database. Keep
+`/var/lib/trove-deploy/previous` intact. On first rotation, the watcher keeps
+the legacy snapshot under `legacy.*/previous` for review. Each rollback also
+keeps the rejected database, including writes made on that build, in
+`/var/lib/trove/rejected-<commit>`. Older watchers may have kept it under
+`/var/lib/trove-deploy`. These copies can accumulate. Archive them privately.
+If an older watcher left its restore stage under `/var/lib/trove-deploy`,
+keep the deploy and data directories on the same mount until recovery finishes.
+
+After an interrupted legacy update there may be no record of what to restore.
+If the installed program matches an unseen release, the watcher tries to
+start it and checks its health. If that fails, keep both backups and check
+the log before trying a newer release.
+
+If the log says Trove could not start and the watcher keeps an `accepted`,
+`restored`, or `abandoned` receipt, an administrator can repair the program
+offline. The watcher writes `abandoned` after cleaning up an interrupted save
+that did not promote the new program. Refresh the watcher first. Stop it
+while idle, stop Trove, and save an independent backup of the installed
+executable and the complete live and previous database sets. Verify a local
+repair bundle that is compatible with the **live** database. Reconcile any
+ambiguous legacy database sets before starting Trove. From that verified
+bundle, run as root
+
+    sh /path/to/verified-bundle/setup.sh repair
+
+Repair replaces only the program under the deployment lock. It starts Trove
+and clears the recovery receipt once health checks pass. If repair fails or
+is interrupted, keep the watcher stopped, check `/var/log/trove.log`, and
+retry with a compatible bundle. Start the watcher again after successful
+repair. If recovery is still moving or cleaning up files, let that finish
+before attempting manual replacement.
 
 The first run of `setup.sh` asks for the password of your account. Then sign
 Claude and Codex in to your subscriptions under Settings. Chat bridges, a
@@ -144,17 +259,32 @@ one to the other by a page it reads.
 
 With a workspace, a model can run scripts, and make and change files, without
 asking you each time: a chart from a table, a converted video, a PDF, a small
-program it has tried out. Set it up once on the server (a few hundred MB, some
-minutes), and again whenever you want its programs brought up to date:
+program it has tried out. If the server already updates itself, follow the
+[one-time updater instructions](#from-github) first. Wait for Trove to finish
+updating, then set `bundle` to the path of the verified current release bundle
+and run setup by hand on the server. It takes a few hundred MB and
+some minutes. To update the workspace programs later, run the same command
+again. It keeps your files.
 
-    sudo sh trove-app/workspace.sh
-    # or, where the server updates itself from GitHub
-    sudo sh /var/lib/trove-deploy/repo/workspace.sh
+    test -n "${bundle:-}" && sudo sh "$bundle/workspace.sh"
 
-If setup fails, chat still works without scripts. Check that Trove is running
-and look in `/var/log/trove-workspace.log`. Run the same command again to
-repair the workspace. It keeps the disk with your files. The service reports
-success once the worker has connected to Trove.
+If setup cannot confirm readiness, you can still chat without
+scripts while it starts in the background. Check its progress with
+
+    sudo rc-service trove-workspace ready
+
+Let any rollback, disk check or temporary file cleanup finish. If the worker
+is waiting for Trove, check that Trove is running. The worker reconnects on
+its own. If it has stopped, check `/var/log/trove-workspace.log` and run
+setup again.
+
+After rollback, an older worker may report only its first connection. Some
+never report one, so `ready` and setup can exit with an unconfirmed status
+even while scripts work. Open Home and return to Chat to check the current
+connection. If setup asks for a newer Trove, you can repair an existing
+service and disk using the verified bundle.
+
+    test -n "${bundle:-}" && sudo sh "$bundle/workspace.sh" repair
 
 With the workspace running, any file can be attached to a message. What the model
 did is listed above its reply and opens to the command and what came of it. The

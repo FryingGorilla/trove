@@ -3,6 +3,7 @@
 # model runs scripts and makes files without asking you each time.
 #
 #   sudo sh trove-app/workspace.sh           # makes it, or brings it up to date
+#   sudo sh trove-app/workspace.sh repair    # also allows an older worker after rollback
 #   sudo sh trove-app/workspace.sh remove    # takes it away, with what is in it
 #
 # What runs in there
@@ -27,9 +28,56 @@ say() { echo "workspace: $*"; }
 fail() { say "$*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || fail "run it with sudo"
+# Closing the last descriptor releases the lock, even on a crash. Keep the
+# file in place, and never pass the descriptor to the supervisor.
+if ! command -v flock >/dev/null; then
+	busybox --list | grep -qx flock || fail "need flock or the BusyBox flock applet"
+	flock() { busybox flock "$@"; }
+fi
+umask 077
+lock=/run/trove-workspace.setup.lock
+exec 9>>"$lock"
+flock -n 9 || fail "another setup or removal may already be running"
+workspace_service() { rc-service trove-workspace "$@" 9>&-; }
+was_running=no
+resume=no
+new_launcher=
+new_init=
+finish() {
+	rm -f "$lock.stopping"
+	[ -z "$new_launcher" ] || rm -f "$new_launcher"
+	[ -z "$new_init" ] || rm -f "$new_init"
+	# A failed or interrupted stop can still have stopped the worker.
+	if [ "$resume" = stopping ] && ! workspace_service status >/dev/null 2>&1; then
+		resume=yes
+	fi
+	# A download can fail or be interrupted without changing the packages.
+	if [ "$resume" = check ] && [ -n "$before" ] &&
+		after=$(packages) && [ "$after" = "$before" ] && strip_privileges; then
+		resume=yes
+	fi
+	if [ "$resume" = yes ]; then
+		say "Starting the workspace again."
+		workspace_service start || say "could not restart the previous workspace" >&2
+	fi
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+
 stop() {
+	# Tell a new launch to stand down before looking for a check in progress.
+	echo "$$" >"$lock.stopping"
+	if read -r worker launcher born phase _ 2>/dev/null </run/trove-workspace.worker &&
+		[ "$phase" = checking ] && read -r _ stat 2>/dev/null <"/proc/$worker/stat"; then
+		# shellcheck disable=SC2086 # fields 3 onwards, past the name
+		set -- ${stat##*) }
+		if [ "${2:-}" = "$launcher" ] && [ "${20:-}" = "$born" ]; then
+			fail "the disk is still being prepared. Check progress with sudo rc-service trove-workspace ready"
+		fi
+	fi
 	[ -x /etc/init.d/trove-workspace ] || return 0
-	rc-service trove-workspace stop >/dev/null || fail "could not stop the old workspace"
+	if [ "$was_running" = yes ]; then resume=stopping; fi
+	workspace_service stop >/dev/null || fail "could not stop the old workspace"
 }
 
 if [ "${1:-}" = remove ]; then
@@ -43,8 +91,57 @@ if [ "${1:-}" = remove ]; then
 fi
 
 [ -d "$data" ] || fail "set Trove up first: sudo sh trove-app/setup.sh"
-"$trove" --help 2>&1 | grep -q "trove workspace" ||
-	fail "this needs a newer Trove: wait until it has updated itself, and run this again"
+bundle=$(dirname "$0")
+if [ "$bundle" -ef /var/lib/trove-deploy/repo.rejected ] ||
+	{ [ "$bundle" -ef /var/lib/trove-deploy/repo ] && ! cmp -s "$bundle/trove" "$trove"; }; then
+	fail "the checkout differs from the installed Trove. Use a verified local release bundle"
+fi
+# An update may have rolled the program back but left this newer installer.
+legacy=no
+repair=no
+if [ "${1:-}" = repair ]; then
+	[ -f "$dir/disk.img" ] && [ -x /etc/init.d/trove-workspace ] ||
+		fail "repair needs an existing workspace disk and service"
+	repair=yes
+fi
+require_trove() {
+	help=$("$trove" --help 2>&1 || true)
+	case $help in
+		*"trove workspace "*"reports readiness"*) legacy=no; return 0 ;;
+		*"trove workspace --hub SOCKET [--data DIR]"*)
+			if [ "$repair" = yes ]; then legacy=yes; return 0; fi
+			fail "this needs a newer Trove. To repair an existing workspace after rollback, run workspace.sh repair"
+			;;
+	esac
+	fail "this version of Trove has no compatible workspace command"
+}
+require_trove
+[ "$legacy" = no ] || say "Older worker. Check Chat to confirm its connection after repair."
+
+# Check the host before stopping a working installation. A restored disk
+# needs the checker too. Only making a new one calls for the formatter.
+(
+	probe=$(mktemp -d "$lock.XXXXXX")
+	trap 'rm -f "$probe/a" "$probe/b"; rmdir "$probe"' EXIT
+	: >"$probe/a"
+	mv -T "$probe/a" "$probe/b" || fail "need mv with -T"
+	if [ ! -f "$dir/disk.img" ]; then
+		ln -T "$probe/b" "$probe/a" || fail "need ln with -T to create a disk"
+	fi
+)
+if [ -e "$dir/disk.img" ] || [ -L "$dir/disk.img" ]; then
+	[ -f "$dir/disk.img" ] || fail "$dir/disk.img is not a regular file"
+fi
+disk_tools() {
+	command -v e2fsck >/dev/null || return 1
+	[ -f "$dir/disk.img" ] || command -v mkfs.ext4 >/dev/null
+}
+disk_tools || apk add -q e2fsprogs
+disk_tools || fail "the workspace needs e2fsprogs"
+# The host sets the parent-death signal before setup. The copy inside sets it
+# again after changing user, which clears it.
+setpriv --help 2>&1 | grep -q pdeathsig || apk add -q setpriv
+setpriv --help 2>&1 | grep -q pdeathsig || fail "setpriv needs --pdeathsig"
 
 if ! id "$user" >/dev/null 2>&1; then
 	addgroup -S "$user" 2>/dev/null || true
@@ -53,19 +150,38 @@ fi
 uid=$(id -u "$user")
 gid=$(id -g "$user")
 
+in_there() { apk --root "$root" --no-cache --no-progress "$@"; }
+packages() { sha256sum "$root/lib/apk/db/installed" "$root/etc/apk/world"; }
+# Nothing in there may start as another user.
+strip_privileges() { find "$root" -xdev -type f -perm /6000 -exec chmod ug-s {} +; }
+repositories=$(printf '%s\n' "$alpine/main" "$alpine/community")
+before=
+if [ -x /etc/init.d/trove-workspace ] && workspace_service status >/dev/null 2>&1; then
+	was_running=yes
+	# Fetch the indexes and check the upgrade before interrupting service.
+	# A change of mirror may itself be the repair.
+	if [ "$(cat "$root/etc/apk/repositories")" = "$repositories" ]; then
+		in_there --simulate upgrade -q || fail "could not check for updates. Left the workspace running"
+	fi
+	before=$(packages 2>/dev/null) || before=
+fi
+require_trove
 stop
+resume=$was_running
 umask 022
 install -d -m 0711 "$dir"
 install -d -m 0755 "$root" "$root/etc/apk/keys"
 cp /etc/apk/keys/alpine-devel@* "$root/etc/apk/keys/"
-printf '%s\n' "$alpine/main" "$alpine/community" >"$root/etc/apk/repositories"
+printf '%s\n' "$repositories" >"$root/etc/apk/repositories"
 
-in_there() { apk --root "$root" --no-cache --no-progress "$@"; }
 say "getting the programs (a few hundred MB, some minutes)"
-in_there --initdb add -q alpine-baselayout busybox musl-utils setpriv bash coreutils findutils \
+resume=check
+if ! in_there --initdb add -q alpine-baselayout busybox musl-utils setpriv bash coreutils findutils \
 	grep sed gawk diffutils patch file less tar gzip bzip2 xz zstd zip unzip curl wget \
-	ca-certificates tzdata python3 py3-pip font-dejavu font-liberation
-in_there upgrade -q
+	ca-certificates tzdata python3 py3-pip font-dejavu font-liberation ||
+	! in_there upgrade -q; then
+	fail "could not update the workspace programs"
+fi
 
 # Package, and how the model knows it. One that is not to be had is left out.
 programs="git:git jq:jq sqlite:sqlite3 ripgrep:rg nodejs:node npm:npm gcc:gcc g++:g++ musl-dev:
@@ -91,6 +207,7 @@ there() {
 	done
 	echo "$list"
 }
+resume=no
 echo "Alpine Linux on $(apk --print-arch) with bash, curl, python3 and pip ($(there "$libraries")), $(there "$programs")" \
 	>"$root/etc/trove-workspace"
 
@@ -101,39 +218,65 @@ echo "work:x:$gid:" >>"$root/etc/group"
 printf '127.0.0.1 localhost workspace\n::1 localhost\n' >"$root/etc/hosts"
 : >"$root/etc/resolv.conf"
 cp -L /etc/localtime "$root/etc/localtime" 2>/dev/null || true
-# Nothing in there may start as another user.
-find "$root" -xdev -type f -perm /6000 -exec chmod ug-s {} +
+strip_privileges
+resume=$was_running
 
-# The host sets the parent-death signal before setup. The copy inside sets it
-# again after changing user, which clears it.
-setpriv --help 2>&1 | grep -q pdeathsig || apk add -q setpriv
-if [ ! -f "$dir/disk.img" ]; then
-	command -v mkfs.ext4 >/dev/null || apk add -q e2fsprogs
-	truncate -s "${gb}G" "$dir/disk.new"
+make_disk() (
+	image=$(mktemp "$dir/disk.XXXXXX")
+	trap 'rm -f "$image"' EXIT
+	truncate -s "${gb}G" "$image"
 	# Only what kernels of any age can read.
 	mkfs.ext4 -q -F -m 0 -O none,has_journal,ext_attr,dir_index,filetype,extent,sparse_super,large_file,huge_file,dir_nlink,extra_isize \
-		"$dir/disk.new"
-	mv "$dir/disk.new" "$dir/disk.img"
-fi
+		"$image"
+	# A disk that appeared while we were formatting must never be replaced.
+	ln -T "$image" "$dir/disk.img" || fail "could not put the new disk in place"
+)
+[ -f "$dir/disk.img" ] || make_disk
 chmod 600 "$dir/disk.img"
 # Where Trove listens for it.
 install -d -m 0711 -o "$owner" -g "$owner" "$data/workspace"
 
+# Write and check both scripts before replacing either installed copy.
 install -d /usr/local/sbin
-cat >/usr/local/sbin/trove-workspace <<EOF
+new_launcher=$(mktemp /usr/local/sbin/.trove-workspace.XXXXXX)
+new_init=$(mktemp /etc/init.d/.trove-workspace.XXXXXX)
+cat >"$new_launcher" <<EOF
 #!/bin/sh
 # Installed by workspace.sh. Root only for as long as it takes to close the place
 # off; what then starts in it is an ordinary user for good.
 set -eu
 root=$root
+record=/run/trove-workspace.worker
+# Until we replace /proc these are host process numbers. Field 22 is the
+# start time in ticks. The name in field 2 can have spaces.
+identify() {
+	read -r worker stat </proc/self/stat
+	# shellcheck disable=SC2086
+	set -- \${stat##*) }
+	parent=\$2
+	born=\${20}
+}
 if [ "\${1:-}" != closed ]; then
 	# Two at once would spoil the disk: an earlier one goes first.
 	pkill -KILL -u $uid || true
-	for _ in 1 2 3 4 5 6 7 8 9 10; do
-		busybox losetup -a | grep -qF $dir/disk.img || break
+	identify
+	# On reboot the updater may still be putting the database back. Its
+	# two sibling files identify this temporary gap in the executable.
+	if [ ! -e "$trove" ] && [ -f "$trove.rejected" ] && [ -f "$trove.restore" ]; then
+		echo "\$worker \$parent \$born restoring" >"\$record"
+		while [ ! -e "$trove" ] && [ -f "$trove.rejected" ] && [ -f "$trove.restore" ]; do
+			sleep 2
+		done
+	fi
+	echo "\$worker \$parent \$born releasing" >"\$record"
+	tries=60
+	while :; do
+		loops=\$(busybox losetup -a)
+		case \$loops in *"$dir/disk.img"*) ;; *) break ;; esac
+		[ "\$tries" -gt 0 ] || { echo "the disk is still in use"; exit 1; }
 		sleep 1
+		tries=\$((tries - 1))
 	done
-	! busybox losetup -a | grep -qF $dir/disk.img || { echo "the disk is still in use"; exit 1; }
 	# util-linux --kill-child needs pidfd_open. Keep an open file on the
 	# original parent instead: even if its number is reused, this file dies
 	# with it. Check after each setpriv in case it died before the signal
@@ -143,11 +286,18 @@ if [ "\${1:-}" != closed ]; then
 		setpriv --pdeathsig KILL "\$0" closed
 fi
 [ "\$\$" = 1 ] || { echo "no private PID namespace"; exit 1; }
-read -r _ _ state _ <&3 || exit 1
+read -r launcher _ state _ <&3 || exit 1
 case \$state in Z|X|x) exit 1 ;; esac
 exec 3<&-
 hostname workspace
 busybox ip link set lo up
+# Record both ends of this fork before dropping privileges.
+identify
+echo "\$worker \$launcher \$born checking" >"\$record"
+# A marker left by a dead installer no longer names an open lock.
+if read -r owner 2>/dev/null <"$lock.stopping" && [ "/proc/\$owner/fd/9" -ef "$lock" ]; then
+	exit 1
+fi
 e2fsck -p $dir/disk.img || [ "\$?" = 1 ]
 # BusyBox uses the original mount and loop interfaces even on new Alpine.
 mount() { busybox mount "\$@"; }
@@ -156,6 +306,10 @@ mount -t ext4 -o loop,discard,noatime,nosuid,nodev $dir/disk.img "\$root/work"
 rm -rf "\$root/work/tmp"
 install -d -m 0700 -o $uid -g $gid "\$root/work" "\$root/work/tmp" "\$root/work/home" "\$root/work/chats"
 mount --bind "\$root/work/tmp" "\$root/tmp"
+# Older workers report their first connection on stderr. Mark its owner on
+# every launch. The kernel keeps at most 15 bytes of the program name.
+echo "workspace worker \$worker" >&2
+echo "\$worker \$launcher \$born starting $(basename "$trove" | cut -b 1-15)" >"\$record"
 mount --bind $data/workspace "\$root/run/trove"
 mount --bind $(dirname "$trove") "\$root/opt/trove"
 mount -t proc -o nosuid,nodev,noexec proc "\$root/proc"
@@ -192,42 +346,153 @@ exec 4<&-
 exec /opt/trove/$(basename "$trove") workspace --hub /run/trove/hub.sock --data /work </dev/null
 WORKER
 EOF
-chmod 755 /usr/local/sbin/trove-workspace
 
-cat >/etc/init.d/trove-workspace <<'EOF'
+cat >"$new_init" <<'EOF'
 #!/sbin/openrc-run
 description="Where models in Trove's chat run scripts"
 supervisor=supervise-daemon
 command=/usr/local/sbin/trove-workspace
 log=/var/log/trove-workspace.log
+record=/run/trove-workspace.worker
+extra_commands="ready"
 
 depend() {
 	after localmount trove
 }
 
-# The supervisor starts even if the command fails. Wait for the worker's
-# first call to Trove before telling OpenRC that the service is up.
+# The supervisor lives through crashes. Look at its current worker, including
+# the parent, so a respawn delay or a reused process number cannot pass.
+worker_state() {
+	read -r worker launcher born phase program 2>/dev/null <"$record" || return 1
+	read -r _ stat 2>/dev/null <"/proc/$worker/stat" || return 1
+	fields=${stat##*) }
+	name=${stat%" $fields"}
+	# shellcheck disable=SC2086 # state, parent, ... and start time at 20
+	set -- $fields
+	[ "${2:-}" = "$launcher" ] && [ "${20:-}" = "$born" ] || return 1
+	case $1 in Z|X|x|T|t) return 1 ;; esac
+	case $phase:$name in
+		restoring:*|releasing:*|checking:*) echo "$phase" ;;
+		'starting:(trove-ready)') echo ready ;;
+		'starting:(trove-waiting)') echo waiting ;;
+		"starting:($program)")
+			# A rollback can also happen after setup, even by exec in the
+			# same process. Only accept this worker's own announcement.
+			if awk -v pid="$worker" '
+				/^workspace worker / { ours = ($3 == pid); connected = 0 }
+				/^workspace restarting$/ { connected = 0 }
+				/^workspace ready$/ { connected = ours }
+				END { exit !connected }
+			' "$log" 2>/dev/null; then
+				echo connected
+			else
+				echo unconfirmed
+			fi
+			;;
+		starting:*) echo starting ;;
+	esac
+}
+
+ready() {
+	case $(worker_state) in
+		ready) einfo "The workspace is ready"; return 0 ;;
+		connected) einfo "The older worker connected to Trove. Check Chat for its current status."; return 0 ;;
+		restoring) ewarn "Waiting for Trove to finish rollback. See /var/log/trove-update.log." ;;
+		releasing) ewarn "Waiting for the previous workspace disk to detach." ;;
+		checking) ewarn "Checking the disk and clearing temporary files. Let it finish." ;;
+		waiting) ewarn "Waiting for Trove. The worker will keep trying." ;;
+		unconfirmed) ewarn "Worker running. Some older versions never report a connection. Open Home and return to Chat to check." ;;
+		starting) ewarn "The workspace is starting." ;;
+		*) ewarn "No running workspace worker. See $log" ;;
+	esac
+	return 1
+}
+
+# Leave a long disk check or a worker retrying its connection under OpenRC's
+# care. Neither is ready yet. A failed launch still has a bounded retry time.
+wait_for_worker() {
+	local setup=30 total=60 disk=300 hub=30 current previous=""
+	while [ "$setup" -gt 0 ] && [ "$total" -gt 0 ]; do
+		sleep 1
+		current=$(worker_state) || current=
+		case $current in
+			ready|connected)
+				case $previous in ready|connected) return 0 ;; esac
+				;;
+			restoring)
+				# Let boot continue so the updater can do the restoration.
+				ewarn "The workspace is waiting for Trove to finish rollback."
+				return 0
+				;;
+			releasing|checking)
+				# Give this launch its own time after the disk is ready.
+				# Keep a limit across failed launches too.
+				setup=30
+				disk=$((disk - 1))
+				if [ "$disk" -eq 0 ]; then
+					ewarn "Still preparing the workspace disk. See $log"
+					return 0
+				fi
+				;;
+			waiting|unconfirmed)
+				hub=$((hub - 1))
+				if [ "$hub" -eq 0 ]; then
+					ewarn "The worker is running. Still waiting for confirmation. See $log"
+					return 0
+				fi
+				;;
+			*)
+				setup=$((setup - 1))
+				total=$((total - 1))
+				;;
+		esac
+		previous=$current
+	done
+	return 1
+}
+
 start() {
-	ebegin "Starting $RC_SVCNAME"
+	ebegin "Starting the $RC_SVCNAME supervisor"
+	checkpath -f -m 0600 -o root:root "$log" "$record" || return 1
+	: >"$record" || return 1
 	: >"$log" || return 1
 	if supervise-daemon "$RC_SVCNAME" --start --retry SIGKILL/5 --respawn-delay 5 \
 		--respawn-max "${respawn_max:-5}" --respawn-period "${respawn_period:-1800}" \
 		--stdout "$log" --stderr "$log" "$command"; then
-		for _ in $(seq 1 30); do
-			sleep 1
-			if grep -qx 'workspace ready' "$log"; then
-				eend 0
-				return 0
-			fi
-		done
-		supervise-daemon "$RC_SVCNAME" --stop
+		if wait_for_worker; then
+			eend 0
+			return 0
+		fi
+		supervise-daemon "$RC_SVCNAME" --stop || ewarn "Could not stop the workspace supervisor"
 	fi
 	tail -10 "$log" >&2
-	eend 1 "The workspace could not connect to Trove. See $log"
+	eend 1 "The workspace worker did not start. See $log"
+}
+
+stop_post() {
+	rm -f "$record"
 }
 EOF
-chmod 755 /etc/init.d/trove-workspace
+sh -n "$new_launcher"
+sh -n "$new_init"
+chmod 755 "$new_launcher" "$new_init"
+# Getting the programs takes minutes. Check for a rollback before activation.
+require_trove
+mv -T "$new_launcher" /usr/local/sbin/trove-workspace
+mv -T "$new_init" /etc/init.d/trove-workspace
 rc-update add trove-workspace default >/dev/null
-rc-service trove-workspace start || fail "it did not start: see above"
+rm -f "$lock.stopping"
+resume=no
+workspace_service start || fail "it did not start: see above"
+workspace_service ready || {
+	if [ "$legacy" = yes ]; then
+		fail "connection unconfirmed. Some older workers never report it. Open Home and return to Chat to check"
+	fi
+	fail "not ready yet. Check again with sudo rc-service trove-workspace ready or see /var/log/trove-workspace.log"
+}
+if [ "$legacy" = yes ]; then
+	say "The older worker connected. Open Home and return to Chat to check its current status."
+	exit 0
+fi
 say "ready: $(du -sh "$root" 2>/dev/null | cut -f1) of programs, and $gb GB for files"
 say "open a new chat in Trove and ask for something that needs a script or a file"

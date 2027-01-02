@@ -497,21 +497,27 @@ mod tests {
         assert_eq!((&*found[0].path, found[0].size), ("greeting", 6));
     }
 
-    /// How many processes have this in their command line.
-    fn alive(what: &str) -> usize {
-        let all = std::fs::read_dir("/proc").unwrap().flatten();
-        all.filter(|e| {
-            let line = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
-            String::from_utf8_lossy(&line)
-                .replace('\0', " ")
-                .contains(what)
-        })
-        .count()
+    /// All commands in this test stay in their chat directory. Another test
+    /// runner can issue identical commands in its own temporary directory.
+    fn alive(dir: &tempfile::TempDir) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        let here = dir.path().join("chats").join(CHAT).metadata().unwrap();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .join("cwd")
+                    .metadata()
+                    .is_ok_and(|cwd| cwd.dev() == here.dev() && cwd.ino() == here.ino())
+            })
+            .count()
     }
 
     #[tokio::test]
     async fn commands_run_and_leave_nothing_behind() {
-        let (_dir, workspace) = open();
+        let (dir, workspace) = open();
         let ran = quick(
             &workspace,
             "echo hi; echo oops >&2; echo kept > a.txt; exit 3",
@@ -528,14 +534,14 @@ mod tests {
         let left = "setsid sleep 987.25 & sleep 987.5 & echo started";
         let ran = quick(&workspace, left).await;
         assert_eq!((ran.output.as_str(), ran.code), ("started", Some(0)));
-        assert_eq!(alive("sleep 987."), 0);
+        assert_eq!(alive(&dir), 0);
 
         // Its time.
         let slow = workspace.command(CHAT, "echo one; sleep 986.5; echo two", 1, false, |_| {});
         let ran = slow.await.unwrap();
         assert_eq!((ran.output.as_str(), ran.code), ("one", None));
         assert!(ran.stopped.contains("time"), "{}", ran.stopped);
-        assert_eq!(alive("sleep 986."), 0);
+        assert_eq!(alive(&dir), 0);
 
         // Two at once do not end each other.
         let (first, second) = tokio::join!(
@@ -548,7 +554,7 @@ mod tests {
         let hung = workspace.command(CHAT, "sleep 985.5", 60, false, |_| {});
         assert!(timeout(Duration::from_millis(700), hung).await.is_err());
         sleep(Duration::from_millis(500)).await;
-        assert_eq!(alive("sleep 985."), 0);
+        assert_eq!(alive(&dir), 0);
     }
 
     #[tokio::test]

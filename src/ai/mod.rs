@@ -632,8 +632,9 @@ async fn models(ai: Arc<Ai>) -> Json<Value> {
     let workspace = ai.workspace.there().is_some();
     if !workspace && Path::new("/etc/init.d/trove-workspace").exists() {
         notes.push(
-            "The workspace is offline. You can still chat. To run scripts and make files again, \
-             rerun workspace.sh on the server."
+            "The workspace is offline. You can still chat. It may be checking its disk or \
+             reconnecting. Open Home and return to Chat to check again. If it stays offline, \
+             see /var/log/trove-workspace.log on the server."
                 .into(),
         );
     }

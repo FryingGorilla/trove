@@ -158,7 +158,7 @@ const USAGE: &str = "usage:
   trove passwd [--data DIR] [--name NAME]     reads the password from stdin
   trove has-account [--data DIR]
   trove agent --upstream URL [--addr IP:PORT] [--token-file FILE]
-  trove workspace --hub SOCKET [--data DIR]   inside deploy/workspace.sh only";
+  trove workspace --hub SOCKET [--data DIR]   inside deploy/workspace.sh only (reports readiness)";
 
 struct Args {
     command: String,

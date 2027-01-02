@@ -4,7 +4,7 @@
 //! this keeps nothing in.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{Error, Result as Io};
+use std::io::{Error, Result as Io, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,23 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+fn loaded_program(path: PathBuf) -> Option<(PathBuf, (u64, u64))> {
+    // An update or rollback may have replaced the path since exec.
+    let loaded = identity(Path::new("/proc/self/exe")).or_else(|| identity(&path))?;
+    Some((path, loaded))
+}
+
+#[test]
+fn rollback_before_the_worker_checks_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("trove");
+    std::fs::write(&program, "replacement").unwrap();
+    let (path, loaded) = loaded_program(program.clone()).unwrap();
+    assert_eq!(path, program);
+    assert_eq!(Some(loaded), identity(&std::env::current_exe().unwrap()));
+    assert_ne!(Some(loaded), identity(&path));
+}
+
 /// Two fifths of all there is: the rest is for Trove and the server.
 fn most_memory() -> u64 {
     let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -56,6 +73,36 @@ fn most_memory() -> u64 {
         .find_map(|l| l.strip_prefix("MemTotal:"))
         .and_then(|l| l.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
     total.map_or(1 << 30, |kb| kb * 1024 / 5 * 2)
+}
+
+/// OpenRC can see the name of the live worker in /proc, even on old kernels.
+/// A line in the log would survive both a lost connection and a dead worker.
+#[derive(Default)]
+struct Connection {
+    last: Option<Result<(), String>>,
+}
+
+impl Connection {
+    fn report(&mut self, now: Result<(), String>) -> Result<(), String> {
+        if std::process::id() != 1 || self.last.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let name = match &now {
+            Ok(()) => c"trove-ready",
+            Err(_) => c"trove-waiting",
+        };
+        // SAFETY: the kernel copies the name of this thread from a C string.
+        if unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) } != 0 {
+            return Err(Error::last_os_error().to_string());
+        }
+        // A full log must not interrupt reconnects.
+        let _ = match &now {
+            Ok(()) => writeln!(std::io::stderr(), "workspace ready"),
+            Err(why) => writeln!(std::io::stderr(), "workspace waiting for Trove: {why}"),
+        };
+        self.last = Some(now);
+        Ok(())
+    }
 }
 
 pub async fn serve(hub: PathBuf, work: PathBuf) -> Result<(), String> {
@@ -94,10 +141,12 @@ pub async fn serve(hub: PathBuf, work: PathBuf) -> Result<(), String> {
         memory: most_memory(),
         running: Mutex::default(),
         busy: Arc::new(()),
-        program: program.and_then(|p| identity(&p).map(|i| (p, i))),
+        program: program.and_then(loaded_program),
     });
+    inside.renew();
+    let mut connection = Connection::default();
     loop {
-        match inside.next().await {
+        match inside.next(&mut connection).await {
             Ok((line, order)) => {
                 let (here, busy) = (inside.clone(), inside.busy.clone());
                 tokio::spawn(async move {
@@ -106,7 +155,10 @@ pub async fn serve(hub: PathBuf, work: PathBuf) -> Result<(), String> {
                 });
             }
             // Trove is not there, or has just started anew.
-            Err(_) => sleep(Duration::from_secs(1)).await,
+            Err(why) => {
+                connection.report(Err(why))?;
+                sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 }
@@ -204,23 +256,19 @@ impl Inside {
     }
 
     /// Waits on the line for a job.
-    async fn next(&self) -> Result<(Line, Order), String> {
+    async fn next(&self, connection: &mut Connection) -> Result<(Line, Order), String> {
         let stream = UnixStream::connect(&self.hub).await;
         let mut line = BufReader::new(stream.map_err(|e| e.to_string())?);
         let has = self.has.clone();
         say(&mut line, &Hello::Ready { has }).await?;
-        if std::process::id() == 1 {
-            // OpenRC waits for this on the first connection only.
-            static READY: std::sync::Once = std::sync::Once::new();
-            READY.call_once(|| eprintln!("workspace ready"));
-        }
+        connection.report(Ok(()))?;
         let mut look = interval(Duration::from_secs(5));
         let order = {
             let order = hear::<Order>(&mut line);
             tokio::pin!(order);
             loop {
                 tokio::select! {
-                    order = &mut order => break order?,
+                    order = &mut order => break order.map_err(|_| "Trove hung up")?,
                     _ = look.tick() => self.renew(),
                 }
             }
@@ -237,11 +285,15 @@ impl Inside {
         if identity(program).is_none_or(|is| is == *was) || Arc::strong_count(&self.busy) > 1 {
             return;
         }
+        if std::process::id() == 1 {
+            // A rollback may start a version which reports only in the log.
+            let _ = writeln!(std::io::stderr(), "workspace restarting");
+        }
         let why = std::process::Command::new(program)
             .args(std::env::args_os().skip(1))
             .env(CLOSED, "1")
             .exec();
-        eprintln!("cannot start the new version: {why}");
+        let _ = writeln!(std::io::stderr(), "cannot start the new version: {why}");
     }
 
     async fn carry_out(&self, mut line: Line, order: Order) {
