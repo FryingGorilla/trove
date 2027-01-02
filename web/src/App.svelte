@@ -5,6 +5,7 @@
   import { cache, loadAttention, prefetch } from './lib/cache.svelte.js';
   import { inUse as chatting } from './lib/chat.svelte.js';
   import { iso } from './lib/dates.js';
+  import { inUse as terminalInUse } from './lib/terminal.svelte.js';
   import { keepVisible } from './lib/visible.js';
   import { hidden, keep, wall } from './lib/zone.js';
   import TimeZone from './views/TimeZone.svelte';
@@ -106,9 +107,10 @@
   const inUse = () =>
     ['terminal', 'chat'].includes(tab) ||
     chatting() ||
+    terminalInUse() ||
     document.querySelector('.modal, .shade') ||
     [...document.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea, [contenteditable=true]')].some((e) => (e.value ?? e.textContent).trim());
-  let newer = false;
+  let newer = $state(false);
   let touched = Date.now();
   async function renew(quiet) {
     if (!newer) {
@@ -116,6 +118,9 @@
       newer = !!mine && page.includes('/assets/') && !page.includes(mine);
     }
     if (newer && touched < quiet && !inUse()) location.reload();
+  }
+  function updateNow() {
+    if (confirm('Update and reload Trove? Open terminal sessions and their running programs will stop. Unsaved changes on this page may be lost.')) location.reload();
   }
   $effect(() => {
     const timer = setInterval(() => document.visibilityState === 'visible' && renew(Date.now() - 60_000), 60_000);
@@ -140,10 +145,20 @@
 />
 <svelte:document onvisibilitychange={wake} />
 
+{#snippet update()}
+  {#if newer && terminalInUse()}
+    <div class={['update', { terminal: tab === 'terminal' }]}>
+      <span role="status">Update available. Terminals are in use.</span>
+      <button class="small" onclick={updateNow}>Update now…</button>
+    </div>
+  {/if}
+{/snippet}
+
 {#if session.signedIn === false}
   <Login />
 {:else if session.signedIn}
   <main class="page-{tab}" use:keepVisible>
+    {#if tab !== 'terminal'}{@render update()}{/if}
     {#if status.error}
       <p class="error" role="alert">{status.error}</p>
     {/if}
@@ -151,7 +166,7 @@
     {#if !['home', 'chat', 'terminal'].includes(tab)}<h1>{tabs[tab].label}</h1>{/if}
     <!-- What the dot is about, where the page does not say it itself. -->
     {#if tab === 'inbox' && waiting[tab]}<p class="why-dot">{waiting[tab].join(' · ')}</p>{/if}
-    <View {today} {refresh} />
+    <View {today} {refresh} {update} />
   </main>
 
   <nav class={['menu', { more }]}>
@@ -178,3 +193,23 @@
 {:else if status.error}
   <main><p class="error" role="alert">{status.error}</p></main>
 {/if}
+
+<style>
+  .update {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    padding: 0.6rem 0.75rem;
+    margin-bottom: 0.75rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--surface);
+    font-size: 0.9rem;
+  }
+  .update.terminal {
+    flex: none;
+    margin: 0;
+    border-radius: 0;
+  }
+</style>

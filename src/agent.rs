@@ -264,7 +264,47 @@ struct Switch {
     mode: String,
 }
 
-/// Restarts the PC into another mode, unless somebody is using its desktop.
+#[derive(Deserialize)]
+struct LoginSession {
+    class: String,
+}
+
+/// logind includes desktop, console and PAM SSH logins for every account.
+fn login_present(output: &[u8]) -> Result<bool, ()> {
+    let sessions: Vec<LoginSession> = serde_json::from_slice(output).map_err(|_| ())?;
+    let mut present = false;
+    for session in sessions {
+        match session.class.as_str() {
+            // The login screen and per-user service managers can run before login.
+            "greeter" | "manager" | "manager-early" => {}
+            // A closing login can still have running programs.
+            "user" | "user-early" | "user-light" | "user-early-light" | "lock-screen"
+            | "background" | "background-light" => present = true,
+            _ => return Err(()),
+        }
+    }
+    Ok(present)
+}
+
+async fn login_status() -> Result<bool, ()> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new("loginctl")
+            .args(["--no-pager", "--json=short", "list-sessions"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    login_present(&output.stdout)
+}
+
+/// Restarts the PC into another mode only when it is safe to do so.
 async fn switch(State(agent): State<Agent>, Json(to): Json<Switch>) -> Response {
     let now = this_boot();
     if !now.modes.contains(&to.mode) {
@@ -273,8 +313,20 @@ async fn switch(State(agent): State<Agent>, Json(to): Json<Switch>) -> Response 
     if now.current == to.mode {
         return StatusCode::NO_CONTENT.into_response();
     }
-    if desktop(&agent.runtime).is_some() {
-        return (StatusCode::CONFLICT, "someone is logged in on the PC").into_response();
+    let presence = login_status().await;
+    if presence == Ok(true) || desktop(&agent.runtime).is_some() || ssh_in_use() {
+        return (
+            StatusCode::CONFLICT,
+            "A login or session is still present. Close terminal tabs to this computer and sign out. Programs left running can also block restart.",
+        )
+            .into_response();
+    }
+    if presence.is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not check who is logged in on the computer. Restart was refused.",
+        )
+            .into_response();
     }
     // A root service of the NixOS module, which this account may only start.
     let unit = format!("trove-boot@{}.service", to.mode);
@@ -425,6 +477,38 @@ pub async fn run(addr: SocketAddr, upstream: String, token_file: PathBuf) -> Res
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn restart_requires_a_known_empty_login_list() {
+        assert_eq!(login_present(b"[]"), Ok(false));
+        assert_eq!(
+            login_present(
+                br#"[{"class":"greeter"},{"class":"manager"},{"class":"manager-early"}]"#
+            ),
+            Ok(false)
+        );
+        for interactive in [
+            br#"[{"class":"user","tty":"tty2","idle":true}]"#.as_slice(),
+            br#"[{"class":"manager"},{"class":"user-light","tty":"pts/4"}]"#,
+            br#"[{"class":"user-early","seat":"seat0"}]"#,
+            br#"[{"class":"lock-screen"}]"#,
+            br#"[{"class":"user","state":"closing"}]"#,
+            br#"[{"class":"background"}]"#,
+            br#"[{"class":"background-light"}]"#,
+        ] {
+            assert_eq!(login_present(interactive), Ok(true));
+        }
+        for unknown in [
+            b"".as_slice(),
+            b"null",
+            b"{}",
+            br#"[{}]"#,
+            br#"[{"class":null}]"#,
+            br#"[{"class":"unknown"}]"#,
+        ] {
+            assert_eq!(login_present(unknown), Err(()));
+        }
+    }
 
     #[test]
     fn the_running_mode_is_told_apart() {

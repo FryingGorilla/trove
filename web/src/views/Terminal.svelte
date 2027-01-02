@@ -1,19 +1,36 @@
+<script module>
+  // A mode request can outlast a visit to the terminal page.
+  let computers = $state([]);
+  const switching = $state({});
+  let restartNotice = $state(null);
+  let refreshing = $state(false);
+</script>
+
 <script>
   import { onMount } from 'svelte';
   import { Check, ClipboardPaste, Copy, Ellipsis, Minus, Monitor, Plus, Power, RotateCcw, Server, Settings2, TextSelect, Trash2, X } from '@lucide/svelte';
-  import { api } from '../lib/api.svelte.js';
-  import { close, connect, focus, loadHosts, open, paste, press, select, show, term, text, zoom } from '../lib/terminal.svelte.js';
+  import { api, status } from '../lib/api.svelte.js';
+  import { close, connect, focus, loadHosts, open, paste, press, select, show, term, text, writeClipboard, zoom } from '../lib/terminal.svelte.js';
 
+  let { update } = $props();
   let box;
+  let tabs = $state();
+  let dialog = $state();
   const active = $derived(term.sessions.find((s) => s.id === term.active));
+
+  $effect(() => {
+    tabs?.querySelector(`[data-session="${term.active}"]`)?.parentElement.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
 
   onMount(() => {
     loadHosts().catch(() => {});
     loadModes();
     keyboard();
     visualViewport.addEventListener('resize', keyboard);
-    const hide = show(box);
+    const hide = show(box, (selected) => showText(selected, manualCopy));
     return () => {
+      stop();
+      clearTimeout(copyTimer);
       visualViewport.removeEventListener('resize', keyboard);
       hide();
     };
@@ -44,42 +61,73 @@
   function leave() {
     menu = null;
     sheet = '';
+    copyNotice = '';
     focus();
   }
 
   const label = (session) => (session.number > 1 ? `${session.name} ${session.number}` : session.name);
-  const STATES = { connecting: 'connecting', open: 'connected', lost: 'disconnected', ended: 'ended' };
+  const STATES = { connecting: 'waiting for output', open: 'connection open', lost: 'disconnected', ended: 'ended' };
+
+  function tabKey(event, id) {
+    const ids = term.sessions.map((session) => session.id);
+    const at = ids.indexOf(id);
+    const next = {
+      ArrowLeft: ids[(at - 1 + ids.length) % ids.length], ArrowRight: ids[(at + 1) % ids.length],
+      Home: ids[0], End: ids.at(-1),
+    }[event.key];
+    if (!next) return;
+    event.preventDefault();
+    select(next, false);
+    event.currentTarget.closest('.tabs').querySelector(`[data-session="${next}"]`)?.focus();
+  }
 
   function shut(session) {
-    if (session.state === 'open' && !confirm(`Close ${label(session)}? What runs in it stops.`)) return;
+    if (['open', 'connecting'].includes(session.state) && !confirm(`Close ${label(session)}? What runs in it stops.`)) return;
     close(session.id);
   }
 
   /* Computers that can be woken: { name, modes, current }. Some can restart into
      other modes, such as one for large models. */
-  let computers = $state([]);
-  // What each is restarting into, by name.
-  const switching = $state({});
   const several = $derived(computers.filter((c) => c.modes.length > 1));
   // The one the open terminal is on, or the only one there is.
   const here = $derived(several.find((c) => c.name === term.hosts.find((h) => h.id === active?.host)?.computer) ?? (several.length === 1 ? several[0] : null));
   const called = (mode) => (mode === 'ai' ? 'AI' : mode[0].toUpperCase() + mode.slice(1));
-  const doing = (c) => (switching[c.name] ? `restarting into ${called(switching[c.name])}…` : c.current ? called(c.current) : 'off or asleep');
-  const loadModes = () => api('GET', 'computers').then((found) => (computers = found), () => {});
+  const doing = (c) => (switching[c.name] ? `restarting into ${called(switching[c.name])}…` : c.current ? called(c.current) : 'status unavailable');
+  const loadModes = () => api('GET', 'computers').then((found) => (computers = found), () => null);
+  const observed = (name, mode) => computers.find((c) => c.name === name)?.current === mode;
 
+  async function refreshModes() {
+    const pending = restartNotice;
+    refreshing = true;
+    const found = await loadModes();
+    refreshing = false;
+    if (restartNotice !== pending) return;
+    if (observed(pending.name, pending.mode)) restartNotice = null;
+    else restartNotice = { ...pending, message: found ? unconfirmed : `${unconfirmed} Status refresh failed.` };
+  }
+
+  const unconfirmed = 'Restart requested. Could not confirm the new mode.';
   async function restart(computer, mode) {
     const { name, current } = computer;
-    if (mode === current || !confirm(`Restart ${name} into ${called(mode)} mode?${current ? ' Programs open on it are closed.' : ' It is woken first.'}`)) return;
+    if (switching[name] || mode === current) return;
+    const hasTerminal = term.sessions.some((s) => ['open', 'connecting'].includes(s.state)
+      && term.hosts.find((h) => h.id === s.host)?.computer === name);
+    const terminalHint = hasTerminal ? ' Your open terminal tabs to this computer can block restart. Close them before retrying.' : '';
+    if (!confirm(`Restart ${name} into ${called(mode)} mode for one boot? Open programs will close.${current ? '' : ' Trove will try to wake it if needed.'}${terminalHint}`)) return;
+    restartNotice = null;
     switching[name] = mode;
     try {
       await api('POST', `computers/${encodeURIComponent(name)}/mode`, { mode });
       // The old system answers for a few more seconds, then the new one comes up.
-      for (let tries = 0; tries < 30 && computers.find((c) => c.name === name)?.current !== mode; tries++) {
+      for (let tries = 0; tries < 30 && !observed(name, mode); tries++) {
         await new Promise((done) => setTimeout(done, 5000));
         await loadModes();
       }
-    } catch {
-      // The page's error line says why.
+      if (!observed(name, mode)) restartNotice = { name, mode, message: unconfirmed, canRefresh: true };
+    } catch (error) {
+      // The app's error line is behind the terminal. Show this refusal here.
+      if (status.error === error.message) status.error = '';
+      restartNotice = { name, message: error.message };
     }
     delete switching[name];
   }
@@ -89,7 +137,19 @@
   let shown = $state('');
   const blank = { name: '', user: '', address: '', computer: '' };
   let host = $state({ ...blank });
-  let copied = $state('');
+  let copyNotice = $state('');
+  let copyTimer;
+  const manualCopy = 'Could not copy. Select the text to copy it manually.';
+
+  $effect(() => dialog?.focus());
+
+  function showText(value, notice = '') {
+    menu = null;
+    shown = value;
+    clearTimeout(copyTimer);
+    copyNotice = notice;
+    sheet = 'text';
+  }
 
   async function add(event) {
     event.preventDefault();
@@ -99,7 +159,7 @@
   }
 
   async function remove(item) {
-    if (!confirm(`Remove ${item.name}?`)) return;
+    if (!confirm(`Forget the ${item.name} shortcut? Its public key authorisation on the destination and its computer pairing stay in place.`)) return;
     await api('DELETE', `hosts/${item.id}`);
     await loadHosts();
   }
@@ -108,9 +168,12 @@
   const command = $derived(`mkdir -p ~/.ssh && echo '${term.key}' >> ~/.ssh/authorized_keys`);
 
   async function copy(what) {
-    await navigator.clipboard.writeText(what);
-    copied = what;
-    setTimeout(() => (copied = ''), 1500);
+    const from = sheet;
+    const written = await writeClipboard(what);
+    if (sheet !== from) return;
+    clearTimeout(copyTimer);
+    copyNotice = written ? 'Copied' : manualCopy;
+    if (written) copyTimer = setTimeout(() => (copyNotice = ''), 1500);
   }
 
   // Keys that a phone keyboard lacks or hides, laid out as in Termux.
@@ -122,27 +185,40 @@
   // An arrow held down repeats.
   let again;
   function down(event, key) {
+    if (event.button !== 0) return;
     // Keeps the keyboard up.
     event.preventDefault();
     stop();
-    press(key);
-    if (['up', 'down', 'left', 'right'].includes(key)) again = setTimeout(() => (again = setInterval(press, 60, key)), 400);
+    const session = active;
+    if (!session) return;
+    press(key, session.id);
+    if (session.state !== 'open' || !['up', 'down', 'left', 'right'].includes(key)) return;
+    const repeat = () => {
+      if (active !== session || session.state !== 'open') return stop();
+      press(key, session.id);
+      again = setTimeout(repeat, 60);
+    };
+    again = setTimeout(repeat, 400);
   }
-  const stop = () => {
-    clearTimeout(again);
-    clearInterval(again);
-  };
+  const stop = () => clearTimeout(again);
+  $effect(() => {
+    active?.id;
+    active?.state;
+    return stop;
+  });
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && (menu || sheet) && leave()} />
+<svelte:window onblur={stop} onkeydown={(e) => e.key === 'Escape' && (menu || sheet) && leave()} />
+<svelte:document onvisibilitychange={() => document.hidden && stop()} />
 
 <div class={['term-page', { typing: free }]} style:height={free ? `${free}px` : null}>
   <div class="strip">
-    <div class="tabs" role="tablist" aria-label="Terminals">
+    <div class="tabs" role="tablist" aria-label="Terminals" bind:this={tabs}>
       {#each term.sessions as session (session.id)}
         {@const on = session.id === term.active}
         <div class={['tab', { on }]}>
-          <button role="tab" aria-selected={on} title={session.title || STATES[session.state]} onclick={() => select(session.id)}>
+          <button role="tab" aria-selected={on} tabindex={on ? 0 : -1} data-session={session.id}
+            title={session.title || STATES[session.state]} onkeydown={(e) => tabKey(e, session.id)} onclick={(e) => select(session.id, e.detail !== 0)}>
             <i class={session.state} aria-hidden="true"></i>
             <span>{label(session)}</span>
           </button>
@@ -163,12 +239,27 @@
     <button class="tool" aria-label="More" title="More" aria-expanded={menu?.name === 'more'} onclick={(e) => toggle(e, 'more')}><Ellipsis size={18} /></button>
   </div>
 
+  {@render update?.()}
+
   <div class="screen" bind:this={box}></div>
 
-  {#if active && ['lost', 'ended'].includes(active.state)}
-    <div class="gone" role="status">
-      <span>{active.state === 'lost' ? 'The connection was lost.' : 'This session has ended.'}</span>
-      <button class="primary small" onclick={() => connect()}><RotateCcw size={15} />Open again</button>
+  {#if active && active.state !== 'open'}
+    <div class="gone">
+      <span role="status">{active.state === 'connecting' ? 'Opening a shell. Waiting for output…' : active.state === 'lost' ? 'The connection was lost.' : 'This session has ended.'}</span>
+      {#if active.state !== 'connecting'}
+        <button class="primary small" onclick={() => { connect(); focus(); }}><RotateCcw size={15} />Open new shell</button>
+      {/if}
+    </div>
+  {/if}
+  {#if restartNotice}
+    <div class="gone">
+      <span role={restartNotice.canRefresh ? 'status' : 'alert'}>{restartNotice.name} · {restartNotice.message}</span>
+      <div class="notice-actions">
+        {#if restartNotice.canRefresh}
+          <button class="small" disabled={refreshing} onclick={refreshModes}>Refresh status</button>
+        {/if}
+        <button class="square ghost" aria-label="Dismiss restart message" onclick={() => (restartNotice = null)}><X size={15} /></button>
+      </div>
     </div>
   {/if}
 
@@ -179,7 +270,9 @@
       {:else if name === 'ctrl' || name === 'alt'}
         <button aria-pressed={term[name]} onpointerdown={(e) => e.preventDefault()} onclick={() => (term[name] = !term[name])}>{name === 'ctrl' ? 'Ctrl' : 'Alt'}</button>
       {:else}
-        <button aria-label={spoken} onpointerdown={(e) => down(e, key)} onpointerup={stop} onpointercancel={stop} onpointerleave={stop} oncontextmenu={(e) => e.preventDefault()}>{name}</button>
+        <button aria-label={spoken} onclick={(e) => e.detail === 0 && press(key)}
+          onpointerdown={(e) => down(e, key)} onpointerup={stop} onpointercancel={stop} onpointerleave={stop}
+          onblur={stop} oncontextmenu={(e) => e.preventDefault()}>{name}</button>
       {/if}
     {/each}
   </div>
@@ -217,7 +310,7 @@
           <b>{term.size}</b>
           <button class="square" aria-label="Larger text" onclick={() => zoom(1)}><Plus size={16} /></button>
         </div>
-        <button onclick={() => pick(() => { shown = text(); sheet = 'text'; })}><TextSelect size={17} /><span>Select and copy text…</span></button>
+        <button onclick={() => showText(text())}><TextSelect size={17} /><span>Select and copy text…</span></button>
       {/if}
     </div>
   {/if}
@@ -225,12 +318,12 @@
 
 {#if sheet}
   <div class={['modal', { broad: sheet === 'text' }]} role="presentation" onclick={(e) => e.target === e.currentTarget && leave()}>
-    <div class="card sheet" role="dialog" aria-modal="true" aria-label={sheet === 'text' ? 'Terminal text' : 'Machines'}>
+    <div class="card sheet" role="dialog" aria-modal="true" tabindex="-1" bind:this={dialog} aria-label={sheet === 'text' ? 'Terminal text' : 'Machines'}>
       {#if sheet === 'text'}
         <strong>Terminal text</strong>
         <pre class="script all">{shown || 'Nothing yet.'}</pre>
         <div class="row">
-          <button class="primary" onclick={() => copy(shown)}><Copy size={16} />{copied === shown ? 'Copied' : 'Copy all'}</button>
+          <button class="primary" onclick={() => copy(shown)}><Copy size={16} />Copy all</button>
           <button onclick={leave}>Close</button>
         </div>
       {:else}
@@ -265,15 +358,17 @@
         <div>
           <h2>Let Trove in</h2>
           {#if term.key}
-            <p class="muted">Run this once on the machine:</p>
+            <p class="muted">Run this once on the destination machine as the saved login user. It installs this server’s public key.</p>
             <pre class="script command">{command}</pre>
-            <div class="row"><button class="small" onclick={() => copy(command)}><Copy size={15} />{copied === command ? 'Copied' : 'Copy'}</button></div>
+            <div class="row"><button class="small" onclick={() => copy(command)}><Copy size={15} />Copy</button></div>
+            {#if copyNotice}<p role="status">{copyNotice}</p>{/if}
           {:else}
             <p class="muted">Trove has no key yet: run setup on the server.</p>
           {/if}
         </div>
         <div class="row"><button onclick={leave}>Done</button></div>
       {/if}
+      {#if sheet === 'text' && copyNotice}<p role="status">{copyNotice}</p>{/if}
     </div>
   </div>
 {/if}
@@ -329,7 +424,7 @@
   .tab {
     flex: 0 0 auto;
     display: flex;
-    max-width: 14rem;
+    max-width: min(14rem, 100%);
     border: 1px solid transparent;
     border-bottom: 0;
     border-radius: var(--radius) var(--radius) 0 0;
@@ -423,6 +518,7 @@
   .gone {
     flex: none;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
@@ -430,6 +526,14 @@
     border-top: 1px solid var(--line);
     background: var(--surface);
     font-size: 0.9rem;
+  }
+  .gone span {
+    flex: 1 1 12rem;
+  }
+  .notice-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
   }
 
   .keys {
