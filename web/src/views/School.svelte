@@ -1,4 +1,5 @@
 <script>
+  import ExamPlan from './ExamPlan.svelte';
   import LessonEdit from './LessonEdit.svelte';
   let revising = $state(null);
   import { CalendarOff, Check, ExternalLink, Eye, EyeOff, KeyRound, ListPlus, Puzzle, RefreshCw, Sparkles, Trash2 } from '@lucide/svelte';
@@ -23,9 +24,10 @@
   let off = $state({ from: '', to: '', name: '' });
   const weekday = $derived((new Date(`${today}T12:00`).getDay() + 6) % 7);
   let shownDay = $state(null);
-  const day = $derived(shownDay ?? (weekday < 5 ? weekday : 0));
-  // Which lessons: 0 and 1 are this week and the next, null the usual timetable.
-  let chosenWeek = $state();
+  const day = $derived(Math.min(shownDay ?? (week === 'exams' ? Math.max(0, dates.indexOf(chosenPlan)) : weekday < 5 ? weekday : 0), dates.length - 1));
+  // This week, next week, the selected assessment dates, or the usual timetable.
+  const linkedDay = location.hash.match(/^#school\/exams\/(\d{4}-\d\d-\d\d)$/)?.[1];
+  let chosenWeek = $state(linkedDay ? 'exams' : undefined);
   const week = $derived(chosenWeek === undefined ? (weekday < 5 ? 0 : 1) : chosenWeek);
 
   const classes = ['10', '11', '12'].flatMap((n) => ['a', 'b', 'c', 'd', 'e'].map((c) => n + c));
@@ -72,20 +74,45 @@
   const hidden = $derived(new Set(settings?.hidden ?? []));
   const usual = $derived((table?.lessons ?? []).filter((l) => !hidden.has(key(l))).map((lesson) => ({ lesson })));
   // Each day of the shown week as it will be.
-  const dates = $derived(days.map((_, d) => (week === null || !school?.monday ? '' : addDays(school.monday, week * 7 + d))));
+  let addingExam = $state('');
+  let chosenPlan = $state(linkedDay ?? '');
+  const plans = $derived.by(() => {
+    const groups = new Map();
+    for (const item of school?.weeks ?? []) {
+      if (!item.assessment && !item.lessons.some((l) => l.lesson.exam)) continue;
+      const key = item.assessment?.from ?? item.day;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item.day);
+    }
+    return [...groups.values()];
+  });
+  const selected = $derived(plans.find((p) => p.includes(chosenPlan)) ?? plans.find((p) => p.at(-1) >= today) ?? plans.at(-1) ?? []);
+  const dates = $derived(week === 'exams' ? selected : days.map((_, d) => (week === null || !school?.monday ? '' : addDays(school.monday, week * 7 + d))));
+  const labels = $derived(week === 'exams' ? dates.map((d) => format(d, { weekday: 'long' })) : days);
+  function closeExam(saved) {
+    addingExam = '';
+    if (saved) {
+      chosenPlan = saved;
+      chosenWeek = 'exams';
+      shownDay = Math.max(0, selected.indexOf(saved));
+    }
+  }
   const real = $derived(dates.map((date) => school?.weeks?.find((w) => w.day === date)));
   const lessons = $derived(
-    days.map((_, d) => {
+    dates.map((_, d) => {
       const periods = new Map();
       const list = week === null ? usual.filter((l) => l.lesson.weekday === d) : (real[d]?.lessons ?? []);
       for (const l of list) {
         const { period } = l.lesson;
-        if (!periods.has(period)) periods.set(period, []);
-        periods.get(period).push(l);
+        const slot = period || l.lesson.start;
+        if (!periods.has(slot)) periods.set(slot, []);
+        periods.get(slot).push(l);
       }
       return [...periods.entries()].sort((a, b) => a[1][0].lesson.start.localeCompare(b[1][0].lesson.start));
     }),
   );
+  const assessment = $derived(real.find((d) => d?.assessment)?.assessment);
+  const initialDate = $derived(week === 'exams' || real[day]?.assessment ? dates[day] : assessment?.from);
   const different = (d) => !!real[d] && (real[d].notes.length > 0 || real[d].lessons.some((l) => l.was || l.cancelled || l.note));
   // What the timetable says instead of this lesson, as far as it differs.
   function before({ lesson, was }) {
@@ -186,7 +213,9 @@
   const short = (d) => format(d, { day: 'numeric', month: 'short' });
 </script>
 
-{#if revising}
+{#if addingExam}
+  <ExamPlan dates={school.weeks} group={settings.class} initial={addingExam} reload={load} close={closeExam} />
+{:else if revising}
   <LessonEdit {...revising} reload={load} close={() => (revising = null)} />
 {/if}
 <div class="row top-row">
@@ -205,13 +234,13 @@
   <p class="error">{why.startsWith(source) ? why : `${source}: ${why}`}{#if source === 'Stuudium' && school.signed_out}. {school.addon ? 'Sign in to Stuudium in your browser and Trove follows by itself.' : 'See Stuudium below.'}{/if}</p>
 {/each}
 
-{#if nextOff && settings?.class}
+{#if nextOff && settings?.class && !school.weeks.some((d) => d.assessment && d.day >= nextOff.from && d.day <= nextOff.to)}
   <p class="muted icon"><CalendarOff size={15} />{nextOff.from <= today ? `No school: ${nextOff.name} until ${short(nextOff.to)}` : `${nextOff.name} from ${short(nextOff.from)}`}</p>
 {/if}
 
-{#if table}
+{#if settings?.class}
   <section class="card">
-    <h2>Timetable <span>· {table.period}</span></h2>
+    <h2>Timetable {#if table && week !== 'exams' && !assessment}<span>· {table.period}</span>{/if}</h2>
     {#if school.new_timetable}
       <details class="news">
         <summary>The school changed the timetable {since(school.new_timetable.at)}</summary>
@@ -222,18 +251,50 @@
         </ul>
       </details>
     {/if}
-    <div class="segment wide" role="group" aria-label="Which week">
-      {#each [[0, 'This week'], [1, 'Next week'], [null, 'Usual']] as [which, name] (name)}
-        <button aria-pressed={week === which} onclick={() => (chosenWeek = which)}>{name}</button>
+    <div class="segment wide weeks" role="group" aria-label="Which week">
+      {#each [[0, 'This week'], [1, 'Next week'], ['exams', 'Exams'], [null, 'Usual']] as [which, name] (name)}
+        <button aria-pressed={week === which} onclick={() => { chosenWeek = which; shownDay = null; }}>{name}</button>
       {/each}
     </div>
-    <div class="segment wide days" role="group" aria-label="Day">
-      {#each days as name, d (name)}
-        <button aria-pressed={day === d} onclick={() => (shownDay = d)}>{name.slice(0, 3)}{#if different(d)}<i class="mark" title="Different from usual"></i>{/if}</button>
-      {/each}
-    </div>
-    <div class="week">
-      {#each days as name, d (name)}
+    {#if week === 'exams' || assessment}
+      <div class="exam-head">
+        <div class="row">
+          {#if week === 'exams' && plans.length}
+            <select aria-label="Assessment dates" value={selected[0]} onchange={(e) => { chosenPlan = e.currentTarget.value; shownDay = 0; }}>
+              {#each plans as p (p[0])}
+                <option value={p[0]}>{short(p[0])}{p.length > 1 ? ' – ' + short(p.at(-1)) : ''}</option>
+              {/each}
+            </select>
+          {:else}
+            <strong>Assessments</strong>
+          {/if}
+          <button class="small row-end" onclick={() => (addingExam = initialDate || today)}>Add exam</button>
+        </div>
+        {#if assessment}
+          {#if !assessment.source}
+            <p>Full assessment plan not found yet.</p>
+          {:else if week === 'exams'}
+            <p>Assessment plan · {assessment.source}</p>
+          {/if}
+          <div class="hours" aria-label="Assessment slots">
+            {#each assessment.hours as [start,end] (start)}<span>{start}–{end}</span>{/each}
+          </div>
+        {:else if !dates.length}
+          <p class="muted">No assessment dates yet. You can add exams or paste a plan.</p>
+        {/if}
+      </div>
+    {:else if !table}
+      <p class="muted">{busy ? 'Fetching the timetable…' : 'No timetable yet. Press Refresh.'}</p>
+    {/if}
+    {#if labels.length > 1}
+      <div class="segment wide days" role="group" aria-label="Day">
+        {#each labels as name, d (d)}
+          <button aria-pressed={day === d} onclick={() => (shownDay = d)}>{labels.length > 5 ? short(dates[d]).replace(/[^0-9]/g, '') : name.slice(0, 3)}{#if different(d)}<i class="mark" title="Different from usual"></i>{/if}</button>
+        {/each}
+      </div>
+    {/if}
+    <div class={['week', { six: labels.length === 6 }]}>
+      {#each labels as name, d (d)}
         <div class={['column', { picked: day === d, today: dates[d] === today }]}>
           <h3>{name}</h3>
           {#if dates[d]}<p class="muted date">{short(dates[d])}</p>{/if}
@@ -241,33 +302,33 @@
           <ol>
             {#each lessons[d] as [period, list] (period)}
               <li>
-                <span class="period">{period || '+'}</span>
+                <span class="period">{list[0].lesson.period || '+'}</span>
                 <div class="slot">
                   {#each list as item, i (i)}
                     {@const lesson = item.lesson}
-                    <button class={['lesson', { cancelled: item.cancelled, changed: item.was || item.note }]} onclick={() => (editing = editing === lesson ? null : lesson)} aria-expanded={editing === lesson}>
+                    <button class={['lesson', { exam: lesson.exam, cancelled: item.cancelled, changed: item.was || item.note }]} onclick={() => (editing = editing === lesson ? null : lesson)} aria-expanded={editing === lesson}>
                       <span class="time">{lesson.start}–{lesson.end}</span>
-                      <strong>{lesson.name}</strong>
+                      <strong>{#if lesson.exam}<span class="exam-label">Exam ·</span>{' '}{/if}{lesson.name}</strong>
                       <span class="muted">{[lesson.room, lesson.teacher].filter(Boolean).join(' · ')}</span>
                       {#if item.cancelled}<span class="was">Cancelled</span>{:else if before(item)}<span class="was">was {before(item)}</span>{/if}
                     </button>
                     {#if item.note}<p class="said">{item.note}</p>{/if}
-                    {#if item.manual}<span class="was">Changed by you</span>{/if}
+                    {#if item.manual}<span class="was">{item.id.startsWith('exam-') ? 'Added by you' : 'Changed by you'}</span>{/if}
                     {#if editing === lesson}
                       {#if dates[d]}<button class="small" onclick={() => (revising = { item, day: dates[d] })}>Change this day</button>{/if}
-                      <button class="small" onclick={() => hide(item.was ?? lesson)}><EyeOff size={14} />Not my group</button>
+                      {#if !item.id?.startsWith('exam-')}<button class="small" onclick={() => hide(item.was ?? lesson)}><EyeOff size={14} />Not my group</button>{/if}
                     {/if}
                   {/each}
                 </div>
               </li>
             {:else}
-              <li class="muted">{dates[d] && !real[d] ? 'No school.' : 'No lessons.'}</li>
+              <li class="muted">{real[d]?.assessment ? (real[d].assessment.source ? 'No sessions.' : 'Awaiting plan.') : dates[d] && !real[d] ? 'No school.' : 'No lessons.'}</li>
             {/each}
           </ol>
         </div>
       {/each}
     </div>
-    <label class="inline"><input type="checkbox" checked={settings.in_calendar} onchange={(e) => change({ in_calendar: e.currentTarget.checked })} />Show lessons in the calendar and plan around them</label>
+    <label class="inline"><input type="checkbox" checked={settings.in_calendar} onchange={(e) => change({ in_calendar: e.currentTarget.checked })} />Show lessons and exams in the calendar and plan around them</label>
     <label class="inline"><input type="checkbox" checked={settings.homework_tasks} onchange={(e) => change({ homework_tasks: e.currentTarget.checked })} />Make a task of new Stuudium homework</label>
     {#if settings.hidden.length}
       <details>
@@ -280,8 +341,6 @@
       </details>
     {/if}
   </section>
-{:else if settings?.class}
-  <section class="card"><p class="muted">{busy ? 'Fetching the timetable…' : 'No timetable yet: press Refresh.'}</p></section>
 {:else if settings}
   <section class="card"><p class="muted">Choose your class to see the Treffner timetable, the infoleht and days off.</p></section>
 {/if}
@@ -439,6 +498,19 @@
 {/if}
 
 <style>
+  .weeks button, .days button { padding-inline: 0.2rem; }
+  .segment.weeks button { flex: 1 1 auto; font-size: 0.88rem; }
+  @media (max-width: 26rem) {
+    .exam-head .hours { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.2rem; }
+    .days button { font-size: 0.85rem; gap: 0.1rem; }
+  }
+  .exam-head { margin-bottom: var(--gap); }
+  .exam-head .row { margin-top: 0; }
+  .exam-head select { font-size: 0.9rem; }
+  .exam-head p { font-size: 0.88rem; overflow-wrap: anywhere; }
+  .hours { display: flex; gap: 0.35rem 1.2rem; flex-wrap: wrap; font-size: 0.85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .lesson.exam { background: color-mix(in srgb, var(--school) 16%, transparent); }
+  .exam-label { color: var(--school); }
   .top-row {
     margin-top: 0;
     align-items: flex-end;
@@ -523,6 +595,7 @@
     gap: 0.5rem;
     padding: 0.4rem 0;
   }
+  .slot > .was { color: var(--muted); }
   .week h3 {
     display: none;
   }
@@ -586,6 +659,7 @@
     color: var(--muted);
   }
   .was {
+    font-size: 0.8rem;
     color: var(--warn);
   }
   .said {
@@ -623,6 +697,7 @@
       grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 0.6rem;
     }
+    .week.six { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .column {
       display: block;
     }

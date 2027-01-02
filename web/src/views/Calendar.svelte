@@ -56,6 +56,7 @@
 </script>
 
 <script>
+  import { withoutExams } from '../lib/exams.js';
   import LessonEdit from './LessonEdit.svelte';
   let revising = $state(null);
   import { CalendarCheck, ChevronLeft, ChevronRight, Flame, Plus, Sparkles, Trash2, X } from '@lucide/svelte';
@@ -153,8 +154,8 @@
   }
 
   const events = $derived([
-    ...data.events.map((e) => ({ ...e, kind: 'event' })),
-    ...data.google.map((e) => ({ ...e, kind: 'google', root: root(e.id) })),
+    ...withoutExams(data.events, lessons).map((e) => ({ ...e, kind: 'event' })),
+    ...withoutExams(data.google, lessons).map((e) => ({ ...e, kind: 'google', root: root(e.id) })),
     ...followed.map((e) => ({ ...e, kind: 'feed' })),
     ...lessons.map((e) => ({ ...e, kind: 'school', feed: e.teacher || 'school' })),
   ]);
@@ -463,7 +464,7 @@
 
   function ask(span, words) {
     const known = events
-      .filter((e) => fixed(e.kind) && !e.maybe && !e.cancelled && !passing(e) && e.day >= day && e.day <= addDays(day, span - 1))
+      .filter((e) => fixed(e.kind) && !e.assessment && !e.maybe && !e.cancelled && !passing(e) && e.day >= day && e.day <= addDays(day, span - 1))
       .map((e) => `- ${e.day} ${e.start ? `${e.start}-${e.end}` : 'all day'}: ${e.title}`);
     const task = words
       ? `Put this into my plan (the day I am looking at is ${day}): ${words}\n\n` +
@@ -527,9 +528,17 @@
       <h2>{format(day, { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
       {#each allDay as event, i (i)}
         <p class="allday">
+          {#if event.assessment}
+            <span class="pending-plan">
+              {event.title}
+              <small class="muted">{#each event.assessment.hours as slot (slot[0])}<span>{slot.join('–')}</span>{/each}</small>
+              <a href="#school/exams/{day}">Open assessment plan</a>
+            </span>
+          {:else}
           <button class="name" disabled={fixed(event.kind)} onclick={() => (editing = { ...event, date: day, length: event.start ? minute(event.end) - minute(event.start) : 60 })}>
             {event.title}{#if event.start}<small class="muted"> {event.start}–{event.end}</small>{/if}
           </button>
+          {/if}
           {#if !fixed(event.kind)}<button class="ghost square" onclick={() => remove(event)} aria-label="Delete {event.title}"><X size={14} /></button>{/if}
         </p>
       {/each}
@@ -667,3 +676,9 @@
     </form>
   </div>
 {/if}
+
+<style>
+  .pending-plan small { display: flex; flex-wrap: wrap; gap: 0.15rem 0.7rem; }
+  .pending-plan small span { white-space: nowrap; }
+  .pending-plan { display: grid; gap: 0.3rem; line-height: 1.5; min-width: 0; white-space: normal; }
+</style>

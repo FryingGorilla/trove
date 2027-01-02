@@ -1,4 +1,5 @@
 <script>
+  import { withoutExams } from '../lib/exams.js';
   import { wall } from '../lib/zone.js';
   import { CalendarDays, CircleCheck, Flame, GraduationCap, Inbox, Newspaper, Plus } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
@@ -42,7 +43,7 @@
   // The next day with something in the calendar: today, unless it is over.
   const agenda = $derived.by(() => {
     const all = [
-      ...others.map((e) => ({ ...e, from: e.start })),
+      ...withoutExams(others, lessons).map((e) => ({ ...e, from: e.start })),
       ...lessons.filter((e) => !e.cancelled).map((e) => ({ ...e, kind: 'school', from: e.start })),
       ...todos.filter((t) => !t.done && t.due && t.start).map((t) => ({ ...t, kind: 'task', day: t.due, from: t.start })),
     ];

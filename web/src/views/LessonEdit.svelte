@@ -5,6 +5,8 @@
 
   let { item, day, close, reload } = $props();
   let lesson = $state(untrack(() => ({ ...item.lesson })));
+  const added = $derived(item.id.startsWith('exam-'));
+  const kind = $derived(lesson.exam ? 'exam' : 'lesson');
   let problem = $state('');
   let busy = $state(false);
 
@@ -25,7 +27,7 @@
 <div class="modal" role="presentation" onclick={(e) => e.target === e.currentTarget && close()}>
   <form class="card sheet" onsubmit={(e) => { e.preventDefault(); save({ lesson, cancelled: false }); }}>
     <strong>Only for {format(day, { weekday: 'long', month: 'short', day: 'numeric' })}</strong>
-    <label>Lesson<input required maxlength="300" bind:value={lesson.name} /></label>
+    <label>{lesson.exam ? 'Subject' : 'Lesson'}<input required maxlength="300" bind:value={lesson.name} /></label>
     <div class="when">
       <label>Start<input required type="time" bind:value={lesson.start} /></label>
       <label>End<input required type="time" bind:value={lesson.end} /></label>
@@ -34,11 +36,11 @@
     <label>Teacher<input maxlength="300" bind:value={lesson.teacher} /></label>
     {#if problem}<p class="error" role="alert">{problem}</p>{/if}
     <div class="row">
-      <button class="primary" disabled={busy}>{item.cancelled ? 'Reinstate lesson' : 'Save'}</button>
-      {#if !item.cancelled}<button type="button" disabled={busy} onclick={() => save({ lesson: item.lesson, cancelled: true })}>Cancel lesson</button>{/if}
+      <button class="primary" disabled={busy}>{item.cancelled ? 'Reinstate ' + kind : 'Save'}</button>
+      {#if !item.cancelled && !added}<button type="button" disabled={busy} onclick={() => save({ lesson: item.lesson, cancelled: true })}>Cancel {kind}</button>{/if}
       <button type="button" onclick={close}>Close</button>
     </div>
-    {#if item.manual}<button type="button" disabled={busy} onclick={() => save(null)}>Undo my changes</button>{/if}
+    {#if item.manual}<button type="button" disabled={busy} onclick={() => save(null)}>{added ? 'Remove exam' : 'Undo my changes'}</button>{/if}
   </form>
 </div>
 

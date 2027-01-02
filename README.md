@@ -308,6 +308,18 @@ lessons stay visible in the calendar and leave the time free. Assessment weeks
 and days off leave out ordinary lessons. Under Notifications you can turn off
 alerts about timetable changes.
 
+**Exams** shows assessment dates for your class. Trove keeps the printed
+assessment timetable or the school's ARV workbook for those dates, including
+ordinary lessons scheduled alongside the exams. The infoleht can correct a
+room or add an exam outside the week. Until a plan is available the four
+possible times are shown without reserving them.
+
+Choose **Add exam** to enter one, or **Paste plan** to review several before
+saving. Use one exam per line, for example `05.03 10:30–12:00 Art (204)`.
+A start time alone works for a listed slot. You can paste the room and teacher
+as tab-separated columns after the subject. Your additions stay with that
+class and date. To remove one, open it and choose **Change this day**.
+
 For a change you hear about elsewhere, open the dated lesson in School or
 Calendar and choose **Change this day**. Save the new details or cancel the
 lesson. **Undo my changes** brings back the school's current version. When the
