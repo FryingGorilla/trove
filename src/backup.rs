@@ -114,6 +114,13 @@ fn restore(conn: &mut Connection, tables: &[&str], dump: &Dump) -> Result<()> {
                 .map_err(|e| bad(format!("{table}: {e}")))?;
         }
     }
+    // Older exports kept the number of a task after deletion. SQLite can reuse it.
+    if tables.contains(&"school_tasks") {
+        tx.execute(
+            "UPDATE school_tasks SET todo=0 WHERE todo NOT IN (SELECT id FROM todos)",
+            [],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }

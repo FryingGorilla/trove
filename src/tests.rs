@@ -306,6 +306,27 @@ async fn export_and_restore() {
 }
 
 #[tokio::test]
+async fn restore_keeps_deleted_homework_unlinked() {
+    let s = server();
+    let mut old = s.get("/api/export").await;
+    old["tables"]
+        .as_object_mut()
+        .unwrap()
+        .remove("school_edits");
+    old["tables"]["school_tasks"] = json!([{
+        "subject": "Art", "due": "2030-10-12", "text": "Draw a bridge", "todo": 1
+    }]);
+    s.call("POST", "/api/restore", &old.to_string(), 204).await;
+    s.call("POST", "/api/todos", r#"{"title":"Repair a kite"}"#, 201)
+        .await;
+    let tables = &s.get("/api/export").await["tables"];
+    assert_eq!(tables["todos"][0]["id"], 1);
+    assert_eq!(tables["school_tasks"][0]["todo"], 0);
+    assert_eq!(tables["school_tasks"][0]["assigned"], "");
+    assert_eq!(tables["school_edits"], json!([]));
+}
+
+#[tokio::test]
 async fn other_sites_cannot_write() {
     let s = server();
     let body = r#"{"title":"x"}"#;
