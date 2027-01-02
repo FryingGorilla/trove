@@ -613,7 +613,7 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
 }
 @media (min-width: 1000px) and (min-width: 52rem) and (hover: hover) {
   nav.menu a:not([aria-current]):hover, .segment button:not([aria-pressed='true']):hover,
-  .entries > li:hover, .habitrow:not(.head):hover, .inbox .list li:not(.current) a:hover,
+  .habitrow:not(.head):hover, .inbox .list li:not(.current) a:hover,
   button.text:not(.name):hover, .month button:not(.picked):hover { background-color: color-mix(in srgb, var(--accent) 7%, transparent); }
   main :is(.more, .headline, .waits, .what a, .needs a):hover { text-decoration: underline; text-underline-offset: 0.18em; }
 }

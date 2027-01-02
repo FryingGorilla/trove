@@ -164,17 +164,20 @@
   {/each}
 
   <ul class="entries">
-    {#each entries ?? [] as entry (entry.name)}
+    {#each entries ?? [] as entry, i (entry.name)}
       {@const Icon = entry.folder ? Folder : icon(entry.name)}
+      {#snippet details()}
+        <Icon size={20} class={entry.folder ? 'folder' : 'plain'} />
+        <span class="filename">{entry.name}</span>
+        <span class="muted about" id="file-info-{i}">{entry.folder ? '' : size(entry.size)}<span class="when">{date(entry.modified)}</span></span>
+      {/snippet}
       <li>
-        <div class="line">
-          <Icon size={20} class={entry.folder ? 'folder' : 'plain'} />
+        <div class="line entry">
           {#if entry.folder}
-            <button class="text name" onclick={() => go(join(path, entry.name))}>{entry.name}</button>
+            <button class="text name" aria-label={entry.name} aria-describedby="file-info-{i}" onclick={() => go(join(path, entry.name))}>{@render details()}</button>
           {:else}
-            <a class="text name" href={raw(entry.name)} target="_blank" rel="noopener noreferrer">{entry.name}</a>
+            <a class="text name" aria-label={entry.name} aria-describedby="file-info-{i}" href={raw(entry.name)} target="_blank" rel="noopener noreferrer">{@render details()}</a>
           {/if}
-          <span class="muted about">{entry.folder ? '' : size(entry.size)}<span class="when">{date(entry.modified)}</span></span>
           <button class="ghost square" aria-label="Actions for {entry.name}" aria-expanded={menu === entry.name} onclick={() => (menu = menu === entry.name ? null : entry.name)}><EllipsisVertical size={16} /></button>
         </div>
         {#if menu === entry.name}
@@ -226,11 +229,38 @@
     background: transparent;
     width: auto;
   }
+  .entry {
+    gap: 0.3rem;
+    margin-inline: -0.5rem;
+  }
   .name {
     color: var(--fg);
     text-decoration: none;
     display: flex;
     align-items: center;
+    gap: 0.75rem;
+    padding-inline: 0.5rem;
+    border-radius: var(--radius);
+  }
+  .filename {
+    flex: 1;
+    min-width: 0;
+  }
+  .entry .ghost {
+    color: var(--muted);
+  }
+  .entry .ghost[aria-expanded='true'] {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+  @media (hover: hover) {
+    .name:hover, .entry .ghost:hover {
+      background: color-mix(in srgb, var(--fg) 6%, transparent);
+    }
+    .name:hover :global(.plain), .entry .ghost:hover {
+      color: var(--accent);
+      border-color: transparent;
+    }
   }
   .about {
     display: flex;
