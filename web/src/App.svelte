@@ -131,6 +131,20 @@
     return () => clearInterval(timer);
   });
 
+  // Clicking a label normally focuses its select without opening it.
+  function openSelect(event) {
+    if (event.defaultPrevented || !(event.target instanceof Element) || event.target.closest('select, a, button, input, textarea')) return;
+    const field = event.target.closest('label')?.control;
+    if (!(field instanceof HTMLSelectElement) || field.matches(':disabled') || !field.showPicker) return;
+    try {
+      field.focus();
+      field.showPicker();
+      event.preventDefault();
+    } catch {
+      // Keep native label behaviour if the platform declines to open it.
+    }
+  }
+
   // What has the focus is framed for those who move it with the keyboard. Browsers
   // go by any key, and some tablets have sensors that count as keyboards.
   function used(event) {
@@ -147,7 +161,7 @@
   onwheelcapture={used}
   onkeydown={(e) => e.key === 'Escape' && (more = false)}
 />
-<svelte:document onvisibilitychange={wake} />
+<svelte:document onvisibilitychange={wake} onclick={openSelect} />
 
 {#snippet update()}
   {#if newer && terminalInUse()}

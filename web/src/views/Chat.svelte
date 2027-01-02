@@ -83,9 +83,11 @@
   function start(temporary) {
     if ((chat.text || chat.files.length) && !confirm('Discard the unsent message and its attachments?')) return;
     if (chat.temporary && started && !confirm('Leave this temporary chat? Its messages will be lost.')) return;
+    // A mode toggle should not summon a phone keyboard or move the input.
+    const focus = started;
     fresh(temporary);
     following = true;
-    tick().then(() => document.querySelector('.composer textarea')?.focus());
+    if (focus) tick().then(() => document.querySelector('.composer textarea')?.focus());
     listing = '';
     picked = -1;
   }
@@ -114,7 +116,7 @@
 
 {#if beside && listing !== 'chats'}
   <aside class="card chat-history" aria-label="Chat history">
-    <ChatList onopen={() => { following = true; tick().then(() => end?.scrollIntoView({ block: 'end' })); }} />
+    <ChatList onnew={started ? () => start(false) : undefined} onopen={() => { following = true; tick().then(() => end?.scrollIntoView({ block: 'end' })); }} />
   </aside>
 {/if}
 
@@ -132,8 +134,10 @@
       <button type="button" class="named" onclick={() => (listing = 'chats')} aria-label="Earlier chats" title="Earlier chats"><History size={18} /><span>History</span></button>
     {/if}
     {#if started}
+      {#if !beside}
+        <button type="button" class="named" onclick={() => start(false)} aria-label="New chat" title="New chat"><SquarePen size={18} /><span>New chat</span></button>
+      {/if}
       {#if worked}<button type="button" class="named" onclick={() => (listing = 'files')} aria-label="Files in this chat" title="Files in this chat"><FolderOpen size={18} /><span>Files</span></button>{/if}
-      <button type="button" class="named" onclick={() => start(false)} aria-label="New chat" title="New chat"><SquarePen size={18} /><span>New chat</span></button>
     {:else}
       <button type="button" class={{ on: chat.temporary }} onclick={() => start(!chat.temporary)} aria-pressed={chat.temporary} title="A chat that is not kept"><MessageCircleDashed size={18} />Temporary</button>
     {/if}
@@ -145,7 +149,7 @@
   {#if choosing}
     <div class="options">
       <label title={current?.detail}>
-        <Brain size={16} /><span class="muted">Thinking</span>
+        <span class="muted icon"><Brain size={16} />Thinking</span>
         <select value={effort} onchange={(e) => change({ effort: e.currentTarget.value })} disabled={!current?.efforts.length}>
           <option value="">auto</option>
           {#each current?.efforts ?? [] as level (level)}<option value={level}>{level}</option>{/each}
@@ -153,21 +157,20 @@
       </label>
       {#each MAY as [what, label, Icon] (what)}
         <label>
-          <Icon size={16} /><span class="muted">{label}</span>
+          <span class="muted icon"><Icon size={16} />{label}</span>
           <select value={chosen[what]} onchange={(e) => change({ [what]: e.currentTarget.value })}>
             {#each Object.entries(SAY) as [value, word] (value)}<option {value}>{word}</option>{/each}
           </select>
         </label>
       {/each}
       {#if chat.works}
-        <label class="wide">
-          <SquareTerminal size={16} /><span class="muted">Run scripts and make files</span>
-          <select value={chosen.scripts ? 'on' : 'off'} onchange={(e) => change({ scripts: e.currentTarget.value === 'on' })}>
+        <label title="Run scripts and make files in the workspace">
+          <span class="muted icon"><SquareTerminal size={16} />Run scripts</span>
+          <select aria-label="Run scripts and make files" value={chosen.scripts ? 'on' : 'off'} onchange={(e) => change({ scripts: e.currentTarget.value === 'on' })}>
             <option>on</option>
             <option>off</option>
           </select>
         </label>
-        <p class="muted wide">It works in a closed-off place on the server, without asking. Nothing of yours is in there but what you attach, and it gets on the internet only as set above.</p>
       {/if}
     </div>
   {/if}
@@ -207,16 +210,10 @@
       </div>
     {/each}
   </div>
-{:else if chat.temporary}
-  <section class="card about">
-    <h2>Temporary chat</h2>
-    <p>Trove does not keep it, and your memories are neither used nor changed. It is gone once you start another chat or close Trove.</p>
-    {#if maker}<p class="muted">{maker} still gets what you write, as in any chat.</p>{/if}
-  </section>
 {:else if started}
   <p class="muted">No messages in this chat.</p>
 {:else}
-  <h1 class="new-chat">New chat</h1>
+  <h1 class="new-chat">{chat.temporary ? 'Temporary chat' : 'New chat'}</h1>
 {/if}
 <Ask />
 <div bind:this={end} class="end"></div>
@@ -231,6 +228,12 @@
 {/if}
 
 <Composer model={current} onsend={() => (following = true)} />
+{#if chat.temporary && !started}
+  <p class="muted about">
+    Trove skips memory and forgets this chat when you start another or close Trove.
+    {#if maker}{maker} still receives your messages.{/if}
+  </p>
+{/if}
 
 <style>
   .named span {
@@ -250,22 +253,10 @@
     height: auto;
     min-height: 2rem;
     margin-top: 0.3rem;
-    padding-inline: 0.25rem;
+    padding-inline: 0.65rem;
     justify-content: flex-start;
     text-align: left;
     white-space: normal;
-    font-size: 0.8rem;
-  }
-  .wide {
-    grid-column: 1 / -1;
-  }
-  label.wide select {
-    flex: none;
-    width: 4.5rem;
-    margin-left: auto;
-  }
-  p.wide {
-    margin: 0 0.25rem 0.25rem;
     font-size: 0.8rem;
   }
   .talk {
@@ -326,9 +317,6 @@
   .passing {
     font-size: 0.85rem;
   }
-  .about p {
-    margin-bottom: 0;
-  }
   .chat-history {
     position: fixed;
     top: 1.6rem;
@@ -347,7 +335,16 @@
     .new-chat ~ :global(.composer) { position: static; width: 100%; padding-inline: 0; }
   }
   .about {
-    margin-top: 0.75rem;
+    max-width: 32rem;
+    margin: 0.5rem auto;
+    text-align: center;
+  }
+  @media (max-width: 999px), (max-height: 639px) {
+    .new-chat ~ .end:has(~ .about) { height: 0; }
+    .about { padding-bottom: 9rem; }
+  }
+  @media (max-height: 480px) {
+    .new-chat { margin-top: 1.5rem; }
   }
   .window {
     display: flex;

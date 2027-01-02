@@ -61,6 +61,7 @@ input, textarea, select, button, .button {
   height: var(--control);
   min-width: 0;
 }
+select:enabled, label:has(select:enabled) { cursor: pointer; }
 input:not([type]), input[type='search'] { width: 100%; }
 textarea { width: 100%; height: auto; min-height: 5rem; padding: 0.5rem 0.75rem; resize: vertical; }
 input[type='checkbox'] { width: 1.15rem; height: 1.15rem; padding: 0; margin: 0 0.25rem; flex: none; }
@@ -107,6 +108,10 @@ svg.lucide { flex: none; }
 .spacer { flex: 1; }
 .line { display: flex; align-items: center; gap: 0.75rem; }
 .text { flex: 1; min-width: 0; border: 0; background: transparent; padding-inline: 0.25rem; justify-content: flex-start; text-align: left; overflow-wrap: anywhere; white-space: normal; height: auto; min-height: var(--control); }
+button.text:not(.name) { padding: 0.45rem 0.75rem; }
+@media (hover: hover) {
+  button.text:not(.name):enabled:hover { background-color: color-mix(in srgb, var(--fg) 6%, transparent); }
+}
 .clip { display: block; width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .done { text-decoration: line-through; color: var(--muted); }
 .muted { color: var(--muted); font-size: 0.85rem; line-height: 1.55; }
@@ -169,9 +174,18 @@ nav.menu [data-dot]::after { content: ''; position: absolute; top: 0.4rem; left:
 .top { position: sticky; top: 0; z-index: 2; margin: -1rem 0 0; padding: 1rem 0 0.5rem; background: var(--bg); }
 .bar { display: flex; gap: 0.5rem; }
 .bar select { flex: 1; min-width: 0; }
-.options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.4rem; margin-top: 0.4rem; }
-.options label { display: flex; align-items: center; gap: 0.3rem; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding-left: 0.5rem; color: var(--muted); }
-.options select { border: 0; flex: 1; width: 0; height: calc(var(--control) - 4px); padding: 0 0.25rem; font-size: 0.85rem; }
+@media (hover: hover) {
+  .page-chat select:enabled:hover {
+    background: color-mix(in srgb, var(--fg) 5%, var(--surface));
+    border-color: color-mix(in srgb, var(--fg) 18%, var(--line));
+  }
+}
+.options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 0.5rem; margin-top: 0.4rem; }
+.options label { display: grid; align-items: center; }
+.options label > * { grid-area: 1 / 1; }
+.options .icon { z-index: 1; padding-left: 0.75rem; pointer-events: none; }
+.options select { width: 100%; padding-inline: max(0.5rem, 100% - 6.5rem) 0.5rem; text-align-last: right; font-size: 0.85rem; }
+.options select:disabled { opacity: 0.6; }
 .talk { display: flex; flex-direction: column; gap: 1.25rem; margin: 1rem 0 0.5rem; }
 .mine { align-self: flex-end; max-width: 85%; padding: 0.6rem 0.9rem; border-radius: 1rem 1rem 0.25rem 1rem; background: color-mix(in srgb, var(--accent) 14%, transparent); white-space: pre-wrap; overflow-wrap: anywhere; }
 .reply { min-width: 0; overflow-wrap: anywhere; line-height: 1.6; }
@@ -540,7 +554,7 @@ input[type='checkbox'].tick { appearance: none; -webkit-appearance: none; width:
 @media (hover: hover) { input[type='checkbox'].tick:hover { background-color: color-mix(in srgb, var(--pri, var(--muted)) 25%, transparent); } }
 input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); background: var(--pri, var(--accent)) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.6 8.4l2.9 2.9 5.9-6.6'/%3E%3C/svg%3E") center / 100% no-repeat; }
 .flag { display: inline-flex; align-items: center; gap: 0.2rem; color: var(--pri); }
-.text.task { display: flex; flex-direction: column; align-items: flex-start; white-space: normal; height: auto; min-width: 0; }
+.text.task { gap: 0.1rem; display: flex; flex-direction: column; align-items: flex-start; white-space: normal; height: auto; min-width: 0; }
 .task > span { overflow-wrap: anywhere; }
 .task small { display: flex; flex-wrap: wrap; gap: 0 0.6rem; font-size: 0.72rem; font-weight: 400; }
 .details { padding: 0.25rem 0 0.75rem; }
@@ -615,7 +629,7 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
 @media (min-width: 1000px) and (min-width: 52rem) and (hover: hover) {
   nav.menu a:not([aria-current]):hover, .segment button:not([aria-pressed='true']):hover,
   .habitrow:not(.head):hover, .inbox .list li:not(.current) a:hover,
-  button.text:not(.name):hover, .month button:not(.picked):hover { background-color: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .month button:not(.picked):hover { background-color: color-mix(in srgb, var(--accent) 7%, transparent); }
   main :is(.more, .headline, .waits, .what a, .needs a):hover { text-decoration: underline; text-underline-offset: 0.18em; }
 }
 @media (min-width: 1310px) and (min-width: 52rem) {

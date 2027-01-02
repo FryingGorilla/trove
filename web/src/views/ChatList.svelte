@@ -1,9 +1,9 @@
 <script>
-  import { Trash2 } from '@lucide/svelte';
+  import { SquarePen, Trash2 } from '@lucide/svelte';
   import { chat, loadChats, open, remove } from '../lib/chat.svelte.js';
   import { ago } from '../lib/ago.js';
 
-  let { onopen = () => {} } = $props();
+  let { onopen = () => {}, onnew } = $props();
 
   let find = $state('');
   let tidying = $state(false);
@@ -33,6 +33,11 @@
 
 <div class="head">
   <h2>Earlier chats</h2>
+  {#if onnew}
+    <button type="button" class="quiet start" onclick={onnew} aria-label="New chat" title="New chat">
+      <SquarePen size={17} /><span>New chat</span>
+    </button>
+  {/if}
   <button type="button" class="small quiet" onclick={() => (tidying = !tidying)}>{tidying ? 'Done' : 'Edit'}</button>
 </div>
 {#if chat.chats.length > 8}<input type="search" bind:value={find} placeholder="Find a chat" aria-label="Find a chat" />{/if}
@@ -54,11 +59,17 @@
   .head {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    gap: 0.35rem;
+    container-type: inline-size;
     margin-bottom: 0.25rem;
   }
   .head h2 {
     margin: 0;
+  }
+  .head button:last-child { margin-left: auto; }
+  .head .start { color: var(--fg); padding-inline: 0.5rem; }
+  @container (max-width: 18rem) {
+    .start span { display: none; }
   }
   input {
     margin-bottom: 0.5rem;
@@ -67,7 +78,6 @@
     flex-direction: column;
     align-items: stretch;
     gap: 0.1rem;
-    padding-block: 0.4rem;
   }
   .current .clip:first-child {
     color: var(--accent);
