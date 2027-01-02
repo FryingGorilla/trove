@@ -20,6 +20,7 @@
   import { api, request, status } from '../lib/api.svelte.js';
   import { cache } from '../lib/cache.svelte.js';
   import { size } from '../lib/ago.js';
+  import Loading from './Loading.svelte';
 
   let { refresh } = $props();
 
@@ -33,13 +34,69 @@
   }
   let path = $state(fromHash());
   const key = (folder) => folder ? '/' + folder : '';
-  const entries = $derived(cache.files[key(path)] ?? null);
+  // For a quick folder change, swap the breadcrumb and contents together.
+  // Never let an action on the old rows operate in the new folder.
+  let loadProblem = $state('');
+  let previous = $state(null);
+  const showing = $derived(previous ?? path);
+  const entries = $derived(cache.files[key(showing)] ?? null);
+  const pending = $derived(previous !== null || (entries === null && !loadProblem));
+  $effect(() => {
+    if (previous === null) return;
+    const timer = setTimeout(() => previous = null, 180);
+    return () => clearTimeout(timer);
+  });
   let total = $state(null);
   let menu = $state(null);
+  // Anchor the overlay to its button. Open above it when the navigation
+  // bar or the bottom of the window is in the way.
+  function actions(panel) {
+    const trigger = panel.previousElementSibling;
+    function fit() {
+      const button = trigger.getBoundingClientRect();
+      const nav = document.querySelector('nav.menu')?.getBoundingClientRect();
+      // WebView can report a temporarily enlarged window during insertion.
+      const bottom = document.documentElement.clientHeight - (nav?.top > 0 ? nav.height : 0);
+      const above = button.top - 10;
+      const below = bottom - button.bottom - 10;
+      const height = panel.scrollHeight + 2;
+      if (Math.max(above, below) < height && button.left > panel.offsetWidth + 10) {
+        // A short landscape window can fit the whole list beside the button.
+        const top = Math.max(6, Math.min(bottom - 6 - height, button.top + (button.height - height) / 2));
+        panel.style.inset = (top - button.top) + 'px calc(100% + 0.25rem) auto auto';
+        panel.style.maxHeight = (bottom - 12) + 'px';
+      } else {
+        const up = below < height && above > below;
+        panel.style.inset = up ? 'auto 0 calc(100% + 0.25rem) auto' : 'calc(100% + 0.25rem) 0 auto auto';
+        panel.style.maxHeight = Math.max(0, up ? above : below) + 'px';
+      }
+    }
+    function outside(event) {
+      if (!panel.parentElement.contains(event.target)) menu = null;
+    }
+    function escape(event) {
+      if (event.key === 'Escape') {
+        menu = null;
+        trigger.focus({ preventScroll: true });
+      }
+    }
+    fit();
+    window.addEventListener('resize', fit);
+    document.addEventListener('scroll', fit);
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('focusin', outside);
+    document.addEventListener('keydown', escape);
+    return () => {
+      window.removeEventListener('resize', fit);
+      document.removeEventListener('scroll', fit);
+      document.removeEventListener('pointerdown', outside, true);
+      document.removeEventListener('focusin', outside);
+      document.removeEventListener('keydown', escape);
+    };
+  }
   let over = $state(false);
   let listing = $state(null);
   const destination = $derived(listing?.folder === path && listing.id ? listing : null);
-  let loadProblem = $state('');
   let picker;
   let problem = $state('');
   let trashOpen = $state(false);
@@ -50,7 +107,7 @@
 
   const q = (p) => encodeURIComponent(p);
   const join = (a, b) => (a ? `${a}/${b}` : b);
-  const raw = (name) => `/api/files/raw?path=${q(join(path, name))}`;
+  const raw = (name) => `/api/files/raw?path=${q(join(showing, name))}`;
 
   // A later refresh or navigation retires the earlier request, including
   // any late failure that would otherwise send us back to the top.
@@ -71,11 +128,13 @@
     listings;
     const folder = path;
     read(`files?path=${q(folder)}`, (found, headers) => {
+      previous = null;
       loadProblem = '';
       listing = { folder, id: headers.get('x-directory') };
       if (menu && !found.some((entry) => entry.name === menu)) menu = null;
       cache.files[key(folder)] = found.sort((a, b) => b.folder - a.folder || a.name.localeCompare(b.name, undefined, { numeric: true }));
     }, (error) => {
+      previous = null;
       listing = null;
       if (error.status === 404 && folder && path === folder) go('');
       else loadProblem = error.message;
@@ -106,6 +165,7 @@
     if (path === to) return;
     if (collision && !batch?.file) decide('left');
     listing = null;
+    previous = entries && !cache.files[key(to)] && !loadProblem ? showing : null;
     path = to;
     menu = null;
     problem = loadProblem = '';
@@ -312,7 +372,7 @@
   const date = (seconds) => new Date(seconds * 1000).toLocaleDateString(undefined, local({ day: 'numeric', month: 'short', year: 'numeric' }));
   const deletedAt = (seconds) => new Date(seconds * 1000).toLocaleString(undefined, local({ day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }));
   const dav = `${location.origin}/dav/`;
-  const parts = $derived(path ? path.split('/') : []);
+  const parts = $derived(showing ? showing.split('/') : []);
 
   let davBox = $state(null);
   let davSaid = $state('');
@@ -338,12 +398,12 @@
 
 <svelte:window onhashchange={() => location.hash.startsWith('#files') && navigate(fromHash())} />
 
-<div class="row top-row">
+<div class={['row', 'top-row', { pending: !busy && !destination }]}>
   <button class="primary" disabled={busy || !destination} onclick={() => picker.click()}><Upload size={16} />Upload</button>
   <input type="file" multiple bind:this={picker} disabled={busy || !destination} onclick={() => pickedIn = destination} onchange={picked} hidden />
-  <button onclick={makeFolder} disabled={busy}><FolderPlus size={16} />New folder</button>
+  <button onclick={makeFolder} disabled={busy || pending}><FolderPlus size={16} />New folder</button>
   <span class="spacer"></span>
-  {#if total}<span class="muted">{total.incomplete ? 'At least ' : ''}{size(total.bytes)} in use</span>{/if}
+  <span class="muted usage">{#if total}{total.incomplete ? 'At least ' : ''}{size(total.bytes)} in use{/if}</span>
 </div>
 
 <dialog bind:this={dialog} aria-labelledby="taken" oncancel={answer}>
@@ -416,7 +476,7 @@
     </div>
   {/if}
 
-  <ul class="entries">
+  <ul class="entries" inert={previous !== null} aria-busy={pending}>
     {#each entries ?? [] as entry, i (entry.name)}
       {const Icon = $derived(entry.folder ? Folder : icon(entry.name))}
       {#snippet details()}
@@ -431,28 +491,28 @@
           {:else}
             <a class="text name" aria-label={entry.name} aria-describedby="file-info-{i}" href={raw(entry.name)} target="_blank" rel="noopener noreferrer">{@render details()}</a>
           {/if}
-          <button class="ghost square" aria-label="Actions for {entry.name}" aria-expanded={menu === entry.name} onclick={() => (menu = menu === entry.name ? null : entry.name)}><EllipsisVertical size={16} /></button>
-        </div>
-        {#if menu === entry.name}
-          <div class="row actions-row">
-            <span class="muted mobile-date">Modified {date(entry.modified)}</span>
-            {#if !entry.folder}<a class="button small" href={raw(entry.name)} download={entry.name}><Download size={15} />Download</a>{/if}
-            <button class="small" disabled={busy} onclick={() => move(entry, true)}><Pencil size={15} />Rename</button>
-            <button class="small" disabled={busy} onclick={() => move(entry, false)}><FolderInput size={15} />Move</button>
-            <button class="small danger" disabled={busy} onclick={() => remove(entry)}><Trash2 size={15} />Delete</button>
+          <div class="more-actions">
+            <button class="ghost square" aria-label="Actions for {entry.name}" aria-expanded={menu === entry.name} onclick={() => (menu = menu === entry.name ? null : entry.name)}><EllipsisVertical size={16} /></button>
+            {#if menu === entry.name}
+              <div class="actions-row" role="group" aria-label="Actions for {entry.name}" {@attach actions}>
+                <span class="muted mobile-date">Modified {date(entry.modified)}</span>
+                {#if !entry.folder}<a class="button" href={raw(entry.name)} download={entry.name} onclick={() => menu = null}><Download size={16} />Download</a>{/if}
+                <button disabled={busy} onclick={() => move(entry, true)}><Pencil size={16} />Rename</button>
+                <button disabled={busy} onclick={() => move(entry, false)}><FolderInput size={16} />Move</button>
+                <button class="danger" disabled={busy} onclick={() => remove(entry)}><Trash2 size={16} />Delete</button>
+              </div>
+            {/if}
           </div>
-        {/if}
+        </div>
       </li>
     {:else}
-      {#if !loadProblem}
+      {#if entries === null && !loadProblem}
+        <li class="skeleton-row"><Loading label="Loading files" /></li>
+      {:else if !loadProblem}
         <li class="muted empty-note">
-          {#if entries === null}
-            Loading…
-          {:else}
-            <FolderOpen size={32} strokeWidth={1.5} />
-            <strong>This folder is empty</strong>
-            <span>Drop files here or choose Upload.</span>
-          {/if}
+          <FolderOpen size={32} strokeWidth={1.5} />
+          <strong>This folder is empty</strong>
+          <span>Drop files here or choose Upload.</span>
         </li>
       {/if}
     {/each}
@@ -536,6 +596,17 @@
     flex: 1 1 13rem;
     min-width: 0;
   }
+  @media (max-width: 29rem) {
+    /* The folder size can take longer than the listing. */
+    .usage { flex-basis: 100%; min-height: 1.55em; }
+  }
+  .top-row.pending button:disabled {
+    transition: opacity 0.1s 0.18s;
+  }
+  .entries .skeleton-row {
+    padding: 0.5rem;
+    border: 0;
+  }
   .drop.over {
     outline: 2px dashed var(--accent);
     outline-offset: -6px;
@@ -605,20 +676,42 @@
     width: 6.5rem;
     text-align: right;
   }
-  .mobile-date {
-    display: none;
+  .more-actions {
+    position: relative;
+    display: flex;
   }
-  @media (max-width: 34rem) {
-    .about .when {
-      display: none;
+  .actions-row {
+    position: absolute;
+    inset: 100% 0 auto auto;
+    z-index: 4;
+    display: grid;
+    width: min(13.5rem, 80vw);
+    padding: 0.3rem;
+    border: 1px solid var(--line);
+    border-radius: 0.75rem;
+    background: var(--surface);
+    box-shadow: 0 0.4rem 1.5rem rgb(0 0 0 / 0.2);
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  .actions-row :is(button, a) {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 0.7rem;
+    font-size: 0.9rem;
+    border: 0;
+  }
+  @media (hover: hover) {
+    .actions-row :is(button:enabled, a):hover {
+      background: color-mix(in srgb, var(--fg) 7%, transparent);
     }
+  }
+  .mobile-date { display: none; }
+  @media (max-width: 34rem) {
+    .about .when { display: none; }
     .mobile-date {
       display: block;
-      flex-basis: 100%;
-    }
-    .actions-row {
-      padding-inline: 0.5rem;
-      justify-content: flex-start;
+      padding: 0.5rem 0.75rem;
     }
   }
   :global(.lucide.folder) {
@@ -626,11 +719,6 @@
   }
   :global(.lucide.plain) {
     color: var(--muted);
-  }
-  @media (min-width: 34.01rem) {
-    .actions-row {
-      justify-content: flex-end;
-    }
   }
   .batch {
     padding-bottom: 0.35rem;
