@@ -61,10 +61,29 @@ async fn today(weather: Weather, google: Google, db: Db) -> Result<Json<Value>> 
     );
     let lessons: school::Settings = get_section(&conn);
     if lessons.in_calendar {
-        agenda.extend(school::days(&conn, date, date).into_iter().map(|(_, l)| {
-            json!({ "kind": "lesson", "title": l.name, "start": l.start, "end": l.end,
-                "room": l.room })
-        }));
+        for (_, schedule) in school::school_days(&conn, date, date) {
+            if school::exams::missing(&schedule) {
+                agenda.push(
+                    json!({"kind":"lesson","title":school::exams::MISSING,"start":"","end":""}),
+                );
+            }
+            for c in schedule.lessons.into_iter().filter(|c| !c.cancelled) {
+                let l = c.lesson;
+                if l.exam {
+                    agenda.retain(|e| {
+                        e["exam"] == true
+                            || !school::exams::same(
+                                &l.name,
+                                &l.start,
+                                e["title"].as_str().unwrap_or_default(),
+                                e["start"].as_str().unwrap_or_default(),
+                            )
+                    });
+                }
+                agenda.push(json!({ "kind": "lesson", "exam": l.exam, "title": l.label(), "start": l.start, "end": l.end,
+                    "room": l.room, "teacher": l.teacher }));
+            }
+        }
     }
 
     // Open tasks that are due, the overdue first.

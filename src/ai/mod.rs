@@ -11,7 +11,7 @@ mod work;
 mod write;
 pub(crate) use chats::{ASKS, MODULE, READY, tidy};
 pub(crate) use local::{Host, Local};
-pub(crate) use tools::{download, public_addresses};
+pub(crate) use tools::{download, download_bytes, public_addresses};
 pub(crate) use work::inside as in_folder;
 
 use std::future::Future;

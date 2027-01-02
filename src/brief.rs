@@ -205,6 +205,32 @@ fn gather(conn: &Connection, forecast: Option<&Value>, outside: &[Found]) -> Res
                 "from": "school" }),
         ));
     }
+    let school = school::summary(conn);
+    for l in school["lessons_next_two_weeks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["exam"] == true && l["day"].as_str().unwrap_or_default() <= week.as_str())
+    {
+        let name = l["lesson"].as_str().unwrap_or_default();
+        let start = l["start"].as_str().unwrap_or_default();
+        found.retain(|s| {
+            s.what["day"] != l["day"]
+                || s.what["exam"] == true
+                || !school::exams::same(
+                    name,
+                    start,
+                    s.what["event"].as_str().unwrap_or_default(),
+                    s.what["start"].as_str().unwrap_or_default(),
+                )
+        });
+        found.push(source(
+            format!("exam:{}", short(&l.to_string())),
+            "#school",
+            json!({ "event": name, "exam": true, "day": l["day"], "start": start,
+                "end": l["end"], "room": l["room"], "teacher": l["teacher"] }),
+        ));
+    }
     // Worked out here: a model is apt to miss it.
     for (day, a, b) in overlaps(&found) {
         found.push(source(
@@ -254,7 +280,6 @@ fn gather(conn: &Connection, forecast: Option<&Value>, outside: &[Found]) -> Res
         ));
     }
 
-    let school = school::summary(conn);
     if let Some(off) = school["next_days_off"].as_object() {
         let from = off.get("from").and_then(Value::as_str).unwrap_or_default();
         found.push(source(

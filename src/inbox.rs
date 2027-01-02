@@ -1040,10 +1040,13 @@ impl Proposal {
     fn holds(&self, plan: &Plan, today: &str) -> bool {
         let known = [&plan.events, &plan.tasks, &plan.done];
         !self.over(today)
-            && !known
-                .into_iter()
-                .flatten()
-                .any(|k| self.is(&k.title, &k.day, 9))
+            && !known.into_iter().flatten().any(|k| {
+                self.is(&k.title, &k.day, 9)
+                    || self.kind == "event"
+                        && self.day == k.day
+                        && k.title.ends_with(" arvestus")
+                        && crate::school::exams::same(&k.title, &k.start, &self.title, &self.start)
+            })
     }
 }
 
@@ -1160,6 +1163,18 @@ impl Inbox {
                     start: h.start,
                 }),
         );
+        if let (Some(from), Some(to)) = (day(&today), day(&until)) {
+            for (d, l) in crate::school::days(&conn, from, to)
+                .into_iter()
+                .filter(|(_, l)| l.exam)
+            {
+                events.push(Planned {
+                    title: format!("{} arvestus", l.name),
+                    day: d.to_string(),
+                    start: l.start,
+                });
+            }
+        }
         let rows = |sql: &str| -> rusqlite::Result<Vec<Planned>> {
             conn.prepare(sql)?
                 .query_map([], |r| {

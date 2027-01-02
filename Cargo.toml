@@ -34,6 +34,7 @@ async-imap = { version = "0.12", default-features = false, features = ["runtime-
 mail-parser = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
+calamine = "0.41.0"
 
 [profile.release]
 # Full LTO made a rebuild 21 s instead of 5, to save a tenth of the size.

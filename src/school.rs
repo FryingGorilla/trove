@@ -6,6 +6,8 @@
 //! you paste them in. They are sent only to *.ope.ee. Every other way in wants you
 //! there, for a PIN or a check for robots, so Trove never tries: it renews its
 //! session the way the browser does, with "log me in automatically".
+pub mod exams;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -168,6 +170,7 @@ impl Section for Settings {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct Lesson {
     /// 0 is Monday.
     pub weekday: u8,
@@ -175,9 +178,8 @@ pub struct Lesson {
     pub start: String,
     pub end: String,
     pub name: String,
-    #[serde(default)]
+    pub exam: bool,
     pub teacher: String,
-    #[serde(default)]
     pub room: String,
 }
 
@@ -186,11 +188,19 @@ impl Lesson {
         format!("{}|{}", self.name, self.teacher)
     }
 
+    pub fn label(&self) -> String {
+        if self.exam {
+            format!("Exam · {}", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+
     /// The lesson and where it is.
     pub fn title(&self) -> String {
         match self.room.is_empty() {
-            true => self.name.clone(),
-            false => format!("{} · {}", self.name, self.room),
+            true => self.label(),
+            false => format!("{} · {}", self.label(), self.room),
         }
     }
 }
@@ -355,6 +365,7 @@ fn lessons(page: &str) -> Vec<Lesson> {
                     start,
                     end,
                     name: part(item, ".name"),
+                    exam: false,
                     teacher: part(item, ".teacher"),
                     room: part(item, ".room"),
                 });
@@ -364,19 +375,25 @@ fn lessons(page: &str) -> Vec<Lesson> {
     found
 }
 
-/// The current period's number and name from the timetable page.
-fn period(page: &str) -> Option<(String, String)> {
+/// The selected template first, then any others on the timetable page.
+fn periods(page: &str) -> Vec<(String, String)> {
     let page = Html::parse_document(page);
     let options = select("select[name=tpl] option");
-    let chosen = page
-        .select(&options)
-        .find(|o| o.value().attr("selected").is_some())
-        .or_else(|| page.select(&options).next())?;
-    let value = chosen.value().attr("value")?;
-    value
-        .chars()
-        .all(|c| c.is_ascii_digit())
-        .then(|| (value.to_string(), words(chosen)))
+    let mut all = Vec::new();
+    for option in page.select(&options) {
+        let Some(id) = option.value().attr("value") else {
+            continue;
+        };
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+            let item = (id.to_string(), words(option));
+            if option.value().attr("selected").is_some() {
+                all.insert(0, item);
+            } else {
+                all.push(item);
+            }
+        }
+    }
+    all
 }
 
 /// The newest infolehed: title and address.
@@ -441,29 +458,6 @@ async fn page(url: &str) -> std::result::Result<String, String> {
         return Err(format!("{url}: {status}"));
     }
     Ok(body)
-}
-
-async fn timetable(db: &Db, class: &str) -> std::result::Result<(), String> {
-    let (number, name) = period(&page(&format!("{SITE}/tunniplaan")).await?)
-        .ok_or("no period on the timetable page")?;
-    let found = lessons(
-        &page(&format!(
-            "{SITE}/tunniplaan/prindi?tpl={number}&klass={class}"
-        ))
-        .await?,
-    );
-    if found.is_empty() {
-        return Err(format!("no lessons found for {class}"));
-    }
-    let table = Timetable {
-        class: class.into(),
-        period: name,
-        lessons: found,
-        ..Default::default()
-    };
-    let (old, _): (Timetable, _) = cached(&db.lock(), "timetable");
-    let table = table.after(old, chrono::Utc::now().timestamp());
-    keep(db, "timetable", &table)
 }
 
 /// Weeks of assessments replace ordinary lessons.
@@ -535,16 +529,23 @@ async fn infoleht(db: &Db) -> std::result::Result<(), String> {
     }
     let mut sheets = Vec::new();
     let mut changed = Vec::new();
+    let mut notices = exams::notices(&db.lock());
     // All are read again every time: the school adds to one during its week.
     for (title, href) in list.into_iter().take(3) {
         let url = format!("{SITE}{href}");
         let page = page(&url).await?;
         if let Some(written) = written_on(&href) {
             changed.push(changes::read(&page, written));
+            notices.insert(written.to_string(), changes::exams::read(&page, written));
         }
         let text = article(&page);
         sheets.push(Sheet { title, url, text });
     }
+    // A correction still applies after its issue leaves the front page.
+    while notices.len() > 40 {
+        notices.pop_first();
+    }
+    keep(db, "exam_notices", &notices)?;
     keep(db, "changes", &changed)?;
     keep(db, "infoleht", &sheets)
 }
@@ -561,7 +562,7 @@ async fn school_year(db: &Db, class: &str) -> std::result::Result<(), String> {
     if found.is_empty() {
         return Err("no assessment weeks on the school's page".into());
     }
-    keep(db, "assessments", &found)
+    keep(db, &format!("assessments:{class}"), &found)
 }
 
 // Stuudium.
@@ -1509,22 +1510,22 @@ async fn refresh(db: &Db, force: bool) {
     };
     let mut errors: BTreeMap<&str, String> = BTreeMap::new();
     if !settings.class.is_empty() {
+        let class = &settings.class;
+        if old(&format!("assessments:{class}"), 72)
+            && let Err(why) = school_year(db, class).await
+        {
+            errors.insert("School year", why);
+        }
         let (table, _): (Timetable, _) = cached(&db.lock(), "timetable");
-        let moved = table.class != settings.class;
-        if (old("timetable", 3) || moved)
-            && let Err(why) = timetable(db, &settings.class).await
+        if (old(&format!("plans:{class}"), 3) || table.class != *class)
+            && let Err(why) = exams::timetable(db, class).await
         {
             errors.insert("Timetable", why);
         }
-        if (old("infoleht", 1) || old("changes", 1))
+        if (old("infoleht", 1) || old("changes", 1) || old("exam_notices", 1))
             && let Err(why) = infoleht(db).await
         {
             errors.insert("Infoleht", why);
-        }
-        if (old("assessments", 72) || moved)
-            && let Err(why) = school_year(db, &settings.class).await
-        {
-            errors.insert("School year", why);
         }
     }
     if cookie_set && let Err(why) = stuudium(db, &site(db), false).await {
@@ -1596,6 +1597,7 @@ fn correct(conn: &Connection, c: Correction) -> Result<()> {
         .ok_or_else(|| Error::Bad("This lesson has changed. Refresh first.".into()))?;
     if let Some(change) = c.change {
         if !change.valid()
+            || change.lesson.exam != original.lesson.exam
             || change.lesson.weekday != original.lesson.weekday
             || change.lesson.period != original.lesson.period
         {
@@ -1603,9 +1605,20 @@ fn correct(conn: &Connection, c: Correction) -> Result<()> {
                 "Check the lesson and its start and end times".into(),
             ));
         }
+        let mut id = c.id.clone();
+        if id.starts_with("exam-") && change.lesson.start != original.lesson.start {
+            id = format!(
+                "exam-{}-{date}-{}",
+                get_section::<Settings>(conn).class,
+                change.lesson.start
+            );
+            if edits(conn, date, date)?.contains_key(&id) {
+                return Err(Error::Bad("There is already an exam at this time".into()));
+            }
+        }
         conn.execute(
-            "INSERT OR REPLACE INTO school_edits VALUES (?1,?2,?3)",
-            (&c.id, &c.day, json!(change).to_string()),
+            "INSERT INTO school_edits VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET id=?4,change=excluded.change",
+            (&c.id, &c.day, json!(change).to_string(), &id),
         )?;
     } else {
         conn.execute("DELETE FROM school_edits WHERE id=?1", [c.id])?;
@@ -1630,28 +1643,54 @@ pub fn days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate
 
 /// Each school day from `from` to `to`, with what the school changed on it.
 pub fn school_days(conn: &Connection, from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, Day)> {
+    schedule(conn, from, to, to)
+}
+
+// Past the two weeks shown in School, only build days with assessments.
+fn schedule(
+    conn: &Connection,
+    from: NaiveDate,
+    to: NaiveDate,
+    regular_until: NaiveDate,
+) -> Vec<(NaiveDate, Day)> {
     let settings: Settings = get_section(conn);
     let (table, _): (Timetable, _) = cached(conn, "timetable");
-    if settings.class.is_empty() || table.class != settings.class {
+    if settings.class.is_empty() {
         return Vec::new();
     }
     let (sheets, _): (Vec<changes::Sheet>, _) = cached(conn, "changes");
-    let (tests, _): (Vec<Off>, _) = cached(conn, "assessments");
+    let exams = exams::Schedule::load(conn, &settings.class);
     let edits = edits(conn, from, to).unwrap_or_default();
     let mut out = Vec::new();
     let mut date = from;
     while date <= to && out.len() < 400 {
         let text = date.to_string();
-        let mut free = settings.off.iter().chain(&tests);
-        if !free.any(|o| o.from <= text && text <= o.to) {
+        let assessment = exams.week(&text).is_some();
+        let off = settings.off.iter().any(|o| o.from <= text && text <= o.to);
+        // Final-year assessments can overlap the general spring break.
+        if !off && date <= regular_until
+            || assessment
+            || exams.has_entry(&text, &settings.class, &edits)
+        {
             let weekday = date.weekday().num_days_from_monday() as u8;
-            let usual = table.lessons.iter().filter(|l| l.weekday == weekday);
-            let usual: Vec<Lesson> = usual.cloned().collect();
-            let mut day = changes::apply(date, &settings.class, &usual, &settings.hidden, &sheets);
+            let mut day = if off || assessment || table.class != settings.class {
+                Day::default()
+            } else {
+                let usual = table.lessons.iter().filter(|l| l.weekday == weekday);
+                let usual: Vec<Lesson> = usual.cloned().collect();
+                changes::apply(date, &settings.class, &usual, &settings.hidden, &sheets)
+            };
+            exams.apply(date, &settings, &edits, &mut day);
             for item in &mut day.lessons {
+                if item.manual {
+                    continue;
+                }
                 // A room or time change in a later sheet must not move this edit to another group.
                 let old = item.was.as_ref().unwrap_or(&item.lesson);
                 item.id = format!("{}-{date}-{}-{}", settings.class, old.period, old.key());
+                if old.exam {
+                    item.id.push_str(&format!("-exam-{}", old.start));
+                }
                 if let Some(change) = edits.get(&item.id) {
                     item.was.get_or_insert_with(|| item.lesson.clone());
                     item.lesson = change.lesson.clone();
@@ -1824,6 +1863,16 @@ pub fn dated(conn: &Connection, from: &str, to: &str) -> Vec<(Happening, bool)> 
         }
     }
     found.retain(|h| h.day.as_str() >= from && h.day.as_str() <= to);
+    let settings: Settings = get_section(conn);
+    if settings.in_calendar
+        && !found.is_empty()
+        && let (Some(a), Some(b)) = (day(from), day(to))
+    {
+        for (d, l) in days(conn, a, b).into_iter().filter(|(_, l)| l.exam) {
+            let when = d.to_string();
+            found.retain(|h| h.day != when || !exams::same(&l.name, &l.start, &h.title, &h.start));
+        }
+    }
     found.sort_by(|a, b| (&a.day, &a.start).cmp(&(&b.day, &b.start)));
     let verdicts = judged::<bool>(conn, "judged").found;
     let chosen: BTreeMap<String, bool> = conn
@@ -1966,17 +2015,26 @@ pub fn summary(conn: &Connection) -> Value {
     let settings: Settings = get_section(conn);
     let today = calendar::now(conn).date();
     let until = today.checked_add_days(Days::new(14)).unwrap_or(today);
-    let lessons: Vec<Value> = days(conn, today, until)
-        .into_iter()
-        .map(|(d, l)| {
-            json!({ "day": d.to_string(), "start": l.start, "end": l.end,
-                "lesson": l.name, "teacher": l.teacher, "room": l.room })
-        })
-        .collect();
-    let changed: Vec<Value> = changed_days(conn, today, until)
-        .into_iter()
-        .map(|(d, said)| json!({ "day": d.to_string(), "changes": said }))
-        .collect();
+    let mut lessons = Vec::new();
+    let mut assessments = Vec::new();
+    let mut changed = Vec::new();
+    for (date, schedule) in school_days(conn, today, until) {
+        let day = date.to_string();
+        let said = differences(&schedule);
+        if !said.is_empty() {
+            changed.push(json!({"day":day,"changes":said}));
+        }
+        if let Some(a) = schedule.assessment {
+            assessments.push(
+                json!({"day":day, "plan_found":!a.source.is_empty(), "possible_times":a.hours}),
+            );
+        }
+        for c in schedule.lessons.into_iter().filter(|c| !c.cancelled) {
+            let l = c.lesson;
+            lessons.push(json!({ "day": day, "start": l.start, "end": l.end,
+                "lesson": l.name, "exam": l.exam, "teacher": l.teacher, "room": l.room }));
+        }
+    }
     let (sheets, _): (Vec<Sheet>, _) = cached(conn, "infoleht");
     let (stuudium, _): (Stuudium, _) = cached(conn, "stuudium");
     let homework: Vec<&Homework> = stuudium
@@ -1992,6 +2050,7 @@ pub fn summary(conn: &Connection) -> Value {
     let later = today.checked_add_days(Days::new(21)).unwrap_or(today);
     let events = happenings(conn, &today.to_string(), &later.to_string());
     json!({ "class": settings.class, "lessons_next_two_weeks": lessons,
+        "assessment_days": assessments,
         "changed_from_the_timetable": changed,
         "calendar_next_three_weeks": events,
         "next_days_off": off, "latest_infoleht": sheets.first(),
@@ -2025,12 +2084,13 @@ fn show_all(conn: &Connection) -> Value {
                 "source": h.source, "maybe": h.maybe, "shown": shown })
         })
         .collect();
-    // This week and the next as they will be, changes included.
+    // This week and next, plus upcoming assessment dates.
     let monday = now - chrono::TimeDelta::days(now.weekday().num_days_from_monday().into());
     let until = monday + chrono::TimeDelta::days(13);
-    let weeks: Vec<Value> = school_days(conn, monday, until)
+    let weeks: Vec<Value> = schedule(conn, monday, monday + Days::new(365), until)
         .into_iter()
-        .map(|(d, day)| json!({ "day": d.to_string(), "lessons": day.lessons, "notes": day.notes }))
+        .filter(|(d, day)| *d <= until || day.assessment.is_some() || day.lessons.iter().any(|c| c.lesson.exam))
+        .map(|(d, day)| json!({ "day": d.to_string(), "lessons": day.lessons, "notes": day.notes, "assessment":day.assessment }))
         .collect();
     let news = match new_timetable(conn) {
         Some((at, _)) => json!({ "at": at, "lessons": table.news(&settings.hidden) }),
@@ -2089,6 +2149,12 @@ async fn events(State(db): State<Db>, Query(range): Query<Range>) -> Result<Json
     };
     let mut found: Vec<Value> = Vec::new();
     for (date, day) in lessons {
+        if exams::missing(&day) {
+            found.push(
+                json!({"id":format!("assessment-{date}"), "day":date.to_string(),
+                "title": exams::MISSING, "assessment":day.assessment, "start":"","end":""}),
+            );
+        }
         found.extend(day.lessons.iter().map(|c| {
             let l = &c.lesson;
             json!({ "id": c.id, "lesson": l, "manual":c.manual, "title": l.title(),
@@ -2166,6 +2232,7 @@ fn routes() -> Router<Db> {
         .route("/api/school/choose", post(choose))
         .route("/api/school/lesson", post(revise))
         .route("/api/school/homework", post(add_work))
+        .route("/api/school/exams", post(exams::add))
         .route(addon::DOOR, get(needed).put(sign_in))
 }
 

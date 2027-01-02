@@ -1,5 +1,7 @@
 //! Temporary timetable changes. Keep the wording until we know the pupil's
 //! timetable, including which of the parallel groups they don't attend.
+pub mod exams;
+
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
@@ -12,6 +14,7 @@ use crate::school::{Lesson, clock, select};
 pub struct Day {
     pub lessons: Vec<Changed>,
     pub notes: Vec<String>,
+    pub assessment: Option<crate::school::exams::Assessment>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -551,7 +554,7 @@ fn bells(weekday: u8, period: u8) -> Option<(&'static str, &'static str)> {
 }
 
 impl Changed {
-    fn new(lesson: Lesson) -> Self {
+    pub(crate) fn new(lesson: Lesson) -> Self {
         Self {
             lesson,
             was: None,
@@ -916,7 +919,7 @@ pub fn apply(
         let original: Vec<_> = usual.iter().filter(|l| l.period == n).cloned().collect();
         let mut day = Day {
             lessons: original.iter().cloned().map(Changed::new).collect(),
-            notes: vec![],
+            ..Default::default()
         };
         if let Some((_, line)) = off.filter(|(i, _)| *i <= issue) {
             for item in &mut day.lessons {
@@ -994,6 +997,7 @@ mod tests {
             name: name.into(),
             teacher: teacher.into(),
             room: "406".into(),
+            exam: false,
         }
     }
 

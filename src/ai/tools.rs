@@ -788,16 +788,20 @@ fn read(db: &Db, section: &str) -> Result<String, String> {
     if let Some(rows) = dump.pointer_mut("/notes").and_then(Value::as_array_mut) {
         rows.retain(|n| n["deleted"] == "");
     }
-    let mut text = serde_json::to_string(&dump).map_err(|e| e.to_string())?;
     if section == "calendar" {
         let school = crate::school::summary(&db.lock());
-        text.push_str(&format!(
-            "\nSchool lessons, next two weeks (fixed, busy): {}",
-            school["lessons_next_two_weeks"]
-        ));
-        let events = &school["calendar_next_three_weeks"];
-        text.push_str(&format!("\nStuudium calendar, next three weeks: {events}"));
+        let lessons = &school["lessons_next_two_weeks"];
+        if let Some(rows) = dump
+            .pointer_mut("/tables/events")
+            .and_then(Value::as_array_mut)
+        {
+            rows.retain(|e| !crate::school::exams::listed(lessons, e));
+        }
+        dump["school_lessons_and_exams_next_two_weeks_fixed"] = lessons.clone();
+        dump["assessment_days"] = school["assessment_days"].clone();
+        dump["stuudium_next_three_weeks"] = school["calendar_next_three_weeks"].clone();
     }
+    let text = serde_json::to_string(&dump).map_err(|e| e.to_string())?;
     Ok(text.chars().take(100_000).collect())
 }
 
@@ -839,6 +843,14 @@ pub async fn public_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>, 
 
 /// Downloads a public address, up to `limit` bytes.
 pub async fn download(url: &str, limit: usize) -> Result<(reqwest::StatusCode, String), String> {
+    let (status, body) = download_bytes(url, limit).await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+pub async fn download_bytes(
+    url: &str,
+    limit: usize,
+) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
     let mut url = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
     for _ in 0..4 {
         if !["http", "https"].contains(&url.scheme()) {
@@ -878,7 +890,8 @@ pub async fn download(url: &str, limit: usize) -> Result<(reqwest::StatusCode, S
                 break;
             }
         }
-        return Ok((status, String::from_utf8_lossy(&body).into_owned()));
+        body.truncate(limit);
+        return Ok((status, body));
     }
     Err("too many redirects".into())
 }
@@ -937,6 +950,43 @@ mod tests {
         }
         assert!(public("1.1.1.1".parse().unwrap()));
         assert!(public("2606:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn calendar_gives_the_planner_one_detailed_exam() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        {
+            let conn = db.lock();
+            crate::prefs::write(&conn, "school", &json!({"class":"11a","off":[]})).unwrap();
+            let date = crate::calendar::now(&conn).date();
+            let edit = json!({"lesson":{"exam":true,"name":"Pottery","room":"Blue","start":"10:00","end":"11:30"},"cancelled":false});
+            conn.execute(
+                "INSERT INTO school_edits VALUES (?1,?2,?3)",
+                (
+                    format!("exam-11a-{date}-10:00"),
+                    date.to_string(),
+                    edit.to_string(),
+                ),
+            )
+            .unwrap();
+            for title in ["Pottery exam", "Visit"] {
+                conn.execute(
+                    "INSERT INTO events(title,day,start,end) VALUES (?1,?2,'10:00','11:30')",
+                    (title, date.to_string()),
+                )
+                .unwrap();
+            }
+        }
+        let calendar: Value = serde_json::from_str(&read(&db, "calendar").unwrap()).unwrap();
+        let exams = calendar["school_lessons_and_exams_next_two_weeks_fixed"]
+            .as_array()
+            .unwrap();
+        assert_eq!(exams.len(), 1);
+        assert!(exams[0]["exam"] == true && exams[0]["room"] == "Blue");
+        let events = calendar["tables"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["title"], "Visit");
     }
 
     #[test]
