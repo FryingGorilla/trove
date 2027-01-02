@@ -292,9 +292,10 @@ or dismissed is not made again.
 ## School
 
 For Hugo Treffner Gymnasium: your class's timetable (also in the calendar and the
-planner, around days off), the infoleht, and from Stuudium your homework, grades,
+planner, around days off), the infoleht, and from Stuudium your homework,
 messages and calendar. New homework becomes a task with its due day (switch it
-off under the timetable); a task you delete is not made again. Pick a model under "What concerns you" and it hides the
+off under Homework). A task you delete is not made again. Pick a model under
+"What concerns you" and it hides the
 calendar entries meant for others and adds each new infoleht's dates; ones that
 may not be yours are shown but not counted as busy. Stuudium has no personal API,
 so Trove reads the pages with the cookies of your signed-in browser. Check that

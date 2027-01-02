@@ -26,14 +26,33 @@ use crate::{calendar, habits, inbox, memory, news, school};
 pub const MODULE: Module = Module {
     name: "brief",
     // What you waved away, so that it stays away.
-    migrations: &["CREATE TABLE brief_hidden (
+    migrations: &[
+        "CREATE TABLE brief_hidden (
         key TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         less INTEGER NOT NULL,
-        at TEXT NOT NULL DEFAULT (datetime('now')))"],
+        at TEXT NOT NULL DEFAULT (datetime('now')))",
+        "ALTER TABLE brief_hidden ADD COLUMN earlier TEXT;
+         UPDATE brief_hidden SET earlier='earlier:' || hex(randomblob(16));
+         INSERT OR IGNORE INTO secrets(key,value)
+            SELECT 'brief.before_grade_removal',value FROM secrets WHERE key='brief.latest'",
+    ],
     tables: &[],
     routes: Router::new,
 };
+
+// Generated titles could mix sources even when the item names a primary
+// source. Only feedback verified against a grade-free briefing has safe titles.
+const FEEDBACK_WITH_PROVENANCE: &str = "key NOT GLOB 'grade:*' AND earlier IS NULL";
+
+fn less_prompt(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(&format!(
+        "SELECT title FROM brief_hidden WHERE less AND {FEEDBACK_WITH_PROVENANCE}
+                          ORDER BY at DESC LIMIT 20"
+    ))?
+    .query_map([], |r| r.get(0))?
+    .collect()
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -83,6 +102,8 @@ struct Briefing {
     made: String,
     headline: String,
     items: Vec<Item>,
+    // Older headlines and items may repeat grade details without a grade key.
+    grades_omitted: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -299,18 +320,6 @@ fn gather(conn: &Connection, forecast: Option<&Value>, outside: &[Found]) -> Res
             ));
         }
     }
-    for g in school["recent_grades"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(5)
-    {
-        found.push(source(
-            format!("grade:{}", short(&g.to_string())),
-            "#school",
-            json!({ "school_grade": g }),
-        ));
-    }
     if let Some(url) = school["latest_infoleht"]["url"].as_str() {
         let sheet = &school["latest_infoleht"];
         found.push(source(
@@ -522,10 +531,7 @@ impl Brief {
                     prompt.push_str(&format!("About them: {}\n", entry.text));
                 }
             }
-            let less: Vec<String> = conn
-                .prepare("SELECT title FROM brief_hidden WHERE less ORDER BY at DESC LIMIT 20")
-                .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
-                .map_err(|e| e.to_string())?;
+            let less = less_prompt(&conn).map_err(|e| e.to_string())?;
             if !less.is_empty() {
                 prompt.push_str(&format!(
                     "They asked to see less of things like these: {}\n",
@@ -560,6 +566,7 @@ impl Brief {
             made: calendar::now(&conn).format("%Y-%m-%d %H:%M").to_string(),
             headline: cut(&found.headline, 300),
             items: items(found.items, &sources),
+            grades_omitted: true,
         };
         let text = serde_json::to_string(&briefing).map_err(|e| e.to_string())?;
         keep_secret(&conn, "brief.latest", &text).map_err(|_| "cannot keep it".to_string())
@@ -605,7 +612,17 @@ async fn show(State(db): State<Db>) -> Result<Json<Value>> {
         .items
         .retain(|i| !hidden.exists([&i.key]).unwrap_or(false));
     let less: Vec<Value> = conn
-        .prepare("SELECT key, title FROM brief_hidden WHERE less ORDER BY at DESC")?
+        .prepare(&format!(
+            "SELECT coalesce(earlier,key), CASE
+                WHEN {FEEDBACK_WITH_PROVENANCE} THEN brief_hidden.title
+                WHEN news_items.title IS NOT NULL THEN 'News · ' || substr(news_items.title,1,120)
+                ELSE 'Earlier hidden item · ' || at END
+             FROM brief_hidden LEFT JOIN news_items
+                ON earlier IS NOT NULL AND key GLOB 'news:*'
+                AND news_items.id=cast(substr(key,6) AS INTEGER)
+                AND news_items.published <= unixepoch(at)
+             WHERE less AND key NOT GLOB 'grade:*' ORDER BY at DESC"
+        ))?
         .query_map([], |r| {
             Ok(json!({ "key": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)? }))
         })?
@@ -613,7 +630,10 @@ async fn show(State(db): State<Db>) -> Result<Json<Value>> {
     let ready = model(&conn).is_set();
     Ok(Json(json!({
         "settings": settings,
-        "brief": (briefing.at > 0).then_some(briefing),
+        "brief": (briefing.at > 0 && briefing.grades_omitted).then(|| json!({
+            "at": briefing.at, "made": briefing.made,
+            "headline": briefing.headline, "items": briefing.items,
+        })),
         "model": ready,
         "error": secret(&conn, "brief.error"),
         "less": less,
@@ -635,13 +655,23 @@ async fn hide(State(db): State<Db>, Json(h): Json<Hide>) -> Result<StatusCode> {
         return Err(Error::Bad("too long".into()));
     }
     let conn = db.lock();
+    let briefing = latest(&conn);
+    let current = briefing.grades_omitted
+        && briefing
+            .items
+            .iter()
+            .any(|i| i.key == h.key && i.title == h.title);
     conn.execute(
-        "INSERT OR REPLACE INTO brief_hidden (key, title, less) VALUES (?1, ?2, ?3)",
-        (h.key, h.title, h.less),
+        "INSERT OR REPLACE INTO brief_hidden (key, title, less, earlier)
+         VALUES (?1, ?2, ?3, CASE WHEN NOT ?4 THEN 'earlier:' || hex(randomblob(16)) END)",
+        (h.key, h.title, h.less, current),
     )?;
     // News and homework move on; what was waved away need not be kept for ever.
     conn.execute(
-        "DELETE FROM brief_hidden WHERE at < datetime('now', '-60 days') AND NOT less",
+        &format!(
+            "DELETE FROM brief_hidden WHERE at < datetime('now', '-60 days') AND NOT less
+                  AND {FEEDBACK_WITH_PROVENANCE}"
+        ),
         [],
     )?;
     Ok(StatusCode::NO_CONTENT)
@@ -653,8 +683,10 @@ struct Which {
 }
 
 async fn unhide(State(db): State<Db>, Query(which): Query<Which>) -> Result<StatusCode> {
-    db.lock()
-        .execute("DELETE FROM brief_hidden WHERE key = ?1", [which.key])?;
+    db.lock().execute(
+        "DELETE FROM brief_hidden WHERE key = ?1 OR earlier = ?1",
+        [which.key],
+    )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -680,6 +712,165 @@ pub fn routes(brief: &Brief) -> Router<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn old_news_preferences_use_article_titles_and_separate_undo_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        db.lock().execute_batch(
+            "INSERT INTO news_sources (id,name,url) VALUES(1,'Studio','https://example.test');
+             INSERT INTO news_items (id,source,guid,url,title,summary,published)
+                VALUES (1,1,'a','https://example.test/a','Clay','',1),
+                       (2,1,'b','https://example.test/b','Paint','',2);
+             INSERT INTO brief_hidden(key,title,less,earlier)
+                VALUES ('news:1','Mixed result',1,'earlier:a'),('news:2','Mixed result',1,'earlier:b')"
+        ).unwrap();
+        let Json(shown) = show(State(db.clone())).await.unwrap();
+        assert!(!shown.to_string().contains("Mixed result"));
+        let clay = shown["less"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["title"] == "News · Clay")
+            .unwrap();
+        unhide(
+            State(db.clone()),
+            Query(Which {
+                key: clay["key"].as_str().unwrap().into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(shown) = show(State(db)).await.unwrap();
+        assert_eq!(
+            shown["less"],
+            json!([{"key":"earlier:b","title":"News · Paint"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_grade_items_stay_in_storage_and_out_of_briefings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, db, _) = crate::app(dir.path()).unwrap();
+        let old = json!({
+            "at": 1, "headline": "A private result came in",
+            "items": [
+                {"kind":"fyi","title":"Private result","why":"Private comment","key":"own:old","link":""},
+                {"kind":"soon","title":"Shape a bowl","why":"Due Friday","key":"homework:old","link":"#school"}
+            ]
+        }).to_string();
+        {
+            let conn = db.lock();
+            keep_secret(&conn, "brief.latest", &old).unwrap();
+            conn.execute_batch(
+                "INSERT INTO brief_hidden (key, title, less, earlier) VALUES
+                 ('grade:old', 'Private result', 1, 'earlier:1'), ('news:old', 'Train opening', 1, 'earlier:2'),
+                 ('own:old', 'Art result: Pass', 1, 'earlier:3'), ('own:other', 'An unrelated old title', 1, 'earlier:4'),
+                 ('homework:mixed', 'Pottery: got a 4 and must redo the bowl', 1, 'earlier:5')",
+            )
+            .unwrap();
+            let due = calendar::now(&conn).date().to_string();
+            let cache = json!({
+                "homework": [{"subject":"Pottery","due":due,"text":"Shape a bowl"}],
+                "grades": [{"subject":"Pottery","grade":"Pass","note":"Private comment","day":due}]
+            });
+            conn.execute(
+                "INSERT INTO school_cache VALUES ('stuudium', ?1, 1)",
+                [cache.to_string()],
+            )
+            .unwrap();
+            let sources = gather(&conn, None, &[]).unwrap();
+            assert!(less_prompt(&conn).unwrap().is_empty());
+            assert!(sources.iter().any(|s| s.what["homework"] == "Shape a bowl"));
+            assert!(
+                sources.iter().all(
+                    |s| !s.key.starts_with("grade:") && !s.what.to_string().contains("Private")
+                )
+            );
+        }
+        let Json(shown) = show(State(db.clone())).await.unwrap();
+        assert!(!shown.to_string().contains("Private"));
+        assert!(!shown.to_string().contains("Art result: Pass"));
+        assert!(shown["brief"].is_null());
+        let feedback = shown["less"].as_array().unwrap();
+        assert_eq!(feedback.len(), 4);
+        assert!(feedback.iter().all(|row| {
+            row["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("Earlier hidden item · ")
+        }));
+        assert!(
+            feedback
+                .iter()
+                .all(|row| row["key"].as_str().unwrap().starts_with("earlier:"))
+        );
+        {
+            let conn = db.lock();
+            assert_eq!(secret(&conn, "brief.latest"), old);
+            let historic: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM brief_hidden WHERE key GLOB 'own:*'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(historic, 2);
+            let mixed: String = conn
+                .query_row(
+                    "SELECT title FROM brief_hidden WHERE key='homework:mixed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(mixed, "Pottery: got a 4 and must redo the bowl");
+            let fresh = json!({
+                "at": 2, "grades_omitted": true, "headline": "An assignment is due",
+                "items": [
+                    {"kind":"soon","title":"Shape a bowl","why":"Due Friday","key":"homework:old","link":"#school"},
+                    {"kind":"fyi","title":"Prepare the studio","why":"Morning plan","key":"own:fresh","link":""}
+                ]
+            });
+            keep_secret(&conn, "brief.latest", &fresh.to_string()).unwrap();
+        }
+        let Json(shown) = show(State(db.clone())).await.unwrap();
+        assert_eq!(shown["brief"]["items"][0]["title"], "Shape a bowl");
+        hide(
+            State(db.clone()),
+            Json(Hide {
+                key: "own:fresh".into(),
+                title: "Prepare the studio".into(),
+                less: true,
+            }),
+        )
+        .await
+        .unwrap();
+        let Json(shown) = show(State(db.clone())).await.unwrap();
+        assert!(
+            shown["less"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["key"] == "own:fresh")
+        );
+        unhide(
+            State(db.clone()),
+            Query(Which {
+                key: "earlier:2".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let conn = db.lock();
+        let prompt = less_prompt(&conn).unwrap();
+        assert_eq!(prompt, ["Prepare the studio"]);
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM brief_hidden", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+    }
 
     #[test]
     fn picks_are_tied_to_their_sources_and_hidden_ones_stay_away() {

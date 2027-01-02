@@ -202,7 +202,7 @@ struct Instructions {
 
 pub const DATA_ABOUT: &str = "Read one section of the user's Trove data: todos (with \
 their times), calendar (events and school lessons), notes, habits, saved chats, saved SSH \
-hosts, school (timetable, days off, infoleht, homework, grades), news (their top items), \
+hosts, school (timetable, days off, infoleht, homework), news (their top items), \
 inbox (messages from their apps and mail) or weather.";
 pub const SETTINGS_ABOUT: &str = "Read or change Trove's settings. Sections: planner (their \
 day, instructions), notifications, memory, home, weather (place and coordinates), school \

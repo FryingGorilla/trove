@@ -1,5 +1,5 @@
 //! School: the class timetable and the infoleht from the Hugo Treffner
-//! Gymnasium's public pages, and homework, grades and messages from Stuudium.
+//! Gymnasium's public pages, and homework and messages from Stuudium.
 //!
 //! Stuudium has no API for personal use, so its pages are read as your browser
 //! would, with your browser's cookies: its add-on (`addon.rs`) hands them over, or
@@ -39,6 +39,12 @@ const SIGNED_OUT: &str = "Stuudium signed Trove out";
 /// The browser that handed them over may not be yours alone.
 const SOMEBODY_ELSE: &str = "Stuudium in your browser belongs to somebody else now";
 
+// The previous parser could also flatten grade markup into a homework
+// heading. Keep that page intact and local, and fetch homework afresh.
+const KEEP_LEGACY_GRADES: &str = "UPDATE school_cache SET key='legacy_stuudium'
+        WHERE key='stuudium' AND CASE WHEN json_valid(value)
+            THEN json_type(value, '$.grades')='array' END";
+
 pub const MODULE: Module = Module {
     name: "school",
     // What was fetched can be fetched again: not exported.
@@ -58,6 +64,7 @@ pub const MODULE: Module = Module {
          CREATE TRIGGER forget_school_task AFTER DELETE ON todos BEGIN
              UPDATE school_tasks SET todo=0 WHERE todo=old.id;
          END",
+        KEEP_LEGACY_GRADES,
     ],
     tables: &["school_choices", "school_tasks", "school_edits"],
     routes,
@@ -291,6 +298,10 @@ pub struct Sheet {
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Homework {
+    // Match old automatic tasks once, without caching or exposing the
+    // contents of any grade spans nested in the original assignment.
+    #[serde(skip)]
+    previous: Option<(String, String)>,
     #[serde(default)]
     assigned: String,
     pub subject: String,
@@ -299,17 +310,8 @@ pub struct Homework {
 }
 
 #[derive(Serialize, Deserialize, Default)]
-pub struct Grade {
-    pub subject: String,
-    pub day: String,
-    pub grade: String,
-    pub note: String,
-}
-
-#[derive(Serialize, Deserialize, Default)]
 pub struct Stuudium {
     pub homework: Vec<Homework>,
-    pub grades: Vec<Grade>,
 }
 
 pub(crate) fn select(css: &str) -> Selector {
@@ -742,16 +744,47 @@ fn due(set: NaiveDate, text: &str) -> Option<NaiveDate> {
     Some(date)
 }
 
-/// Homework and grades from the grades page: a row for each subject, a cell for
-/// each lesson.
-fn grades(page: &str) -> Stuudium {
-    let page = Html::parse_document(page);
+// Keep grade markup out of subjects and homework, even if a grade span
+// appears inside a heading or a homework block.
+fn homework_words(element: ElementRef, ignored: &Selector) -> String {
+    element
+        .descendants()
+        .filter_map(|node| {
+            let text = node.value().as_text()?;
+            let in_grade = node
+                .ancestors()
+                .filter_map(ElementRef::wrap)
+                .take_while(|parent| *parent != element)
+                .any(|parent| ignored.matches(&parent));
+            (!in_grade).then_some(text)
+        })
+        .flat_map(|text| text.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Homework from the shared Stuudium page, with a row per subject
+/// and a cell per lesson.
+fn parse_homework(html: &str) -> Stuudium {
+    let page = Html::parse_document(html);
     let mut found = Stuudium::default();
+    let ignored = select(".grade, .grade_active, .grade_notes");
+    let read = |element: ElementRef, css| {
+        element
+            .select(&select(css))
+            .find(|child| {
+                !std::iter::once(*child)
+                    .chain(child.ancestors().filter_map(ElementRef::wrap))
+                    .take_while(|parent| *parent != element)
+                    .any(|parent| ignored.matches(&parent))
+            })
+            .map(|child| homework_words(child, &ignored))
+            .unwrap_or_default()
+    };
     for row in page.select(&select("tr")) {
-        // The rows of course grades name theirs without a link.
-        let linked = part(row, "th a[href*='/subjects/student/']");
+        let linked = read(row, "th a[href*='/subjects/student/']");
         let subject = match linked.is_empty() {
-            true => part(row, "th"),
+            true => read(row, "th"),
             false => linked,
         };
         if subject.is_empty() {
@@ -763,16 +796,11 @@ fn grades(page: &str) -> Stuudium {
                 .classes()
                 .find_map(|c| c.strip_prefix("lesson_"))
                 .and_then(|d| NaiveDate::parse_from_str(d, "%Y%m%d").ok());
-            // A course's overall grade belongs to no day.
-            let overall = cell.value().classes().any(|c| c == "lesson_final");
-            if lesson.is_none() && !overall {
-                continue;
-            }
+            let Some(lesson) = lesson else { continue };
             for task in cell.select(&select("span.lesson_homework")) {
-                let Some(lesson) = lesson else { break };
-                let by = part(task, "strong b");
-                let label = part(task, "strong");
-                let text = words(task);
+                let by = read(task, "strong b");
+                let label = read(task, "strong");
+                let text = homework_words(task, &ignored);
                 let text = text.strip_prefix(&label).unwrap_or(&text).trim();
                 let Some(by) = due(lesson, &by) else { continue };
                 let by = by.to_string();
@@ -782,7 +810,28 @@ fn grades(page: &str) -> Stuudium {
                         && wording(&h.text) == wording(text)
                 });
                 if real_work(text) && !again {
+                    let previous = if task.select(&ignored).next().is_some()
+                        || row
+                            .select(&select("th"))
+                            .any(|th| th.select(&ignored).next().is_some())
+                    {
+                        let linked = part(row, "th a[href*='/subjects/student/']");
+                        let heading = if linked.is_empty() {
+                            part(row, "th")
+                        } else {
+                            linked
+                        };
+                        let flat = words(task);
+                        let old = flat
+                            .strip_prefix(&part(task, "strong"))
+                            .unwrap_or(&flat)
+                            .trim();
+                        (heading != subject || old != text).then(|| (heading, old.to_owned()))
+                    } else {
+                        None
+                    };
                     found.homework.push(Homework {
+                        previous,
                         assigned: lesson.to_string(),
                         subject: subject.clone(),
                         due: by,
@@ -790,22 +839,9 @@ fn grades(page: &str) -> Stuudium {
                     });
                 }
             }
-            for grade in cell.select(&select("span.grade")) {
-                let value = part(grade, ".grade_active");
-                if !value.is_empty() {
-                    found.grades.push(Grade {
-                        subject: subject.clone(),
-                        day: lesson.map(|d| d.to_string()).unwrap_or_default(),
-                        grade: value,
-                        note: part(grade, ".grade_notes"),
-                    });
-                }
-            }
         }
     }
     found.homework.sort_by(|a, b| a.due.cmp(&b.due));
-    found.grades.sort_by(|a, b| b.day.cmp(&a.day));
-    found.grades.truncate(60);
     found
 }
 
@@ -875,6 +911,17 @@ impl Homework {
             && wording(&self.text) == wording(&other.text)
     }
 
+    fn previous_page(&self) -> Option<Homework> {
+        let (subject, text) = self.previous.as_ref()?;
+        Some(Homework {
+            subject: subject.clone(),
+            text: text.clone(),
+            due: self.due.clone(),
+            assigned: self.assigned.clone(),
+            previous: None,
+        })
+    }
+
     // Prefer the lesson on which the work was set. Older links only have a due day.
     fn follows(&self, old: &Self) -> bool {
         if subject_name(&self.subject) != subject_name(&old.subject) {
@@ -891,11 +938,18 @@ impl Homework {
     }
 }
 
+#[cfg(test)]
 fn homework_tasks(db: &Db, homework: &[Homework], today: &str) -> Result<()> {
-    sync_work(db, homework, today, None)
+    sync_work(db, homework, today, None, true)
 }
 
-fn sync_work(db: &Db, homework: &[Homework], today: &str, only: Option<&Homework>) -> Result<()> {
+fn sync_work(
+    db: &Db,
+    homework: &[Homework],
+    today: &str,
+    only: Option<&Homework>,
+    auto: bool,
+) -> Result<()> {
     let mut conn = db.lock();
     let tx = conn.transaction()?;
     let mut links = tx
@@ -903,6 +957,7 @@ fn sync_work(db: &Db, homework: &[Homework], today: &str, only: Option<&Homework
         .query_map([], |r| {
             Ok((
                 Homework {
+                    previous: None,
                     subject: r.get(0)?,
                     due: r.get(1)?,
                     text: r.get(2)?,
@@ -912,6 +967,11 @@ fn sync_work(db: &Db, homework: &[Homework], today: &str, only: Option<&Homework
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let earlier: Vec<_> = homework
+        .iter()
+        .filter_map(Homework::previous_page)
+        .collect();
+    let on_page = |old: &Homework| homework.iter().chain(&earlier).any(|h| h.same(old));
     let mut handled: Vec<&Homework> = Vec::new();
     for work in homework.iter().filter(|w| {
         w.due.as_str() >= today && real_work(&w.text) && only.is_none_or(|one| one.same(w))
@@ -923,13 +983,37 @@ fn sync_work(db: &Db, homework: &[Homework], today: &str, only: Option<&Homework
         let exact = links.iter().position(|(old, _)| {
             old.subject == work.subject && old.due == work.due && old.text == work.text
         });
-        let same = exact.or_else(|| links.iter().position(|(old, _)| work.same(old)));
+        let previous = work.previous_page().and_then(|from_page| {
+            let matches = links.iter().enumerate().filter(|(_, (old, _))| {
+                from_page.follows(old) && !homework.iter().any(|h| h.same(old))
+            });
+            if let Some((i, _)) = matches.clone().find(|(_, (old, _))| from_page.same(old)) {
+                return Some(i);
+            }
+            // Deadlines can move for just one of several assignments in a lesson.
+            // Reserve every unchanged link, including the old form of a sibling.
+            let mut candidates = matches.filter(|(_, (old, _))| !on_page(old));
+            let mut text = candidates
+                .clone()
+                .filter(|(_, (old, _))| wording(&from_page.text) == wording(&old.text));
+            if let Some((i, _)) = text.next() {
+                return text.next().is_none().then_some(i);
+            }
+            let (i, _) = candidates.next()?;
+            candidates.next().is_none().then_some(i)
+        });
+        if !auto && (previous.is_none() || exact.is_some()) {
+            continue;
+        }
+        let same = exact
+            .or(previous)
+            .or_else(|| links.iter().position(|(old, _)| work.same(old)));
         // Two separate exercises can share a deadline. Only move a unique match.
         let matched = same.or_else(|| {
             let mut candidates = links
                 .iter()
                 .enumerate()
-                .filter(|(_, (old, _))| work.follows(old) && !homework.iter().any(|h| h.same(old)));
+                .filter(|(_, (old, _))| work.follows(old) && !on_page(old));
             let (i, _) = candidates.next()?;
             candidates.next().is_none().then_some(i)
         });
@@ -1000,7 +1084,7 @@ async fn add_work(State(db): State<Db>, Json(work): Json<Homework>) -> Result<St
     if !marks.homework.iter().any(|w| w.same(&work)) {
         return Err(Error::Bad("Refresh the homework first".into()));
     }
-    sync_work(&db, &marks.homework, "", Some(&work))?;
+    sync_work(&db, &marks.homework, "", Some(&work), true)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1423,16 +1507,22 @@ async fn stuudium(db: &Db, site: &str, messages_only: bool) -> std::result::Resu
         }
         keep(db, "student", &id)?;
         let page = session.get(&format!("/grades/student/{id}"), false).await?;
-        let marks = grades(&page);
-        keep(db, "stuudium", &marks)?;
+        let assignments = parse_homework(&page);
         let (settings, today): (Settings, String) = {
             let conn = db.lock();
             (get_section(&conn), calendar::now(&conn).date().to_string())
         };
-        if settings.homework_tasks {
-            homework_tasks(db, &marks.homework, &today)
-                .map_err(|_| "cannot make tasks of the homework".to_string())?;
+        if settings.homework_tasks || assignments.homework.iter().any(|w| w.previous.is_some()) {
+            sync_work(
+                db,
+                &assignments.homework,
+                &today,
+                None,
+                settings.homework_tasks,
+            )
+            .map_err(|_| "cannot make tasks of the homework".to_string())?;
         }
+        keep(db, "stuudium", &assignments)?;
         read_messages(db, &mut session).await?;
         // As the web calendar asks for it. Much over two months, it answers null.
         let today = calendar::now(&db.lock()).date();
@@ -2054,7 +2144,7 @@ pub fn summary(conn: &Connection) -> Value {
         "changed_from_the_timetable": changed,
         "calendar_next_three_weeks": events,
         "next_days_off": off, "latest_infoleht": sheets.first(),
-        "homework": homework, "recent_grades": stuudium.grades.iter().take(10).collect::<Vec<_>>() })
+        "homework": homework })
 }
 
 /// Whether this homework has been made a task, whatever became of the task.
@@ -2105,7 +2195,7 @@ fn show_all(conn: &Connection) -> Value {
         "fetched": at,
         "infoleht": sheets,
         "events": events,
-        "stuudium": { "fetched": stuudium_at, "grades": stuudium.grades,
+        "stuudium": { "fetched": stuudium_at, "grades": [],
             "homework": stuudium.homework.iter().filter(|h| h.due >= today).map(|h| {
                 let mut work = json!(h);
                 work["task"] = json!(is_task(conn, h));
@@ -2259,6 +2349,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, db, _) = crate::app(dir.path()).unwrap();
         let work = |text: &str, due: &str| Homework {
+            previous: None,
             assigned: String::new(),
             subject: "Maths".into(),
             due: due.into(),
@@ -2298,6 +2389,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, db, _) = crate::app(dir.path()).unwrap();
         let work = |group: &str, due: &str, text: &str| Homework {
+            previous: None,
             assigned: "2030-10-01".into(),
             subject: format!("Art ({group} rühm)"),
             due: format!("2030-10-{due}"),
@@ -2347,20 +2439,104 @@ mod tests {
     }
 
     #[test]
-    fn homework_and_grades() {
-        let page = r#"<table><tr><th><a href="/subjects/student/1">Keemia</a></th>
-            <td class="x lesson_20261214"><span class="lesson_homework"><strong>Kodus <b>11.1.</b></strong> Ex 3</span>
+    fn the_shared_page_keeps_only_homework() {
+        let page = r#"<table><tr><th><a href="/subjects/student/1">Keemia<span class="grade_active">omit</span></a></th>
+            <td class="x lesson_20261214"><span class="lesson_homework"><strong>Kodus <b>11.1.</b></strong> Ex 3<span class="grade_notes">omit</span></span>
             <span class="grade"><span class="grade_active">5</span></span></td>
             </tr><tr><th><span>Muusika</span></th>
             <td class="summary lesson_final"><span class="grade"><span class="grade_active">4</span></span></td></tr></table>"#;
-        let found = grades(page);
+        let found = parse_homework(page);
         assert_eq!(found.homework[0].due, "2027-01-11");
         assert_eq!(found.homework[0].text, "Ex 3");
-        assert_eq!(found.grades[0].grade, "5");
-        // The course grade has no day and comes after the dated ones.
-        assert_eq!(found.grades[1].grade, "4");
-        assert!(found.grades[1].day.is_empty());
-        assert_eq!(found.grades[1].subject, "Muusika");
+        assert_eq!(found.homework[0].subject, "Keemia");
+        let body = serde_json::to_value(found).unwrap();
+        assert!(body.get("grades").is_none());
+        assert!(!body.to_string().contains("omit"));
+    }
+
+    #[test]
+    fn removing_nested_grades_preserves_open_and_deleted_task_links() {
+        let page = r#"<table><tr><th>Pottery<span class="grade_active">4</span></th>
+            <td class="lesson_20261214"><span class="lesson_homework"><strong>Due <b>11.1.</b></strong>
+            Shape a bowl<span class="grade_notes">Retake score 2</span></span>
+            <span class="lesson_homework"><strong>Due <b>13.1.</b></strong>
+            Paint a tile<span class="grade_notes">Extra</span></span></td></tr></table>"#;
+        for (auto, deleted, moved) in [
+            (true, false, false),
+            (true, true, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, db, _) = crate::app(dir.path()).unwrap();
+            let old = parse_homework(&page.replace("grade_", "old_"));
+            let new = parse_homework(&page.replace("11.1.", if moved { "12.1." } else { "11.1." }));
+            let today = "2026-12-29";
+            homework_tasks(&db, &old.homework, today).unwrap();
+            let ids = |due: &str| -> i64 {
+                db.lock()
+                    .query_row("SELECT id FROM todos WHERE due=?1", [due], |r| r.get(0))
+                    .unwrap()
+            };
+            let id = ids("2027-01-11");
+            let tile = ids("2027-01-13");
+            if deleted {
+                db.lock()
+                    .execute("DELETE FROM todos WHERE id=?1", [id])
+                    .unwrap();
+            }
+            sync_work(&db, &new.homework, today, None, auto).unwrap();
+            let clean: Stuudium =
+                serde_json::from_value(serde_json::to_value(new).unwrap()).unwrap();
+            homework_tasks(&db, &clean.homework, today).unwrap();
+            let conn = db.lock();
+            assert!(is_task(&conn, &clean.homework[0]));
+            assert!(!is_task(&conn, &old.homework[0]));
+            assert!(is_task(&conn, &clean.homework[1]));
+            assert!(!is_task(&conn, &old.homework[1]));
+            let items = conn
+                .prepare("SELECT id, title FROM todos ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            if deleted {
+                assert_eq!(items, [(tile, "Pottery: Paint a tile".into())]);
+            } else {
+                assert_eq!(
+                    items,
+                    [
+                        (id, "Pottery: Shape a bowl".into()),
+                        (tile, "Pottery: Paint a tile".into())
+                    ]
+                );
+                let due: String = conn
+                    .query_row("SELECT due FROM todos WHERE id=?1", [id], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(due, if moved { "2027-01-12" } else { "2027-01-11" });
+            }
+        }
+    }
+
+    #[test]
+    fn old_grades_are_kept_separately_from_the_active_cache() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MODULE.migrations[0]).unwrap();
+        let data = json!({"grades":[{"note":"Earlier result"}],"homework":[],"other":3});
+        conn.execute(
+            "INSERT INTO school_cache VALUES ('stuudium',?1,42)",
+            [data.to_string()],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            conn.execute_batch(KEEP_LEGACY_GRADES).unwrap();
+            let (archive, fetched): (Value, _) = cached(&conn, "legacy_stuudium");
+            assert_eq!(archive, data);
+            assert_eq!(fetched, 42);
+            assert_eq!(cached::<Value>(&conn, "stuudium"), (Value::Null, 0));
+        }
     }
 
     #[test]
