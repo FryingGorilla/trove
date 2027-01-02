@@ -7,14 +7,15 @@
   import { iso, format } from '../lib/dates.js';
   import { LABELS } from '../lib/labels.js';
 
-  let { thread, hue, onread, onremoved } = $props();
+  let { thread, hue, initial, onread, onremoved } = $props();
 
   let messages = $state(null);
   let open = $state(null);
   let problem = $state('');
   let end = $state(null);
 
-  const group = $derived(new Set((messages ?? []).filter((m) => !m.mine).map((m) => m.sender)).size > 1);
+  const mail = $derived(thread.app === 'Mail');
+  const group = $derived(mail || new Set((messages ?? []).filter((m) => !m.mine).map((m) => m.sender)).size > 1);
 
   // Again whenever the conversation changes or something new is in it.
   $effect(() => {
@@ -62,9 +63,9 @@
 
 <header>
   <a class="back" href="#inbox" aria-label="Back to conversations"><ArrowLeft size={20} /></a>
-  <span class="avatar" style:--h={hue(thread.app)} aria-hidden="true">{[...thread.name.replace(/^[^\p{L}\p{N}]+/u, '')][0]?.toUpperCase() ?? '#'}</span>
+  <span class="avatar" style:--h={hue(thread.app)} aria-hidden="true">{initial(thread)}</span>
   <span class="who">
-    <strong>{thread.name}</strong>
+    <strong class={{ mail }}>{thread.name}</strong>
     <span class="muted">{thread.app}</span>
   </span>
 </header>
@@ -147,6 +148,13 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .who .mail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+  }
   .who .muted {
     font-size: 0.8rem;
   }
@@ -190,6 +198,7 @@
     align-items: flex-end;
   }
   .sender {
+    overflow-wrap: anywhere;
     margin: 0.35rem 0 0 0.3rem;
     font-size: 0.78rem;
     font-weight: 600;

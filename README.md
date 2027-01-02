@@ -274,7 +274,9 @@ knowing that. Telegram and Messenger can be added by name
 (`bridges.sh discord telegram`; `meta` for Messenger). `BRIDGES_TEST=1` runs the same setup without
 root or services (see the top of the script for the other variables).
 
-**Mail** over IMAP; letters stay unread.
+**Mail** over IMAP keeps replies together by their mail headers. For older letters
+or missing headers, a reply needs a matching subject and a shared correspondent
+within three weeks. Fetching leaves letters unread.
 
 Choose next to "Sum up" how far back to look: a week, two, or a month. Mail,
 Stuudium posts and their replies, and chats are all fetched that far back, and

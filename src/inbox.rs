@@ -59,6 +59,17 @@ pub const MODULE: Module = Module {
         summary TEXT NOT NULL)",
         // How far you have said a conversation is dealt with.
         "CREATE TABLE inbox_done (thread TEXT PRIMARY KEY, upto INTEGER NOT NULL)",
+        // A reply can be here before its parent. Keep their common identifier
+        // for as long as either letter is here.
+        "CREATE TABLE inbox_mail_links (
+            message INTEGER NOT NULL REFERENCES inbox(id) ON DELETE CASCADE,
+            token TEXT NOT NULL,
+            reply INTEGER NOT NULL,
+            identified INTEGER NOT NULL,
+            linked INTEGER NOT NULL,
+            PRIMARY KEY (message, token));
+         CREATE INDEX inbox_mail_token ON inbox_mail_links(token);
+         ALTER TABLE inbox ADD COLUMN dealt INTEGER NOT NULL DEFAULT 0",
     ],
     tables: &[],
     routes: Router::new,
@@ -106,8 +117,7 @@ impl Section for Settings {
     }
 }
 
-/// Which conversation a message belongs to: a bridged chat, or else who or what
-/// it is from.
+/// Mail and chats have a conversation. Notifications go by who sent them.
 const THREAD: &str = "CASE WHEN thread != '' THEN thread
     ELSE app || char(31) || CASE WHEN sender != '' THEN sender ELSE title END END";
 
@@ -145,12 +155,17 @@ fn cut(text: &str, limit: usize) -> String {
 
 /// Puts messages in the feed; one that is there already is left as it is.
 pub fn add(db: &Db, messages: Vec<New>) -> Result<usize> {
+    save(db, messages.into_iter().map(|m| (m, Headers::default())))
+}
+
+fn save(db: &Db, messages: impl IntoIterator<Item = (New, Headers)>) -> Result<usize> {
+    let mut conn = db.lock();
+    let conn = conn.transaction()?;
     let now = chrono::Utc::now().timestamp();
-    let conn = db.lock();
     let keep: Settings = get_section(&conn);
     let oldest = now - i64::from(keep.keep_days) * 86400;
     let mut added = 0;
-    for m in messages.into_iter().take(20_000) {
+    for (m, headers) in messages.into_iter().take(20_000) {
         let opening = m.app == "Stuudium" && m.key == m.thread;
         let (app, sender, title, text) = (
             cut(&m.app, 80),
@@ -177,13 +192,13 @@ pub fn add(db: &Db, messages: Vec<New>) -> Result<usize> {
         } else {
             cut(&m.key, 200)
         };
-        added += conn.execute(
+        let inserted = conn.execute(
             "INSERT OR IGNORE INTO inbox (app, sender, title, text, at, key, thread, seen, mine)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             (
-                app,
-                sender,
-                title,
+                &app,
+                &sender,
+                &title,
                 text,
                 at,
                 &key,
@@ -192,6 +207,17 @@ pub fn add(db: &Db, messages: Vec<New>) -> Result<usize> {
                 m.mine,
             ),
         )?;
+        added += inserted;
+        if inserted > 0 && app == "Mail" && m.thread.trim().is_empty() {
+            thread_letter(
+                &conn,
+                conn.last_insert_rowid(),
+                at,
+                &title,
+                &sender,
+                headers,
+            )?;
+        }
         if m.seen {
             conn.execute("UPDATE inbox SET seen = 1 WHERE key = ?1", [&key])?;
         }
@@ -200,7 +226,10 @@ pub fn add(db: &Db, messages: Vec<New>) -> Result<usize> {
         if m.mine {
             let sql = "UPDATE inbox SET mine = 1, seen = 1 WHERE key = ?1 AND mine = 0";
             if conn.execute(sql, [&key])? > 0 {
-                conn.execute("DELETE FROM inbox_triage WHERE thread = ?1", [&m.thread])?;
+                conn.execute(
+                    &format!("DELETE FROM inbox_triage WHERE thread = (SELECT {THREAD} FROM inbox WHERE key = ?1)"),
+                    [&key],
+                )?;
             }
         }
         // One kept under the wrong time before is moved to its own.
@@ -208,6 +237,7 @@ pub fn add(db: &Db, messages: Vec<New>) -> Result<usize> {
             conn.execute("UPDATE inbox SET at = ?1 WHERE key = ?2", (at, &key))?;
         }
     }
+    conn.commit()?;
     Ok(added)
 }
 
@@ -243,53 +273,52 @@ pub fn recent(conn: &Connection, limit: u32, unseen: bool) -> Result<Vec<Value>>
 fn threads(conn: &Connection) -> Result<Vec<Value>> {
     let settings: Settings = get_section(conn);
     let mut query = conn.prepare(&format!(
-        "SELECT {THREAD} AS chat, app, sender, title, text, max(at), sum(seen = 0), mine,
-            thread != ''
-         FROM inbox GROUP BY chat ORDER BY max(at) DESC, id DESC LIMIT 1000"
+        "WITH ranked AS (
+            SELECT id, {THREAD} AS chat,
+                row_number() OVER (PARTITION BY {THREAD} ORDER BY at DESC, id DESC) AS place,
+                sum(seen = 0) OVER conversation AS unseen,
+                max(CASE WHEN mine = 0 AND dealt = 0 THEN id ELSE 0 END) OVER conversation AS theirs,
+                max(CASE WHEN mine = 1 THEN id ELSE 0 END) OVER conversation AS ours
+            FROM inbox WINDOW conversation AS (PARTITION BY {THREAD})
+         )
+         SELECT chat, app, sender, title, text, at, unseen, mine, inbox.thread != '',
+                t.label, t.why, t.summary, theirs <= coalesce(d.upto, 0)
+         FROM ranked JOIN inbox USING (id)
+         LEFT JOIN inbox_triage t ON t.thread = chat AND t.upto >= theirs
+             AND (t.label != 'reply' OR t.upto >= ours)
+         LEFT JOIN inbox_done d ON d.thread = chat
+         WHERE place = 1 ORDER BY at DESC, id DESC LIMIT 1000"
     ))?;
     let found = query
         .query_map([], |r| {
             let (app, sender, title): (String, String, String) = (r.get(1)?, r.get(2)?, r.get(3)?);
-            // A bridged chat is called by its name, anything else by who sent it.
+            // Mail has a subject and chats have a name.
             let name = if r.get(8)? || sender.is_empty() {
                 &title
             } else {
                 &sender
             };
-            Ok(
-                json!({ "id": r.get::<_, String>(0)?, "app": app, "name": name,
+            let mut row = json!({ "id": r.get::<_, String>(0)?, "app": app, "name": name,
                 "sender": sender, "title": title, "text": r.get::<_, String>(4)?,
                 "at": r.get::<_, i64>(5)?, "unseen": r.get::<_, i64>(6)?,
-                "mine": r.get::<_, bool>(7)? }),
-            )
+                "mine": r.get::<_, bool>(7)? });
+            if let Some(label) = r.get::<_, Option<String>>(9)? {
+                row["label"] = label.into();
+                row["why"] = r.get::<_, String>(10)?.into();
+                row["summary"] = r.get::<_, String>(11)?.into();
+            } else if app == "Mail" && r.get::<_, bool>(12)? {
+                // Done still counts if the old sender had no triage, or we
+                // joined two conversations that were both dealt with.
+                row["label"] = "fyi".into();
+            }
+            Ok(row)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut threads: Vec<Value> = found
+    Ok(found
         .into_iter()
         .filter(|t| !settings.muted.iter().any(|a| t["app"] == a.as_str()))
         .take(300)
-        .collect();
-    let mut sorted = conn.prepare(&format!(
-        "SELECT label, why, summary, EXISTS(SELECT 1 FROM inbox
-            WHERE ({THREAD}) = ?1 AND mine = 1 AND id > upto)
-         FROM inbox_triage WHERE thread = ?1 AND upto >=
-            (SELECT coalesce(max(id), 0) FROM inbox WHERE ({THREAD}) = ?1 AND mine = 0)"
-    ))?;
-    for t in &mut threads {
-        let id = t["id"].as_str().unwrap_or_default().to_string();
-        let found: Option<(String, String, String, bool)> = sorted
-            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .optional()?;
-        // What you have answered since no longer waits for an answer.
-        if let Some((label, why, summary, answered)) = found
-            && !(label == "reply" && answered)
-        {
-            t["label"] = label.into();
-            t["why"] = why.into();
-            t["summary"] = summary.into();
-        }
-    }
-    Ok(threads)
+        .collect())
 }
 
 /// The conversations that wait for you, the latest first.
@@ -336,6 +365,8 @@ struct Chat {
     shown: Value,
 }
 
+const BATCH_BYTES: usize = 30_000;
+
 /// What has something not sorted yet; with `all`, for summing up, every
 /// conversation of the last days. A summary replaces the one before, so what
 /// mattered then must be said again.
@@ -347,13 +378,13 @@ fn unsorted(conn: &Connection, all: bool) -> Result<Vec<Chat>> {
     let recent = chrono::Utc::now().timestamp() - window(conn);
     let mut newest = conn.prepare(&format!(
         "SELECT coalesce(max(id), 0),
-            coalesce(max(CASE WHEN mine = 0 THEN id END), 0),
+            coalesce(max(CASE WHEN mine = 0 AND dealt = 0 THEN id END), 0),
             coalesce((SELECT upto FROM inbox_triage WHERE thread = ?1), 0)
          FROM inbox WHERE ({THREAD}) = ?1"
     ))?;
     let mut last = conn.prepare(&format!(
-        "SELECT * FROM (SELECT sender, title, text, at, mine, id FROM inbox
-         WHERE ({THREAD}) = ?1 AND at > ?2 ORDER BY at DESC, id DESC LIMIT 60) ORDER BY at, id"
+        "SELECT sender, title, text, at, mine, id, dealt FROM inbox
+         WHERE ({THREAD}) = ?1 AND at > ?2 ORDER BY at DESC, id DESC LIMIT 60"
     ))?;
     let mut dealt = conn.prepare("SELECT upto FROM inbox_done WHERE thread = ?1")?;
     let mut labelled = conn.prepare("SELECT label FROM inbox_triage WHERE thread = ?1")?;
@@ -373,29 +404,41 @@ fn unsorted(conn: &Connection, all: bool) -> Result<Vec<Chat>> {
         if !wanted || theirs <= dealt || t["at"].as_i64().unwrap_or_default() <= recent {
             continue;
         }
-        let shown: Vec<Value> = last
-            .query_map((id, recent), |r| {
-                let at = zone.timestamp_opt(r.get(3)?, 0).single();
-                let mine: bool = r.get(4)?;
-                let from = if mine {
-                    "them".into()
-                } else {
-                    r.get::<_, String>(0)?
-                };
-                let mut message = json!({ "from": from, "subject": r.get::<_, String>(1)?,
-                    "text": cut(&r.get::<_, String>(2)?, 2000),
-                    "when": at.map(|t| t.format("%a %Y-%m-%d %H:%M").to_string()) });
-                if r.get::<_, i64>(5)? <= dealt {
-                    message["dealt_with"] = true.into();
-                }
-                Ok(message)
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let rows = last.query_map((id, recent), |r| {
+            let at = zone.timestamp_opt(r.get(3)?, 0).single();
+            let mine: bool = r.get(4)?;
+            let from = if mine {
+                "them".into()
+            } else {
+                r.get::<_, String>(0)?
+            };
+            let mut message = json!({ "from": from, "subject": r.get::<_, String>(1)?,
+                "text": cut(&r.get::<_, String>(2)?, 2000),
+                "when": at.map(|t| t.format("%a %Y-%m-%d %H:%M").to_string()) });
+            if r.get::<_, i64>(5)? <= dealt || r.get::<_, bool>(6)? {
+                message["dealt_with"] = true.into();
+            }
+            Ok(message)
+        })?;
+        // Even a single long exchange can fill a batch. Keep the newest part.
+        let mut shown = json!({ "chat": chats.len() + 1, "app": t["app"], "name": t["name"],
+            "messages": [] });
+        let mut size = shown.to_string().len() + 2;
+        let mut messages = Vec::new();
+        for row in rows {
+            let message = row?;
+            size += message.to_string().len() + 1;
+            if size > BATCH_BYTES {
+                break;
+            }
+            messages.push(message);
+        }
+        messages.reverse();
+        shown["messages"] = Value::Array(messages);
         chats.push(Chat {
             thread: id.to_string(),
             upto,
-            shown: json!({ "chat": chats.len() + 1, "app": t["app"], "name": t["name"],
-                "messages": shown }),
+            shown,
         });
     }
     Ok(chats)
@@ -416,7 +459,6 @@ fn say(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// The newest letters, read without marking them: EXAMINE and BODY.PEEK.
 fn mail_key(mail: &Mail, validity: Option<u32>, uid: Option<u32>) -> String {
     format!(
         "mail:{}:{}:{}",
@@ -426,11 +468,285 @@ fn mail_key(mail: &Mail, validity: Option<u32>, uid: Option<u32>) -> String {
     )
 }
 
+#[derive(Default)]
+struct Headers {
+    ids: BTreeSet<String>,
+    people: BTreeSet<String>,
+    linked: bool,
+}
+
+fn message_id(id: &str) -> Option<String> {
+    // Drop oversized IDs whole. Two different IDs can share a long prefix.
+    if id.len() > 254
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+    {
+        return None;
+    }
+    let (local, domain) = id.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    Some(format!("id:{local}@{}", domain.to_ascii_lowercase()))
+}
+
+fn headers(parsed: &mail_parser::Message, user: &str) -> Headers {
+    let mut ids = BTreeSet::new();
+    ids.extend(parsed.message_id().and_then(message_id));
+    let mut linked = false;
+    for id in [parsed.in_reply_to(), parsed.references()]
+        .into_iter()
+        .flatten()
+        .flat_map(|list| list.iter())
+        .filter_map(message_id)
+    {
+        linked = true;
+        ids.insert(id);
+        if ids.len() == 32 {
+            break;
+        }
+    }
+    // Our own address is common to nearly every letter in the inbox.
+    let people = [parsed.from(), parsed.to(), parsed.cc()]
+        .into_iter()
+        .flatten()
+        .flat_map(|list| list.mailboxes())
+        .filter_map(|a| a.address())
+        .filter(|a| a.contains('@') && a.len() <= 254 && !a.eq_ignore_ascii_case(user))
+        .take(32)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    Headers {
+        ids,
+        people,
+        linked,
+    }
+}
+
+fn subject(title: &str) -> (String, bool) {
+    let lower = title.to_lowercase();
+    let mut rest = lower.trim();
+    let mut reply = false;
+    loop {
+        if let Some((_, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            rest = tail.trim_start();
+        } else if let Some((prefix, tail)) = rest.split_once(':')
+            && matches!(
+                prefix.trim_end(),
+                "re" | "fw" | "fwd" | "vs" | "sv" | "edasi"
+            )
+        {
+            reply = true;
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    (rest.split_whitespace().collect::<Vec<_>>().join(" "), reply)
+}
+
+// A recurring bulletin is not a conversation. Require a reply or forward on
+// at least one side. When both sides have IDs, respect explicit reply chains.
+fn by_subject(
+    conn: &Connection,
+    tokens: &[String],
+    at: i64,
+    reply: bool,
+    headers: &Headers,
+) -> Result<Option<String>> {
+    let three_weeks = 21 * 86400;
+    Ok(conn
+        .query_row(
+            "SELECT thread FROM inbox_mail_links JOIN inbox ON id = message
+             WHERE token IN (SELECT value FROM json_each(?1)) AND (reply OR ?2)
+               AND at BETWEEN ?3 - ?4 AND ?3 + ?4
+               AND NOT (identified AND ?5 AND (linked OR ?6))
+             ORDER BY abs(at - ?3), id DESC LIMIT 1",
+            (
+                json!(tokens).to_string(),
+                reply,
+                at,
+                three_weeks,
+                !headers.ids.is_empty(),
+                headers.linked,
+            ),
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn thread_letter(
+    conn: &Connection,
+    id: i64,
+    at: i64,
+    title: &str,
+    sender: &str,
+    headers: Headers,
+) -> Result<String> {
+    let mut threads: Vec<String> = conn
+        .prepare(
+            "SELECT thread FROM inbox_mail_links JOIN inbox ON id = message
+             WHERE token IN (SELECT value FROM json_each(?1)) GROUP BY thread ORDER BY min(id)",
+        )?
+        .query_map([json!(headers.ids).to_string()], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let (subject, reply) = subject(title);
+    let mut tokens = Vec::new();
+    if subject.chars().any(char::is_alphanumeric) && subject != "(no subject)" {
+        // Keep only what lets us compare correspondents on this subject.
+        let token =
+            |who: &str| format!("subject:{:x}", Sha256::digest(format!("{subject}\n{who}")));
+        tokens.extend(headers.people.iter().map(|p| token(p)));
+        let addresses = tokens.len();
+        if !sender.is_empty() {
+            tokens.push(token(&format!("sender:{sender}")));
+        }
+        if threads.is_empty() && !tokens.is_empty() {
+            threads.extend(by_subject(conn, &tokens, at, reply, &headers)?);
+        }
+        // Look up old letters by name, but never match two known addresses by name.
+        if addresses > 0 {
+            tokens.truncate(addresses);
+        }
+    }
+    let thread = match threads.first() {
+        Some(first) => first.clone(),
+        None => conn.query_row("SELECT 'mail:' || lower(hex(randomblob(16)))", [], |r| {
+            r.get(0)
+        })?,
+    };
+    if threads.len() > 1 {
+        merge_mail(conn, &threads)?;
+    }
+    conn.execute("UPDATE inbox SET thread = ?1 WHERE id = ?2", (&thread, id))?;
+    let identified = !headers.ids.is_empty();
+    let mut link = conn.prepare("INSERT INTO inbox_mail_links VALUES (?1, ?2, ?3, ?4, ?5)")?;
+    for token in headers.ids.into_iter().chain(tokens) {
+        link.execute((id, token, reply, identified, headers.linked))?;
+    }
+    Ok(thread)
+}
+
+fn merge_mail(conn: &Connection, threads: &[String]) -> Result<()> {
+    let first = &threads[0];
+    let mut digest = stored(conn);
+    for thread in threads {
+        // Taking the larger of two done marks could hide an unanswered
+        // letter in the other conversation.
+        conn.execute(
+            "UPDATE inbox SET dealt = 1 WHERE thread = ?1
+             AND id <= (SELECT upto FROM inbox_done WHERE thread = ?1)",
+            [thread],
+        )?;
+        conn.execute("DELETE FROM inbox_done WHERE thread = ?1", [thread])?;
+        conn.execute("DELETE FROM inbox_triage WHERE thread = ?1", [thread])?;
+        if thread != first {
+            conn.execute(
+                "UPDATE inbox SET thread = ?1 WHERE thread = ?2",
+                (first, thread),
+            )?;
+        }
+        for proposal in &mut digest.proposals {
+            if proposal.thread == *thread {
+                proposal.thread.clone_from(first);
+            }
+        }
+    }
+    if !digest.proposals.is_empty() {
+        keep(conn, &digest)?;
+    }
+    Ok(())
+}
+
+/// Older letters have only a display name and subject. Regroup them once,
+/// while the old sender keys and marks are still available.
+pub fn thread_old_mail(db: &Db) -> Result<()> {
+    let mut conn = db.lock();
+    let tx = conn.transaction()?;
+    let letters = tx
+        .prepare(&format!(
+            "SELECT id, at, title, sender, {THREAD} FROM inbox
+             WHERE app = 'Mail' AND thread = '' ORDER BY id DESC"
+        ))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut digest = stored(&tx);
+    let mut changed = false;
+    let mut carried = BTreeSet::new();
+    for (id, at, title, sender, old) in letters {
+        let thread = thread_letter(&tx, id, at, &title, &sender, Headers::default())?;
+        // The model saw one conversation per sender. Keep its request and
+        // suggestions with the latest letter it saw, without asking twice.
+        let sorted = tx.execute(
+            "INSERT OR IGNORE INTO inbox_triage SELECT ?1, ?3,
+                CASE WHEN ?4 OR label = 'noise' THEN label ELSE 'fyi' END,
+                CASE WHEN ?4 THEN why ELSE '' END, CASE WHEN ?4 THEN summary ELSE '' END
+             FROM inbox_triage WHERE thread = ?2 AND upto >= ?3",
+            (&thread, &old, id, !carried.contains(&old)),
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO inbox_done SELECT ?1, ?3
+             FROM inbox_done WHERE thread = ?2 AND upto >= ?3",
+            (&thread, &old, id),
+        )?;
+        if sorted > 0 && carried.insert(old.clone()) {
+            for proposal in &mut digest.proposals {
+                if proposal.thread == old {
+                    proposal.thread.clone_from(&thread);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        keep(&tx, &digest)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn letter_from(mail: &Mail, key: String, parsed: &mail_parser::Message) -> (New, Headers) {
+    let from = parsed.from().and_then(|a| a.first());
+    let address = from.and_then(|a| a.address()).unwrap_or_default();
+    let sender = from
+        .and_then(|a| a.name().or(a.address()))
+        .unwrap_or_default();
+    let text = parsed.body_text(0).unwrap_or_default();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let message = New {
+        app: "Mail".into(),
+        sender: sender.into(),
+        title: parsed
+            .subject()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("(no subject)")
+            .into(),
+        text: cut(&text, 800),
+        key,
+        at: parsed.date().map(|d| d.to_timestamp()),
+        thread: String::new(),
+        seen: false,
+        mine: address.eq_ignore_ascii_case(&mail.user),
+    };
+    (message, headers(parsed, &mail.user))
+}
+
+/// The newest letters, read without marking them: EXAMINE and BODY.PEEK.
 async fn read_mail(
     mail: &Mail,
     window: i64,
     had: impl Fn(&str) -> bool,
-) -> std::result::Result<Vec<New>, String> {
+) -> std::result::Result<Vec<(New, Headers)>, String> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // ring, as everywhere else here: the other provider does not build for ARM
@@ -480,24 +796,11 @@ async fn read_mail(
             else {
                 continue;
             };
-            let from = parsed.from().and_then(|a| a.first());
-            let address = from.and_then(|a| a.address()).unwrap_or_default();
-            let sender = from
-                .and_then(|a| a.name().or(a.address()))
-                .unwrap_or_default();
-            let text = parsed.body_text(0).unwrap_or_default();
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            found.push(New {
-                app: "Mail".into(),
-                sender: sender.into(),
-                title: parsed.subject().unwrap_or("(no subject)").into(),
-                text: cut(&text, 800),
-                key: mail_key(mail, mailbox.uid_validity, letter.uid),
-                at: parsed.date().map(|d| d.to_timestamp()),
-                thread: String::new(),
-                seen: false,
-                mine: address.eq_ignore_ascii_case(&mail.user),
-            });
+            found.push(letter_from(
+                mail,
+                mail_key(mail, mailbox.uid_validity, letter.uid),
+                &parsed,
+            ));
         }
     }
     let _ = session.logout().await;
@@ -515,15 +818,15 @@ pub struct Inbox {
 /// The conversations in portions a model takes at once.
 fn batches(chats: &[Chat]) -> Vec<Vec<&Value>> {
     let mut batches: Vec<Vec<&Value>> = vec![Vec::new()];
-    let mut size = 0;
+    let mut size = 1;
     for chat in chats {
-        let length = chat.shown.to_string().len();
+        let length = chat.shown.to_string().len() + 1;
         let full = batches
             .last()
-            .is_some_and(|b| !b.is_empty() && (b.len() >= 30 || size + length > 30_000));
+            .is_some_and(|b| !b.is_empty() && (b.len() >= 30 || size + length > BATCH_BYTES));
         if full {
             batches.push(Vec::new());
-            size = 0;
+            size = 1;
         }
         size += length;
         batches.last_mut().expect("never empty").push(&chat.shown);
@@ -642,6 +945,20 @@ fn lesson_offer(p: &mut Proposal, lessons: &[crate::school::Correction]) -> Opti
     p.end.clear();
     p.correction = Some(c);
     Some(())
+}
+// Two conversations may have joined while the model was reading. The last
+// letter it saw still belongs to the right conversation.
+fn proposal_thread(conn: &Connection, chat: &Chat) -> String {
+    if chat.shown["app"] == "Mail" {
+        conn.query_row(
+            "SELECT thread FROM inbox WHERE id = ?1 AND app = 'Mail'",
+            [chat.upto],
+            |r| r.get(0),
+        )
+        .unwrap_or_default()
+    } else {
+        chat.thread.clone()
+    }
 }
 
 /// Models write `null` as often as they leave a field out.
@@ -783,7 +1100,7 @@ impl Inbox {
         };
         let read = read_mail(&mail, window, had);
         let result = match tokio::time::timeout(Duration::from_secs(300), read).await {
-            Ok(Ok(found)) => add(&self.db, found)
+            Ok(Ok(found)) => save(&self.db, found)
                 .map(drop)
                 .map_err(|_| "cannot keep the letters".to_string()),
             Ok(Err(why)) => Err(why),
@@ -1025,21 +1342,17 @@ impl Inbox {
             };
         // Ones you have neither taken nor dismissed stay as they are, unless the
         // messages say otherwise. Meanwhile you may have settled some.
-        let (still, gone) = {
-            let conn = self.db.lock();
-            (stored(&conn).proposals, settled(&conn))
-        };
-        let mut proposals: Vec<Proposal> = (1..)
-            .zip(waiting)
-            .filter(|(n, p)| {
-                !found.outdated.contains(n)
-                    && still.iter().any(|s| s.title == p.title && s.day == p.day)
-            })
-            .map(|(_, p)| p)
-            .collect();
+        let conn = self.db.lock();
+        let gone = settled(&conn);
+        let mut proposals = stored(&conn).proposals;
+        proposals.retain(|p| {
+            (1..)
+                .zip(&waiting)
+                .any(|(n, w)| w.title == p.title && w.day == p.day && !found.outdated.contains(&n))
+        });
         let new = found.proposals.into_iter().filter_map(|mut p| {
             let from = p.chat.checked_sub(1).and_then(|n| chats.get(n));
-            p.thread = from.map(|c| c.thread.clone()).unwrap_or_default();
+            p.thread = from.map(|c| proposal_thread(&conn, c)).unwrap_or_default();
             lesson_offer(&mut p, &lessons)?;
             Some(fill(p))
         });
@@ -1060,7 +1373,6 @@ impl Inbox {
             proposals,
             at: chrono::Utc::now().timestamp(),
         };
-        let conn = self.db.lock();
         for (i, chat) in chats.iter().enumerate() {
             // One the model left out counts as seen to, or it is asked forever.
             let made = found.chats.iter().find(|s| s.chat == i + 1);
@@ -1246,7 +1558,7 @@ async fn set_mail(inbox: Inbox, Json(mut mail): Json<Mail>) -> Result<StatusCode
         keep_secret(&conn, "inbox.mail", &text)?;
         keep_secret(&conn, "inbox.mail_error", "")?;
     }
-    add(&inbox.db, found)?;
+    save(&inbox.db, found)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1394,6 +1706,293 @@ pub fn routes(inbox: &Inbox) -> Router<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mailbox() -> Db {
+        crate::store::open(
+            std::path::Path::new(":memory:"),
+            &[crate::prefs::MODULE, MODULE],
+        )
+        .unwrap()
+    }
+
+    fn letter(key: &str, from: &str, title: &str, headers: &str) -> (New, Headers) {
+        let mail = Mail {
+            user: "me@example.org".into(),
+            ..Mail::default()
+        };
+        let raw = format!(
+            "From: {from}\r\nTo: Me <ME@example.org>\r\nSubject: {title}\r\n{headers}\r\n\r\n{key}"
+        );
+        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+        letter_from(&mail, key.into(), &parsed)
+    }
+
+    #[test]
+    fn reply_before_parent_keeps_the_conversation() {
+        let db = mailbox();
+        let reply = letter(
+            "reply",
+            "K. Kask <k@example.org>",
+            "New plan",
+            "Message-ID: <b@example.org>\r\nIn-Reply-To: <a@example.org>",
+        );
+        save(&db, [reply]).unwrap();
+        let first = threads(&db.lock()).unwrap().remove(0);
+        let mut parent = letter(
+            "parent",
+            "s@example.org",
+            "Original plan",
+            "Message-ID: <a@example.org>",
+        );
+        parent.0.at = Some(chrono::Utc::now().timestamp() - 86400);
+        save(&db, [parent]).unwrap();
+        let found = threads(&db.lock()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["id"], first["id"]);
+        assert_eq!(found[0]["name"], "New plan");
+        assert_eq!(found[0]["sender"], "K. Kask");
+        assert_eq!(found[0]["unseen"], 2);
+        let chat = unsorted(&db.lock(), false).unwrap().remove(0);
+        assert_eq!(chat.shown["messages"][0]["text"], "parent");
+        assert_eq!(chat.shown["messages"][1]["from"], "K. Kask");
+        assert_eq!(chat.thread, first["id"]);
+        assert!(!chat.shown.to_string().contains("b@example.org"));
+    }
+
+    #[test]
+    fn references_join_threads_and_keep_suggestions_and_done_letters() {
+        let db = mailbox();
+        let a = letter("first", "k@example.org", "Tickets", "Message-ID: <a@test>");
+        let b = letter("second", "k@example.org", "Travel", "Message-ID: <b@test>");
+        save(&db, [a, b]).unwrap();
+        let before = unsorted(&db.lock(), false).unwrap();
+        assert_eq!(before.len(), 2);
+        let second = &before[0].thread;
+        finish(&db.lock(), second).unwrap();
+        let mut p: Proposal =
+            serde_json::from_value(json!({"title":"Book seats","kind":"task"})).unwrap();
+        p.thread = second.into();
+        keep(
+            &db.lock(),
+            &Digest {
+                proposals: vec![p],
+                ..Digest::default()
+            },
+        )
+        .unwrap();
+        let both = letter(
+            "both",
+            "m@example.org",
+            "Departure",
+            "References: <a@test>\r\n <b@test>",
+        );
+        save(&db, [both]).unwrap();
+        let next = letter("next", "s@example.org", "Check-in", "In-Reply-To: <b@test>");
+        save(&db, [next]).unwrap();
+        let conn = db.lock();
+        let chats = unsorted(&conn, false).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].thread, before[1].thread);
+        assert_eq!(proposal_thread(&conn, &before[0]), chats[0].thread);
+        assert_eq!(stored(&conn).proposals[0].thread, chats[0].thread);
+        let messages = &chats[0].shown["messages"];
+        assert_eq!(messages.as_array().unwrap().len(), 4);
+        assert!(messages[0].get("dealt_with").is_none());
+        assert_eq!(messages[1]["dealt_with"], true);
+        assert!(messages[2].get("dealt_with").is_none());
+    }
+
+    #[test]
+    fn a_matching_subject_cannot_overrule_different_references() {
+        let db = mailbox();
+        let a = letter("a", "m@example.org", "Re: Times", "References: <a@test>");
+        let b = letter("b", "m@example.org", "Re: Times", "In-Reply-To: <b@test>");
+        let parent = letter("parent", "m@example.org", "Times", "Message-ID: <b@TEST>");
+        save(&db, [a, b, parent]).unwrap();
+        let rows = threads(&db.lock()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["unseen"], 2);
+        assert_eq!(rows[1]["text"], "a");
+    }
+
+    #[test]
+    fn subject_needs_a_recent_correspondent_and_a_reply() {
+        let db = mailbox();
+        let mut old = letter("old", "k@example.org", "Re: Forest walk", "");
+        old.0.at = Some(chrono::Utc::now().timestamp() - 25 * 86400);
+        save(
+            &db,
+            [
+                old,
+                letter("one", "K. Kask <k@example.org>", "Forest  walk", ""),
+                letter(
+                    "two",
+                    "K. Kask <other@example.org>",
+                    "[List] Re: Forest walk",
+                    "",
+                ),
+                letter(
+                    "three",
+                    "s@example.org",
+                    "Vs: [list] SV: Edasi: Fwd: FOREST WALK",
+                    "Cc: K@example.org",
+                ),
+                letter("four", "k@example.org", "Newsletter", ""),
+                letter("five", "k@example.org", "Newsletter", ""),
+                letter("six", "k@example.org", "", ""),
+                letter("seven", "k@example.org", "Re: (no subject)", ""),
+            ],
+        )
+        .unwrap();
+        let found = threads(&db.lock()).unwrap();
+        assert_eq!(found.len(), 7);
+        let pair = found.iter().find(|t| t["unseen"] == 2).unwrap();
+        assert_eq!(pair["text"], "three");
+        let chats = unsorted(&db.lock(), false).unwrap();
+        let pair = chats.iter().find(|c| c.thread == pair["id"]).unwrap();
+        assert_eq!(pair.shown["messages"][0]["text"], "one");
+    }
+
+    #[test]
+    fn old_sender_marks_only_cover_old_letters() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Module {
+            migrations: &MODULE.migrations[..4],
+            ..MODULE
+        };
+        let db =
+            crate::store::open(&dir.path().join("trove.db"), &[crate::prefs::MODULE, old]).unwrap();
+        db.lock().execute_batch(
+            "INSERT INTO inbox (app, sender, title, text, at, key, seen) VALUES
+                ('Mail','K. Kask','Day trip','one',unixepoch(),'a',1),
+                ('Mail','K. Kask','Re: Day trip','two',unixepoch(),'b',0),
+                ('Mail','K. Kask','Cabin rental','three',unixepoch(),'c',0),
+                ('Mail','K. Kask','Packing list','four',unixepoch(),'d',0),
+                ('Mail','','Spare key','five',unixepoch(),'e',0);
+             INSERT INTO inbox_triage VALUES ('Mail' || char(31) || 'K. Kask', 3, 'reply', '', 'Confirm');
+             INSERT INTO inbox_done VALUES ('Mail' || char(31) || 'K. Kask', 2),
+                ('Mail' || char(31) || 'Spare key', 5);"
+        ).unwrap();
+        let digest = json!({"proposals": [
+            {"title": "Confirm booking", "kind": "task", "thread": "Mail\u{1f}K. Kask"}
+        ]});
+        keep_secret(&db.lock(), "inbox.digest", &digest.to_string()).unwrap();
+        drop(db);
+        let (db, _) = crate::database(dir.path()).unwrap();
+        thread_old_mail(&db).unwrap();
+        let conn = db.lock();
+        let rows = threads(&conn).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["label"], "fyi");
+        assert_eq!(rows[2]["label"], "reply");
+        assert_eq!(rows[2]["summary"], "Confirm");
+        assert_eq!(stored(&conn).proposals[0].thread, rows[2]["id"]);
+        assert_eq!(rows[3]["label"], "fyi");
+        assert_eq!(rows[3]["unseen"], 1);
+        assert_eq!(needs_you(&conn).unwrap().len(), 1);
+        assert_eq!(unread(&conn, 10).unwrap().len(), 1);
+        let chats = unsorted(&conn, false).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].shown["name"], "Packing list");
+        let all = unsorted(&conn, true).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].shown["name"], "Cabin rental");
+        drop(conn);
+        let reply = letter(
+            "f",
+            "K. Kask <k@example.org>",
+            "Vs: Day trip",
+            "Message-ID: <f@test>",
+        );
+        save(&db, [reply]).unwrap();
+        let chats = unsorted(&db.lock(), false).unwrap();
+        assert_eq!(chats.len(), 2);
+        assert_eq!(chats[0].thread, rows[3]["id"]);
+        let shown = &chats[0].shown["messages"];
+        assert_eq!(shown[0]["dealt_with"], true);
+        assert_eq!(shown[1]["dealt_with"], true);
+        assert!(shown[2].get("dealt_with").is_none());
+    }
+
+    #[test]
+    fn hostile_ids_are_bounded_and_never_used_as_thread_keys() {
+        let db = mailbox();
+        let long = "x".repeat(400);
+        let refs: String = (0..100).map(|i| format!(" <{i}@example.org>")).collect();
+        let first = letter(
+            "first",
+            "k@example.org",
+            "Notice",
+            &format!("Message-ID: <{long}@example.org>\r\nReferences: <a b@x> <x\x01@y> {refs}"),
+        );
+        assert_eq!(first.1.ids.len(), 32);
+        assert!(
+            first
+                .1
+                .ids
+                .iter()
+                .all(|id| id.ends_with("@example.org") && id.len() < 30)
+        );
+        save(
+            &db,
+            [
+                first,
+                letter(
+                    "second",
+                    "k@example.org",
+                    "Notice",
+                    &format!("In-Reply-To: <{long}@example.org>"),
+                ),
+                letter(
+                    "third",
+                    "k@example.org",
+                    "Notice",
+                    "Message-ID: <99@example.org>",
+                ),
+            ],
+        )
+        .unwrap();
+        let conn = db.lock();
+        let found = threads(&conn).unwrap();
+        assert_eq!(found.len(), 3);
+        for row in found {
+            let id = row["id"].as_str().unwrap();
+            assert!(id.starts_with("mail:") && id.len() < 200 && !id.contains('@'));
+        }
+        conn.execute("DELETE FROM inbox", []).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM inbox_mail_links", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_long_exchange_fits_one_batch() {
+        let db = mailbox();
+        let messages = (0..60).map(|n| {
+            let mut item = letter(
+                &n.to_string(),
+                "k@example.org",
+                "Timeline",
+                "References: <a@test>",
+            );
+            item.0.text = format!("{n} {}", "õ".repeat(790));
+            item
+        });
+        save(&db, messages).unwrap();
+        let chats = unsorted(&db.lock(), false).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert!(json!(batches(&chats)[0]).to_string().len() <= BATCH_BYTES);
+        let shown = chats[0].shown["messages"].as_array().unwrap();
+        assert!(
+            shown.last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("59 ")
+        );
+    }
 
     #[test]
     fn proposals_are_made_whole_or_dropped() {

@@ -88,6 +88,7 @@ fn database(dir: &Path) -> Result<(store::Db, Vec<store::Module>), String> {
         brief::MODULE,
     ];
     let db = store::open(&dir.join("trove.db"), &modules)?;
+    inbox::thread_old_mail(&db).map_err(|e| format!("thread old mail: {e:?}"))?;
     Ok((db, modules))
 }
 

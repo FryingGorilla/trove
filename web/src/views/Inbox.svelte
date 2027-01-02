@@ -161,10 +161,14 @@
 
   const HUES = { Telegram: 200, Messenger: 268, Discord: 232, Mail: 28, Stuudium: 145 };
   const hue = (name) => HUES[name] ?? [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
-  const initial = (name) => [...name.replace(/^[^\p{L}\p{N}]+/u, '')][0]?.toUpperCase() ?? '#';
+  const initial = (t) => {
+    const name = t.app === 'Mail' ? t.sender : t.name;
+    return [...name.replace(/^[^\p{L}\p{N}]+/u, '')][0]?.toUpperCase() ?? '#';
+  };
 
   // Who said the last thing, when the name above does not tell.
   function snippet(t) {
+    if (t.app === 'Mail') return t.text;
     if (t.mine) return `You: ${t.text}`;
     if (t.sender && t.name !== t.sender) return `${t.sender.split(' ')[0]}: ${t.text}`;
     if (t.title && t.title !== t.name) return `${t.title}: ${t.text}`;
@@ -206,6 +210,7 @@
               <div class="line">
                 <a href="#inbox/t/{encodeURIComponent(t.id)}">
                   <strong>{t.name}</strong>
+                  {#if t.app === 'Mail'}<span class="muted small-print">{t.mine ? 'You' : t.sender}</span>{/if}
                   {#if t.why}<span>{t.why}</span>{/if}
                   <span class="muted small-print">{LABELS[t.label]} · {t.app} · {ago(t.at)}</span>
                 </a>
@@ -252,11 +257,14 @@
           {#each threads.slice(0, shown) as t (t.id)}
             <li class={{ unseen: t.unseen, current: t.id === openId, noise: t.label === 'noise' }}>
               <a href="#inbox/t/{encodeURIComponent(t.id)}" aria-current={t.id === openId ? 'true' : undefined}>
-                <span class="avatar" style:--h={hue(t.app)} aria-hidden="true">{initial(t.name)}</span>
+                <span class="avatar" style:--h={hue(t.app)} aria-hidden="true">{initial(t)}</span>
                 <span class="head">
-                  <strong>{t.name}</strong>
+                  <strong class={{ mail: t.app === 'Mail' }}>{t.name}</strong>
                   <span class="muted when">{ago(t.at)}</span>
                 </span>
+                {#if t.app === 'Mail'}
+                  <span class="writer">{t.mine ? 'You' : t.sender}</span>
+                {/if}
                 <span class="foot">
                   <span class="app" style:--h={hue(t.app)}>{t.app}</span>
                   {#if needs(t)}<span class="tag">{t.label === 'reply' ? 'reply' : 'important'}</span>{/if}
@@ -319,7 +327,7 @@
   <div class="pane">
     {#if current}
       {#key current.id}
-        <Thread thread={current} {hue} onread={() => load()} onremoved={(left) => (left ? load() : (location.hash = 'inbox'))} />
+        <Thread thread={current} {hue} {initial} onread={() => load()} onremoved={(left) => (left ? load() : (location.hash = 'inbox'))} />
       {/key}
     {:else}
       <p class="muted pick">Pick a conversation to read it.</p>
@@ -420,7 +428,6 @@
   .list a {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
-    grid-template-rows: auto auto;
     column-gap: 0.75rem;
     row-gap: 0.2rem;
     align-items: center;
@@ -442,6 +449,12 @@
     background: hsl(var(--h) 70% 50% / 0.18);
     color: light-dark(hsl(var(--h) 70% 30%), hsl(var(--h) 70% 78%));
   }
+  .avatar:has(~ .writer) {
+    grid-row: 1 / span 3;
+  }
+  .writer {
+    font-size: 0.85rem;
+  }
   .head,
   .foot {
     display: flex;
@@ -450,6 +463,7 @@
     min-width: 0;
   }
   .head strong,
+  .writer,
   .snippet {
     flex: 1;
     min-width: 0;
@@ -459,6 +473,14 @@
   }
   .head strong {
     font-weight: 500;
+  }
+  .head .mail {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.35;
   }
   .unseen .head strong {
     font-weight: 700;
