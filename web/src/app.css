@@ -155,9 +155,8 @@ nav.menu [data-dot]::after { content: ''; position: absolute; top: 0.4rem; left:
   nav.menu a[data-dot]::after { position: static; margin-left: auto; box-shadow: none; }
   nav.menu a[aria-current] { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .more-button, .shade { display: none; }
-  /* Every page starts where the widest one does: nothing jumps sideways
-     between a narrow page and a wide one. */
-  main { padding-top: 1.5rem; margin-left: max(0px, (100% - 66rem) / 2); }
+  /* Anchor each page and the chat composer to the same edge as Terminal. */
+  main { padding-top: 1.5rem; margin-left: 0; }
   main.page-calendar, main.page-notes, main.page-home, main.page-school { max-width: 66rem; }
   main.page-settings, main.page-files, main.page-inbox, main.page-news { max-width: 48rem; }
 }
@@ -181,7 +180,7 @@ nav.menu [data-dot]::after { content: ''; position: absolute; top: 0.4rem; left:
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
 .end { height: 8rem; scroll-margin-bottom: 4rem; }
 .composer { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(var(--nav) + env(safe-area-inset-bottom)); width: min(42rem, 100%); padding: 0.5rem 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; background: var(--bg); }
-@media (min-width: 52rem) { .composer { left: calc(12rem + max(0px, (100% - 78rem) / 2)); transform: none; width: min(42rem, 100% - 12rem); } }
+@media (min-width: 52rem) { .composer { left: 12rem; transform: none; width: min(42rem, 100% - 12rem); } }
 .compose { display: flex; gap: 0.35rem; align-items: flex-end; }
 .compose .square { width: var(--control); padding: 0; flex: none; }
 .composer textarea { flex: 1; min-height: var(--control); max-height: 40vh; margin: 0; resize: none; }
@@ -515,16 +514,16 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
 .row .segment button { flex: 1; }
 .line .text.task { justify-content: center; min-height: var(--control); }
 
-/* Desktop. Keep the menu near the work even on an ultrawide display.
-   The terminal still gets the entire window to draw in. */
+/* Keep the sidebar in place and give wide layouts the rest of the window. */
 @media (min-width: 1000px) and (min-width: 52rem) {
   :root { --gap: clamp(1rem, 1.15vw, 1.4rem); --gutter: clamp(1.5rem, 2vw, 3rem); }
-  body:has(nav.menu):not(:has(.page-terminal)) { max-width: 128rem; margin-inline: auto; }
-  body:not(:has(.page-terminal)) nav.menu { left: max(0px, (100% - 128rem) / 2); border-inline: 1px solid var(--line); }
   nav.menu { padding: 1.5rem 0.75rem; gap: 0.25rem; }
   nav.menu a { padding-block: 0.65rem; }
-  main[class]:where(:not(.page-chat, .page-todos)) { margin-inline: auto; padding: 1.6rem var(--gutter) 2rem; max-width: 96rem; }
-  main:is(.page-home, .page-notes, .page-calendar, .page-news, .page-school) { max-width: 116rem; }
+  main[class] { padding: 1.6rem var(--gutter) 2rem; max-width: none; }
+  main.page-todos { max-width: 66rem; }
+  main.page-chat { max-width: 58rem; }
+  .composer { width: min(58rem, 100% - 12rem); padding-inline: var(--gutter); }
+  main:is(.page-inbox, .page-habits) { max-width: 116rem; }
   main:is(.page-inbox, .page-calendar) { padding-bottom: 1.25rem; }
   main > h1, .hello h1, .login h1 { font-size: 1.65rem; }
   h2 { font-size: 0.82rem; }
