@@ -531,7 +531,7 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
   .login button { color: var(--accent); font-weight: 600; }
   [data-keys] :is(.list a, .mark, .block, .card-note, .chip):focus-visible { outline-offset: -2px; }
 
-  .board, .settings-grid, .school-info, .news-settings, .habitform, .detail {
+  .board, .settings-grid, .news-settings, .habitform, .detail {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: start;
@@ -544,7 +544,6 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
   .page-settings > .segment, .timetable > .segment { max-width: 32rem; }
   .settings-grid .connections, .monitoring { grid-column: 2; grid-row: 1 / span 2; }
   .settings-grid:not(.planner) { grid-template-rows: auto 1fr; }
-  .school-info:has(> :only-child) { display: block; max-width: 48rem; }
 
   .page-habits .habits { max-width: none; }
   .habitrow .day { flex: 1 1 0; }
@@ -589,8 +588,4 @@ input[type='checkbox'].tick:checked { border-color: var(--pri, var(--accent)); b
   .settings-grid.general > :first-child { grid-area: 1 / 1; }
   .settings-grid.general > :last-child { grid-area: 2 / 1; }
   .settings-grid .connections > .card { grid-row: 1 / span 2; }
-}
-@media (min-width: 1660px) and (min-width: 52rem) {
-  .school-grid:has(.timetable) { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); align-items: start; gap: var(--gap); }
-  .school-grid .school-info { display: block; }
 }

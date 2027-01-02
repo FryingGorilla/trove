@@ -121,9 +121,9 @@
     for (const part of ['name', 'room', 'teacher']) if (was[part] !== lesson[part]) parts.push(was[part]);
     return parts.filter(Boolean).join(' · ');
   }
-  const dated = $derived(school?.stuudium?.grades?.filter((g) => g.day) ?? []);
-  // A whole course's grade has no day.
-  const overall = $derived(school?.stuudium?.grades?.filter((g) => !g.day) ?? []);
+  const homework = $derived(school?.stuudium?.homework ?? []);
+  let allWork = $state(false);
+  const later = $derived(homework.slice(6));
   const nextOff = $derived(settings?.off.find((o) => o.to >= today));
 
   let sorting = $state(false);
@@ -330,7 +330,6 @@
       {/each}
     </div>
     <label class="inline"><input type="checkbox" checked={settings.in_calendar} onchange={(e) => change({ in_calendar: e.currentTarget.checked })} />Show lessons and exams in the calendar and plan around them</label>
-    <label class="inline"><input type="checkbox" checked={settings.homework_tasks} onchange={(e) => change({ homework_tasks: e.currentTarget.checked })} />Make a task of new Stuudium homework</label>
     {#if settings.hidden.length}
       <details>
         <summary class="muted">{settings.hidden.length} hidden groups</summary>
@@ -346,7 +345,29 @@
   <section class="card"><p class="muted">Choose your class to see the Treffner timetable, the infoleht and days off.</p></section>
 {/if}
 
-<div class="school-info">
+{#if settings}
+  <section class="card">
+    <h2>Homework <span>· Stuudium {#if school.stuudium?.fetched}· {since(school.stuudium.fetched)}{/if}</span></h2>
+    <label class="inline"><input type="checkbox" checked={settings.homework_tasks} onchange={(e) => change({ homework_tasks: e.currentTarget.checked })} />Add new homework to Tasks</label>
+    <ul>
+      {#each allWork ? homework : homework.slice(0, 6) as work, i (i)}
+        <li class="line">
+          <span class="text"><strong>{work.subject}</strong> <span class="muted">· {format(work.due, { weekday: 'short', day: 'numeric', month: 'short' })}</span><br />{work.text}</span>
+          {#if work.task || added.includes(i)}<span class="badge good"><Check size={13} />task</span>
+          {:else}<button class="ghost square" onclick={() => addTask(work, i)} aria-label="Add as a task" title="Add as a task"><ListPlus size={17} /></button>{/if}
+        </li>
+      {:else}
+        {#if school.stuudium?.fetched}<li class="muted">No homework ahead.</li>{/if}
+      {/each}
+    </ul>
+    {#if later.length}
+      <button class="small" aria-expanded={allWork} onclick={() => (allWork = !allWork)}>
+        {allWork ? 'Show fewer' : `Show all ${homework.length} assignments`}
+      </button>
+    {/if}
+  </section>
+{/if}
+
 {#if school?.events?.length || school?.infoleht?.length}
   <section class="card">
     <h2>Coming up <span>· Stuudium and the infoleht</span></h2>
@@ -391,45 +412,12 @@
   </section>
 {/if}
 
-{#if school?.stuudium?.homework?.length || school?.stuudium?.grades?.length}
-  <section class="card">
-    <h2>Homework <span>· from Stuudium {since(school.stuudium.fetched)}</span></h2>
-    <ul>
-      {#each school.stuudium.homework as work, i (i)}
-        <li class="line">
-          <span class="text"><strong>{work.subject}</strong> <span class="muted">· {format(work.due, { weekday: 'short', day: 'numeric', month: 'short' })}</span><br />{work.text}</span>
-          {#if work.task || added.includes(i)}<span class="badge good"><Check size={13} />task</span>
-          {:else}<button class="ghost square" onclick={() => addTask(work, i)} aria-label="Add as a task" title="Add as a task"><ListPlus size={17} /></button>{/if}
-        </li>
-      {:else}
-        <li class="muted">No homework ahead.</li>
-      {/each}
-    </ul>
-    {#if dated.length}
-      <h2>Latest grades</h2>
-      <ul>
-        {#each dated.slice(0, 10) as grade, i (i)}
-          <li class="line"><span class="grade">{grade.grade}</span><span class="text">{grade.subject}{#if grade.note}<span class="muted"> · {grade.note}</span>{/if}</span><span class="muted">{short(grade.day)}</span></li>
-        {/each}
-      </ul>
-    {/if}
-    {#if overall.length}
-      <h2>Course grades</h2>
-      <ul>
-        {#each overall as grade, i (i)}
-          <li class="line"><span class="grade">{grade.grade}</span><span class="text">{grade.subject}{#if grade.note}<span class="muted"> · {grade.note}</span>{/if}</span></li>
-        {/each}
-      </ul>
-    {/if}
-  </section>
-{/if}
-
 {#if school?.infoleht?.length}
-  <section class="card">
-    <h2>Infoleht</h2>
+  <section class="card bulletins">
+    <h2>{school.infoleht.length === 1 ? 'Infoleht' : 'Infolehed'}</h2>
     {#each school.infoleht as sheet, i (sheet.url)}
-      <details class="sheet-item" open={i === 0}>
-        <summary>{sheet.title}</summary>
+      <details class="sheet-item">
+        <summary>{sheet.title}{#if i === 0 && school.infoleht.length > 1} <span class="badge">Latest</span>{/if}</summary>
         <div class="text-body">{sheet.text}</div>
         <p><a href={sheet.url} target="_blank" rel="noopener noreferrer" class="icon"><ExternalLink size={14} />On the school's site</a></p>
       </details>
@@ -438,6 +426,7 @@
 {/if}
 
 {#if settings}
+  <div class="school-controls">
   <details class="card" open={Boolean(school.errors?.Stuudium) || adding}>
     <summary class="icon"><KeyRound size={16} />Stuudium
       {#if school.errors?.Stuudium || (school.addon && school.signed_out)}<span class="badge bad">needs you</span>
@@ -497,11 +486,50 @@
       <div class="row"><button>Add</button></div>
     </form>
   </details>
+  </div>
 {/if}
-</div>
 </div>
 
 <style>
+  /* Keep the bulletin archive and settings below the day's work. A long
+     newsletter only takes up space when its title is opened. */
+  @media (min-width: 1000px) and (min-width: 52rem) {
+    .school-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
+      column-gap: var(--gap);
+    }
+    .timetable {
+      grid-column: 1 / -1;
+    }
+  }
+  @media (min-width: 1660px) and (min-width: 52rem) {
+    .school-grid:has(.timetable) {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .timetable {
+      grid-column: span 2;
+    }
+  }
+  @media (min-width: 2320px) and (min-width: 52rem) {
+    .school-grid:has(.timetable) {
+      grid-template-columns: 1.2fr 1.2fr minmax(0, 1fr) minmax(0, 1fr);
+    }
+    .timetable, .school-controls {
+      min-width: 0;
+    }
+    .school-grid:has(.bulletins) .school-controls {
+      grid-column: span 2;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
+      column-gap: var(--gap);
+    }
+    .school-grid:has(.timetable) .bulletins {
+      grid-column: span 2;
+    }
+  }
   .weeks button, .days button { padding-inline: 0.2rem; }
   .segment.weeks button { flex: 1 1 auto; font-size: 0.88rem; }
   @media (max-width: 26rem) {
@@ -716,13 +744,21 @@
       display: none;
     }
   }
-  .grade {
-    flex: none;
-    width: 1.75rem;
-    text-align: center;
-    font-weight: 700;
+  .sheet-item {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .sheet-item + .sheet-item {
+    border-top: 1px solid var(--line);
+  }
+  .sheet-item summary {
+    padding: 0.6rem 0;
+  }
+  .sheet-item .badge {
+    margin-left: 0.4rem;
   }
   .text-body {
+    max-width: 76ch;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     padding: 0.5rem 0;
