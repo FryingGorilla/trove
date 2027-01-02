@@ -18,7 +18,22 @@
   let width = $state(360);
 
   // Newest first, as in Loop; more columns on a wider screen.
-  const days = $derived(Array.from({ length: width > 480 ? 6 : width > 320 ? 4 : 3 }, (_, i) => addDays(today, -i)));
+  const measured = $derived(habits.some((habit) => habit.archived === archived && habit.measured));
+  const count = $derived.by(() => {
+    // Five-digit step counts need room between neighbouring measurements.
+    if (width >= (measured ? 1600 : 1220)) return 21;
+    if (width >= (measured ? 1080 : 930)) return 14;
+    if (width >= (measured ? 780 : 700)) return 10;
+    return width > 480 ? 6 : width > 320 ? 4 : 3;
+  });
+  const days = $derived(Array.from({ length: count }, (_, i) => addDays(today, -i)));
+  $effect.pre(() => {
+    const visible = days;
+    const cell = document.activeElement?.closest('.habits [data-day]');
+    if (cell && !visible.includes(cell.dataset.day)) {
+      cell.closest('.habitrow').querySelector('button.name')?.focus();
+    }
+  });
   const rows = $derived(
     habits
       .filter((h) => h.archived === archived)
@@ -82,7 +97,7 @@
       set={(day, value) => set(current, day, value)}
     />
   {:else}
-    <div class="habits">
+    <div class="habits" style:--habit-day={measured ? (width > 370 ? '3.5rem' : '3rem') : null}>
       <section class="card summary">
         <div>
           <h2>{archived ? 'Archived' : 'Today'}</h2>
@@ -113,7 +128,7 @@
                 <span>{habit.name}<small>{frequencyText(habit)}{streak > 1 ? ` · ${streak} in a row` : ''}</small></span>
               </button>
               {#each days as day (day)}
-                <span class={['day', { today: day === today }]}><HabitMark {habit} {day} auto={auto.has(day)} set={(value) => set(habit, day, value)} /></span>
+                <span class={['day', { today: day === today }]} data-day={day}><HabitMark {habit} {day} auto={auto.has(day)} set={(value) => set(habit, day, value)} /></span>
               {/each}
             </div>
           {/each}

@@ -19,6 +19,19 @@ export async function loadGoogle() {
   await api('GET', 'google').then((g) => (cache.google = g), () => {});
 }
 
+// A background poll can finish after a new summary or a read receipt.
+// Share the ordering with Home and the initial sign-in requests.
+let inboxRead = 0;
+let inboxApplied = 0;
+export async function loadInbox() {
+  const read = ++inboxRead;
+  const found = await api('GET', 'inbox');
+  if (read > inboxApplied) {
+    inboxApplied = read;
+    cache.inbox = found;
+  }
+}
+
 // What the front page lists by time. Google and followed calendars take longer,
 // so what they said last stays until they answer again.
 export async function loadAgenda(today) {
@@ -84,7 +97,7 @@ export function prefetch() {
   loadBrief();
   get('notes', 'notes');
   get('news', 'news');
-  get('inbox', 'inbox');
+  loadInbox().catch(() => {});
   get('school', 'school');
   get('chats', 'bridges');
   api('GET', 'files?path=').then(

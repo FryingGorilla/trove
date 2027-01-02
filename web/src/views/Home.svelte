@@ -3,7 +3,7 @@
   import { wall } from '../lib/zone.js';
   import { CalendarDays, CircleCheck, Flame, GraduationCap, Inbox, Newspaper, Plus } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
-  import { cache, loadAgenda } from '../lib/cache.svelte.js';
+  import { cache, loadAgenda, loadInbox } from '../lib/cache.svelte.js';
   import { addDays, format } from '../lib/dates.js';
   import { COLORS, succeeded, timeline } from '../lib/loop.js';
   import { quick } from '../lib/quick.js';
@@ -30,7 +30,7 @@
     todos: async () => (cache.todos = await api('GET', 'todos')),
     habits: async () => (cache.habits = await api('GET', 'habits')),
     news: async () => (cache.news = await api('GET', 'news')),
-    inbox: async () => (cache.inbox = await api('GET', 'inbox')),
+    inbox: loadInbox,
     school: async () => (cache.school = await api('GET', 'school')),
   };
 
@@ -106,130 +106,134 @@
   <p class="muted">{format(today, { weekday: 'long', day: 'numeric', month: 'long' })}</p>
 </header>
 
-<QuickAsk {refresh} />
-<Pending {refresh} done={() => (Object.values(load).forEach((part) => part().catch(() => {})), loadAgenda(today).catch(() => {}))} />
-<Brief {refresh} />
-
 <div class="board">
-  <WeatherCard {refresh} />
+  <div>
+    <QuickAsk {refresh} />
+    <Pending {refresh} done={() => (Object.values(load).forEach((part) => part().catch(() => {})), loadAgenda(today).catch(() => {}))} />
+    <Brief {refresh} />
 
-  <section class="card">
-    <div class="line">
-      <h2>{agenda.day === today ? 'Next today' : dayName(agenda.day)}</h2>
-      <a class="more row-end" href="#calendar"><CalendarDays size={14} />Calendar</a>
-    </div>
-    <ul>
-      {#each agenda.items.slice(0, 7) as item, i (`${item.kind}${item.id ?? i}`)}
-        <li class="line agenda">
-          <span class="time">{item.from || 'all day'}</span>
-          <span class={['bar', item.kind]}></span>
-          <span class="text">{item.title}{#if item.end}<span class="muted">&nbsp;· until {item.end}</span>{:else if item.kind === 'task' && item.minutes}<span class="muted">&nbsp;· {long(item.minutes)}</span>{/if}</span>
-        </li>
-      {:else}
-        <li class="muted">Nothing with a time in the coming week.</li>
-      {/each}
-    </ul>
-    {#if agenda.items.length > 7}<p class="muted">and {agenda.items.length - 7} more</p>{/if}
-  </section>
-
-  <section class="card">
-    <div class="line">
-      <h2>Tasks</h2>
-      <a class="more row-end" href="#todos"><CircleCheck size={14} />All</a>
-    </div>
-    <form class="row" onsubmit={add}>
-      <input bind:value={typed} placeholder="Add a task" aria-label="Add a task" enterkeyhint="done" />
-      <button class="square" disabled={!reading.title} aria-label="Add"><Plus size={16} /></button>
-    </form>
-    <ul>
-      {#each [...due, ...undated].slice(0, 8) as todo (todo.id)}
-        <li class="line">
-          <input type="checkbox" class="tick pri{todo.priority}" checked={todo.done} onchange={() => tick(todo)} aria-label="Done: {todo.title}" />
-          <span class="text">{todo.title}</span>
-          {#if todo.due}<span class={['muted', 'when', { error: todo.due < today }]}>{dayName(todo.due)}</span>{/if}
-        </li>
-      {:else}
-        <li class="muted">Nothing due this week.</li>
-      {/each}
-    </ul>
-    {#if due.length + undated.length > 8}<p class="muted">and {due.length + undated.length - 8} more</p>{/if}
-  </section>
-
-  {#if habits.length}
+    <WeatherCard {refresh} />
+  </div>
+  <div>
     <section class="card">
       <div class="line">
-        <h2>Habits <span>· {habitsDone} of {habits.length}</span></h2>
-        <a class="more row-end" href="#habits"><Flame size={14} />All</a>
+        <h2>{agenda.day === today ? 'Next today' : dayName(agenda.day)}</h2>
+        <a class="more row-end" href="#calendar"><CalendarDays size={14} />Calendar</a>
       </div>
       <ul>
-        {#each habits as habit (habit.id)}
-          <li class="line">
-            <span class="text" style:color={COLORS[habit.color]}>{habit.name}</span>
-            <span class="habit-mark" style:--habit={COLORS[habit.color]}><HabitMark {habit} day={today} auto={!succeeded(habit, habit.days[today]) && done(habit)} set={(v) => mark(habit, v)} /></span>
+        {#each agenda.items.slice(0, 7) as item, i (`${item.kind}${item.id ?? i}`)}
+          <li class="line agenda">
+            <span class="time">{item.from || 'all day'}</span>
+            <span class={['bar', item.kind]}></span>
+            <span class="text">{item.title}{#if item.end}<span class="muted">&nbsp;· until {item.end}</span>{:else if item.kind === 'task' && item.minutes}<span class="muted">&nbsp;· {long(item.minutes)}</span>{/if}</span>
           </li>
+        {:else}
+          <li class="muted">Nothing with a time in the coming week.</li>
+        {/each}
+      </ul>
+      {#if agenda.items.length > 7}<p class="muted">and {agenda.items.length - 7} more</p>{/if}
+    </section>
+
+    <section class="card">
+      <div class="line">
+        <h2>Tasks</h2>
+        <a class="more row-end" href="#todos"><CircleCheck size={14} />All</a>
+      </div>
+      <form class="row" onsubmit={add}>
+        <input bind:value={typed} placeholder="Add a task" aria-label="Add a task" enterkeyhint="done" />
+        <button class="square" disabled={!reading.title} aria-label="Add"><Plus size={16} /></button>
+      </form>
+      <ul>
+        {#each [...due, ...undated].slice(0, 8) as todo (todo.id)}
+          <li class="line">
+            <input type="checkbox" class="tick pri{todo.priority}" checked={todo.done} onchange={() => tick(todo)} aria-label="Done: {todo.title}" />
+            <span class="text">{todo.title}</span>
+            {#if todo.due}<span class={['muted', 'when', { error: todo.due < today }]}>{dayName(todo.due)}</span>{/if}
+          </li>
+        {:else}
+          <li class="muted">Nothing due this week.</li>
+        {/each}
+      </ul>
+      {#if due.length + undated.length > 8}<p class="muted">and {due.length + undated.length - 8} more</p>{/if}
+    </section>
+
+    {#if habits.length}
+      <section class="card">
+        <div class="line">
+          <h2>Habits <span>· {habitsDone} of {habits.length}</span></h2>
+          <a class="more row-end" href="#habits"><Flame size={14} />All</a>
+        </div>
+        <ul>
+          {#each habits as habit (habit.id)}
+            <li class="line">
+              <span class="text" style:color={COLORS[habit.color]}>{habit.name}</span>
+              <span class="habit-mark" style:--habit={COLORS[habit.color]}><HabitMark {habit} day={today} auto={!succeeded(habit, habit.days[today]) && done(habit)} set={(v) => mark(habit, v)} /></span>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+  </div>
+  <div>
+    <section class="card">
+      <div class="line">
+        <h2>News</h2>
+        <a class="more row-end" href="#news"><Newspaper size={14} />All</a>
+      </div>
+      <ul>
+        {#each news as item (item.id)}
+          <li>
+            <a class="headline" href={item.url} target="_blank" rel="noopener noreferrer">{item.title}</a>
+            {#if item.brief}<p class="brief">{item.brief}</p>{/if}
+            <span class="muted">{item.source}{item.category ? ` · ${item.category}` : ''} · {ago(item.published)}</span>
+          </li>
+        {:else}
+          <li class="muted">No news yet. <a href="#news">Choose your sources</a>.</li>
         {/each}
       </ul>
     </section>
-  {/if}
 
-  <section class="card">
-    <div class="line">
-      <h2>News</h2>
-      <a class="more row-end" href="#news"><Newspaper size={14} />All</a>
-    </div>
-    <ul>
-      {#each news as item (item.id)}
-        <li>
-          <a class="headline" href={item.url} target="_blank" rel="noopener noreferrer">{item.title}</a>
-          {#if item.brief}<p class="brief">{item.brief}</p>{/if}
-          <span class="muted">{item.source}{item.category ? ` · ${item.category}` : ''} · {ago(item.published)}</span>
-        </li>
+    <section class="card">
+      <div class="line">
+        <h2>Inbox</h2>
+        <a class="more row-end" href="#inbox"><Inbox size={14} />All</a>
+      </div>
+      {#if unread.length}
+        <p class="chips">
+          {#each unread as app (app.app)}<a class="badge" href="#inbox">{app.app} <strong>{app.unseen}</strong></a>{/each}
+        </p>
+      {/if}
+      {#if waiting.length}
+        <ul>
+          {#each waiting as t (t.id)}
+            <li><a class="waits" href="#inbox/t/{encodeURIComponent(t.id)}"><strong>{t.name}</strong><span class="muted">{t.why}</span></a></li>
+          {/each}
+        </ul>
+      {:else if !unread.length}
+        <p class="muted">{cache.inbox?.threads?.length ? 'Nothing new.' : 'Connect your chats or mail under Inbox.'}</p>
+      {/if}
+    </section>
+
+    <section class="card">
+      <div class="line">
+        <h2>School</h2>
+        <a class="more row-end" href="#school"><GraduationCap size={14} />All</a>
+      </div>
+      {#if school?.settings?.class || school?.stuudium?.homework?.length}
+        <ul>
+          {#each homework as work, i (i)}
+            <li class="line">
+              <span class="text"><strong>{work.subject}</strong> <span class="clip muted">{work.text}</span></span>
+              <span class="muted when">{dayName(work.due)}</span>
+            </li>
+          {/each}
+        </ul>
+        {#if school.infoleht?.[0]}<p><a href="#school">{school.infoleht[0].title}</a></p>{/if}
       {:else}
-        <li class="muted">No news yet. <a href="#news">Choose your sources</a>.</li>
-      {/each}
-    </ul>
-  </section>
-
-  <section class="card">
-    <div class="line">
-      <h2>Inbox</h2>
-      <a class="more row-end" href="#inbox"><Inbox size={14} />All</a>
-    </div>
-    {#if unread.length}
-      <p class="chips">
-        {#each unread as app (app.app)}<a class="badge" href="#inbox">{app.app} <strong>{app.unseen}</strong></a>{/each}
-      </p>
-    {/if}
-    {#if waiting.length}
-      <ul>
-        {#each waiting as t (t.id)}
-          <li><a class="waits" href="#inbox/t/{encodeURIComponent(t.id)}"><strong>{t.name}</strong><span class="muted">{t.why}</span></a></li>
-        {/each}
-      </ul>
-    {:else if !unread.length}
-      <p class="muted">{cache.inbox?.threads?.length ? 'Nothing new.' : 'Connect your chats or mail under Inbox.'}</p>
-    {/if}
-  </section>
-
-  <section class="card">
-    <div class="line">
-      <h2>School</h2>
-      <a class="more row-end" href="#school"><GraduationCap size={14} />All</a>
-    </div>
-    {#if school?.settings?.class || school?.stuudium?.homework?.length}
-      <ul>
-        {#each homework as work, i (i)}
-          <li class="line">
-            <span class="text"><strong>{work.subject}</strong> <span class="clip muted">{work.text}</span></span>
-            <span class="muted when">{dayName(work.due)}</span>
-          </li>
-        {/each}
-      </ul>
-      {#if school.infoleht?.[0]}<p><a href="#school">{school.infoleht[0].title}</a></p>{/if}
-    {:else}
-      <p class="muted"><a href="#school">Choose your class</a> to see lessons, the infoleht and homework.</p>
-    {/if}
-  </section>
+        <p class="muted"><a href="#school">Choose your class</a> to see lessons, the infoleht and homework.</p>
+      {/if}
+    </section>
+  </div>
 </div>
 
 <style>
@@ -244,18 +248,6 @@
   }
   .hello p {
     margin: 0 0 var(--gap);
-  }
-  .board {
-    columns: 1;
-    column-gap: var(--gap);
-  }
-  .board > :global(*) {
-    break-inside: avoid;
-  }
-  @media (min-width: 72rem) {
-    .board {
-      columns: 2;
-    }
   }
   h2 {
     margin: 0;

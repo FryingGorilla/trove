@@ -55,47 +55,65 @@
   {/each}
 </div>
 
+<div class="settings-grid {part}">
 {#if part === 'general'}
-  {#if window.TroveApp}
-    {@const tablet = navigator.userAgent.includes('TroveTablet')}
+  <div>
+    {#if window.TroveApp}
+      {@const tablet = navigator.userAgent.includes('TroveTablet')}
+      <section class="card">
+        <h2>{tablet ? 'This tablet' : 'This phone'}</h2>
+        <p class="muted">{tablet ? 'Brightness, sound, Wi-Fi, when the screen goes dark, and the pattern.' : 'The server it connects to, and which apps’ notifications go to the inbox.'}</p>
+        <button onclick={() => window.TroveApp.openSettings()}><Smartphone size={16} />{tablet ? 'Tablet settings' : 'Phone settings'}</button>
+      </section>
+    {/if}
     <section class="card">
-      <h2>{tablet ? 'This tablet' : 'This phone'}</h2>
-      <p class="muted">{tablet ? 'Brightness, sound, Wi-Fi, when the screen goes dark, and the pattern.' : 'The server it connects to, and which apps’ notifications go to the inbox.'}</p>
-      <button onclick={() => window.TroveApp.openSettings()}><Smartphone size={16} />{tablet ? 'Tablet settings' : 'Phone settings'}</button>
+      <h2>Theme</h2>
+      <div class="segment">
+        {#each [['auto', 'System', Monitor], ['light', 'Light', Sun], ['dark', 'Dark', Moon]] as [value, label, Icon] (value)}
+          <button aria-pressed={theme.value === value} onclick={() => setTheme(value)}><Icon size={16} />{label}</button>
+        {/each}
+      </div>
     </section>
-  {/if}
-  <section class="card">
-    <h2>Theme</h2>
-    <div class="segment">
-      {#each [['auto', 'System', Monitor], ['light', 'Light', Sun], ['dark', 'Dark', Moon]] as [value, label, Icon] (value)}
-        <button aria-pressed={theme.value === value} onclick={() => setTheme(value)}><Icon size={16} />{label}</button>
-      {/each}
-    </div>
-  </section>
-  <section class="card"><Accounts {refresh} /></section>
-  <section class="card"><Feeds {refresh} /></section>
-  <Notify />
-  <Google />
-  <section class="card"><Devices {refresh} /></section>
-  <section class="card">
-    <h2>Your data</h2>
-    <div class="row">
-      <a class="button" href="/api/export" download><Download size={16} />Export</a>
-      <label class="button"><Upload size={16} />Restore…<input type="file" accept="application/json" onchange={restore} hidden /></label>
-      <span class="spacer"></span>
-      <button onclick={signOut}><LogOut size={16} />Sign out</button>
-    </div>
-    {#if message}<p role="status">{message}</p>{/if}
-  </section>
+    <section class="card"><Accounts {refresh} /></section>
+    <section class="card"><Feeds {refresh} /></section>
+  </div>
+  <div class="connections">
+    <Notify />
+    <Google />
+  </div>
+  <div>
+    <section class="card"><Devices {refresh} /></section>
+    <section class="card">
+      <h2>Your data</h2>
+      <div class="row">
+        <a class="button" href="/api/export" download><Download size={16} />Export</a>
+        <label class="button"><Upload size={16} />Restore…<input type="file" accept="application/json" onchange={restore} hidden /></label>
+        <span class="spacer"></span>
+        <button onclick={signOut}><LogOut size={16} />Sign out</button>
+      </div>
+      {#if message}<p role="status">{message}</p>{/if}
+    </section>
+  </div>
 {:else if part === 'planner'}
-  <section class="card"><Hosts {refresh} /></section>
-  <section class="card"><Approvals {refresh} /></section>
-  <section class="card"><Planner {refresh} /></section>
-  <section class="card"><Memory {refresh} /></section>
+  <div>
+    <section class="card"><Hosts {refresh} /></section>
+    <section class="card"><Approvals {refresh} /></section>
+  </div>
+  <div>
+    <section class="card"><Planner {refresh} /></section>
+    <section class="card"><Memory {refresh} /></section>
+  </div>
 {:else}
-  <section class="card"><About {refresh} /></section>
-  <section class="card"><Vault {refresh} /></section>
-  <section class="card"><Backup {refresh} /></section>
-  <section class="card"><Status {refresh} /></section>
-  <section class="card"><Errors {refresh} /></section>
+  <div>
+    <section class="card"><About {refresh} /></section>
+    <section class="card"><Vault {refresh} /></section>
+  </div>
+  <div>
+    <section class="card"><Backup {refresh} /></section>
+  </div>
+  <div class="monitoring">
+    <section class="card"><Status {refresh} /></section>
+    <section class="card"><Errors {refresh} /></section>
+  </div>
 {/if}
+</div>

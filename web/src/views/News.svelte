@@ -118,7 +118,7 @@
 {/if}
 
 <section class="card">
-  <ul>
+  <ul class="stories">
     {#each items.slice(0, shown) as item (item.id)}
       <li class="item">
         <span class="score" class:high={item.score >= 7} title={item.score < 0 ? 'Not sorted yet' : `Matters ${item.score} of 10`}>{item.score < 0 ? '·' : item.score}</span>
@@ -146,6 +146,7 @@
   {:else if items.length > shown}<button class="wide quiet" onclick={() => (shown += 30)}>Show more</button>{/if}
 </section>
 
+<div class="news-settings">
 <details class="card" open={news && !news.sources.length}>
   <summary class="icon"><Rss size={16} />Sources</summary>
   <ul>
@@ -183,6 +184,7 @@
     </div>
   </details>
 {/if}
+</div>
 
 <style>
   .top-row {

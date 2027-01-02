@@ -238,8 +238,9 @@
   <p class="muted icon"><CalendarOff size={15} />{nextOff.from <= today ? `No school: ${nextOff.name} until ${short(nextOff.to)}` : `${nextOff.name} from ${short(nextOff.from)}`}</p>
 {/if}
 
+<div class="school-grid">
 {#if settings?.class}
-  <section class="card">
+  <section class="card timetable">
     <h2>Timetable {#if table && week !== 'exams' && !assessment}<span>· {table.period}</span>{/if}</h2>
     {#if school.new_timetable}
       <details class="news">
@@ -345,6 +346,7 @@
   <section class="card"><p class="muted">Choose your class to see the Treffner timetable, the infoleht and days off.</p></section>
 {/if}
 
+<div class="school-info">
 {#if school?.events?.length || school?.infoleht?.length}
   <section class="card">
     <h2>Coming up <span>· Stuudium and the infoleht</span></h2>
@@ -496,6 +498,8 @@
     </form>
   </details>
 {/if}
+</div>
+</div>
 
 <style>
   .weeks button, .days button { padding-inline: 0.2rem; }

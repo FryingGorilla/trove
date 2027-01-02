@@ -4,10 +4,11 @@
 </script>
 
 <script>
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
   import { CalendarPlus, Check, CheckCheck, ListPlus, Mail, RefreshCw, Sparkles, X } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
-  import { cache } from '../lib/cache.svelte.js';
+  import { cache, loadInbox } from '../lib/cache.svelte.js';
   import { format } from '../lib/dates.js';
   import { LABELS } from '../lib/labels.js';
   import { render } from '../lib/markdown.js';
@@ -26,6 +27,7 @@
   };
   let openId = $state(fromHash());
 
+  const split = new MediaQuery('(min-width: 1050px) and (min-width: 70rem)');
   const inbox = $derived(cache.inbox);
   const chats = $derived(cache.chats);
   let app = $state('');
@@ -34,12 +36,15 @@
   let added = $state('');
   let shown = $state(40);
   let mail = $state({ host: '', port: 993, user: '', password: '' });
+  // A slow first read can still fill in the account if the only thing
+  // typed so far was a new password. Never change a partly edited address.
+  let editingMail = false;
   let testing = $state('');
 
   async function load() {
-    cache.inbox = await api('GET', 'inbox');
+    await loadInbox();
     const m = cache.inbox.mail;
-    if (m && !mail.host) mail = { ...mail, host: m.host, port: m.port, user: m.user };
+    if (m && !editingMail && !mail.host) mail = { ...mail, host: m.host, port: m.port, user: m.user };
   }
   const loadChats = () =>
     api('GET', 'bridges').then(
@@ -58,6 +63,55 @@
 
   const threads = $derived((inbox?.threads ?? []).filter((t) => !app || t.app === app));
   const current = $derived((inbox?.threads ?? []).find((t) => t.id === openId));
+  // Keep the overview's scroll, expanded digest and keyboard location separate
+  // from the thread, which scrolls to its newest message.
+  let returnTo = null;
+  const origins = new Map();
+  let visit = 0;
+  let summed = $state(false);
+  function moved() {
+    visit++;
+    if (!location.hash.startsWith('#inbox')) return;
+    openId = fromHash();
+    if (openId) returnTo = origins.get(openId) ?? { id: openId, list: 'list' };
+  }
+  let opened = '';
+  let overviewPane = $state(null);
+  let overviewTop = 0;
+  let digestChoice = $state(null);
+  function remember(e, id, list) {
+    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+      origins.set(id, { id, list, top: split.current ? null : window.scrollY });
+    }
+  }
+  function jump() {
+    const first = document.querySelector('.inbox .pane:not([hidden]) :is(a, button:enabled, summary)');
+    first?.focus();
+  }
+  $effect(() => {
+    if (current) {
+      if (opened !== openId && returnTo) document.querySelector('.inbox .pane .back')?.focus({ preventScroll: true });
+      opened = openId;
+      return;
+    }
+    opened = '';
+    if (returnTo) {
+      if (split.current) overviewPane.scrollTop = overviewTop;
+      else if (returnTo.top != null) window.scrollTo(0, returnTo.top);
+      const link = document.querySelector(`.inbox .${returnTo.list} a[href="#inbox/t/${encodeURIComponent(returnTo.id)}"]`);
+      link?.focus({ preventScroll: true });
+      // Wrapping, new messages or a smaller viewport can shift it.
+      link?.scrollIntoView({ block: 'nearest' });
+      returnTo = null;
+    }
+  });
+  $effect(() => {
+    // At a breakpoint the same control can change scroll containers.
+    split.current;
+    if (document.activeElement?.closest('.inbox .overview')) {
+      document.activeElement.scrollIntoView({ block: 'nearest' });
+    }
+  });
   const unseen = $derived((inbox?.threads ?? []).reduce((n, t) => n + t.unseen, 0));
   const muted = $derived(inbox?.settings?.muted ?? []);
   const digest = $derived(inbox?.digest);
@@ -71,6 +125,7 @@
   const proposals = $derived(digest?.proposals ?? []);
   const offered = (t) => proposals.filter((p) => p.thread === t.id);
   const others = $derived(proposals.filter((p) => !waiting.some((t) => t.id === p.thread)));
+  const result = $derived(digest?.summary ? 'Show summary' : waiting.length || proposals.length ? 'Show suggestions' : '');
   const date = (p) => [p.day && format(p.day, { weekday: 'short', day: 'numeric', month: 'short' }), p.start].filter(Boolean).join(' ');
 
   async function run(name, work) {
@@ -79,10 +134,13 @@
     try {
       await work();
       await load();
+      return true;
     } catch (error) {
       problem = error.message;
+      return false;
+    } finally {
+      if (busy === name) busy = '';
     }
-    busy = '';
   }
 
   let looking = $state(false);
@@ -108,7 +166,32 @@
     refresh;
     if (Date.now() - looked > 120_000) untrack(() => look(true));
   });
-  const sumUp = () => run('digest', () => api('POST', 'inbox/digest'));
+  async function sumUp(event) {
+    const here = visit;
+    const button = event.currentTarget;
+    const column = button.closest('.column');
+    const y = window.scrollY, list = column.scrollTop, overview = overviewTop;
+    summed = false;
+    const ok = await run('digest', () => api('POST', 'inbox/digest'));
+    if (!ok || !button.isConnected) return;
+    summed = true;
+    // Let someone who has moved on finish reading or typing first.
+    if (result && here === visit && !current && (document.activeElement === button || document.activeElement === document.body)
+      && window.scrollY === y && column.scrollTop === list && overviewTop === overview) await showResult();
+  }
+  async function showResult() {
+    summed = false;
+    if (digest?.summary) digestChoice = { at: digest.at, open: true };
+    if (current) {
+      returnTo = null;
+      openId = '';
+      location.hash = 'inbox';
+    }
+    await tick();
+    const section = overviewPane?.querySelector(digest?.summary ? '.digest' : '.card');
+    section?.querySelector('summary, h2')?.focus({ preventScroll: true });
+    section?.scrollIntoView({ block: 'start' });
+  }
   const markRead = () => run('seen', () => api('POST', 'inbox/seen', { upto: inbox.newest }));
   const setSettings = (fields) => run('settings', () => prefs.set('inbox', fields));
   const mute = (name, on) => setSettings({ muted: on ? [...muted, name] : muted.filter((a) => a !== name) });
@@ -154,6 +237,7 @@
   async function forgetMail() {
     if (!confirm('Disconnect the mail account and remove its letters from Trove?')) return;
     await api('DELETE', 'inbox/mail');
+    editingMail = false;
     mail = { host: '', port: 993, user: '', password: '' };
     testing = '';
     await load();
@@ -176,19 +260,67 @@
   }
 </script>
 
-<svelte:window onhashchange={() => location.hash.startsWith('#inbox') && (openId = fromHash())} />
+<svelte:window onhashchange={moved} />
 
 {#snippet offer(p)}
   <div class="offer">
     <button class="small" onclick={() => accept(p)} disabled={busy === 'proposal'} title={p.kind === 'lesson' ? 'Change this lesson' : p.kind === 'event' ? 'Add to your calendar' : 'Add to your tasks'}>
-      {#if p.kind !== 'task'}<CalendarPlus size={15} />{:else}<ListPlus size={15} />{/if}<span class={{ clip: p.kind !== 'lesson' }}>{p.title}</span>{#if date(p)}<span class="muted">{p.kind === 'task' ? 'by ' : ''}{date(p)}</span>{/if}
+      {#if p.kind !== 'task'}<CalendarPlus size={15} />{:else}<ListPlus size={15} />{/if}
+      <span>{p.title}{#if date(p)}{' '}<span class="muted">{p.kind === 'task' ? 'by ' : ''}{date(p)}</span>{/if}</span>
     </button>
     <button class="small quiet" onclick={() => dismiss(p)} aria-label="Not in my plan: {p.title}" title="Not in my plan"><X size={15} /></button>
   </div>
 {/snippet}
 
+{#snippet overview()}
+  {#if waiting.length}
+    <section class="card needs">
+      <h2 tabindex="-1">Needs you <span>· {waiting.length}</span></h2>
+      <ul>
+        {#each waiting as t (t.id)}
+          <li>
+            <div class="line">
+              <a href="#inbox/t/{encodeURIComponent(t.id)}" onclick={(e) => remember(e, t.id, 'needs')}>
+                <strong>{t.name}</strong>
+                {#if t.app === 'Mail'}<span class="muted small-print">{t.mine ? 'You' : t.sender}</span>{/if}
+                {#if t.why}<span>{t.why}</span>{/if}
+                <span class="muted small-print">{LABELS[t.label]} · {t.app} · {ago(t.at)}</span>
+              </a>
+              <button class="small quiet" onclick={() => handle(t)} aria-label="Done with {t.name}"><Check size={15} />Done</button>
+            </div>
+            {#each offered(t) as p (`${p.title}:${p.day}`)}{@render offer(p)}{/each}
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+
+  {#if added}<p class="muted" role="status">{added}</p>{/if}
+
+  {#if others.length}
+    <section class="card">
+      <h2 tabindex="-1">Put in your plan?</h2>
+      <ul>
+        {#each others as p (`${p.title}:${p.day}`)}<li class="other">{@render offer(p)}{#if p.reason}<span class="muted small-print">{p.reason}</span>{/if}</li>{/each}
+      </ul>
+    </section>
+  {/if}
+
+  {#if digest?.summary}
+    <!-- What needs you says it already, so then this stays closed. -->
+    <details class="card digest" open={digestChoice?.open || (digestChoice?.at !== digest.at && !waiting.length && Date.now() / 1000 - digest.at < 600)}
+      ontoggle={(e) => (digestChoice = { at: digest.at, open: e.currentTarget.open })}>
+      <summary class="icon"><Sparkles size={16} />{spanName(digest.days || span)} <span class="muted">· {ago(digest.at)}</span></summary>
+      <div class="md">{@html render(digest.summary)}</div>
+    </details>
+  {/if}
+{/snippet}
+
 <div class={['inbox', { reading: !!current }]}>
   <div class="column">
+    {#if split.current && (current || waiting.length || others.length || digest?.summary)}
+      <button class="jump" onclick={jump}>{current ? 'Go to conversation' : 'Go to overview'}</button>
+    {/if}
     <div class="row actions">
       <button class="primary" onclick={sumUp} disabled={!!busy || !inbox?.threads?.length}><Sparkles size={16} />{busy === 'digest' ? 'Reading…' : 'Sum up'}</button>
       <select class="span" aria-label="How far back" value={String(span)} onchange={(e) => setSettings({ days: +e.currentTarget.value })} disabled={!!busy}>
@@ -200,47 +332,21 @@
 
     {#if problem}<p class="error" role="alert">{problem}</p>{/if}
     {#if inbox?.mail_error}<p class="error" role="alert">Mail: {inbox.mail_error}</p>{/if}
-
-    {#if waiting.length}
-      <section class="card needs">
-        <h2>Needs you <span>· {waiting.length}</span></h2>
-        <ul>
-          {#each waiting as t (t.id)}
-            <li>
-              <div class="line">
-                <a href="#inbox/t/{encodeURIComponent(t.id)}">
-                  <strong>{t.name}</strong>
-                  {#if t.app === 'Mail'}<span class="muted small-print">{t.mine ? 'You' : t.sender}</span>{/if}
-                  {#if t.why}<span>{t.why}</span>{/if}
-                  <span class="muted small-print">{LABELS[t.label]} · {t.app} · {ago(t.at)}</span>
-                </a>
-                <button class="small quiet" onclick={() => handle(t)} aria-label="Done with {t.name}"><Check size={15} />Done</button>
-              </div>
-              {#each offered(t) as p (`${p.title}:${p.day}`)}{@render offer(p)}{/each}
-            </li>
-          {/each}
-        </ul>
-      </section>
+    {#if summed}
+      <p class="muted" role="status">
+        {#if result}
+          <button onclick={showResult}>{result}</button>
+        {:else}
+          No summary or suggestions for this period.
+        {/if}
+      </p>
     {/if}
 
-    {#if added}<p class="muted" role="status">{added}</p>{/if}
-
-    {#if others.length}
-      <section class="card">
-        <h2>Put in your plan?</h2>
-        <ul>
-          {#each others as p (`${p.title}:${p.day}`)}<li class="other">{@render offer(p)}{#if p.reason}<span class="muted small-print">{p.reason}</span>{/if}</li>{/each}
-        </ul>
-      </section>
-    {/if}
-
-    {#if digest?.summary}
-      <!-- What needs you says it already, so then this stays closed. -->
-      <details class="card digest" open={!waiting.length && Date.now() / 1000 - digest.at < 600}>
-        <summary class="icon"><Sparkles size={16} />{spanName(digest.days || span)} <span class="muted">· {ago(digest.at)}</span></summary>
-        <div class="md">{@html render(digest.summary)}</div>
-      </details>
-    {/if}
+    <div class="overview pane" bind:this={overviewPane} hidden={!!current}
+      onscroll={(e) => { if (!current && split.current) overviewTop = e.currentTarget.scrollTop; }}>
+      {@render overview()}
+      {#if split.current}<p class="muted pick">Pick a conversation to read it.</p>{/if}
+    </div>
 
     {#if inbox?.apps?.length > 1}
       <div class="filters" role="group" aria-label="Show">
@@ -256,7 +362,7 @@
         <ul>
           {#each threads.slice(0, shown) as t (t.id)}
             <li class={{ unseen: t.unseen, current: t.id === openId, noise: t.label === 'noise' }}>
-              <a href="#inbox/t/{encodeURIComponent(t.id)}" aria-current={t.id === openId ? 'true' : undefined}>
+              <a href="#inbox/t/{encodeURIComponent(t.id)}" onclick={(e) => remember(e, t.id, 'list')} aria-current={t.id === openId ? 'true' : undefined}>
                 <span class="avatar" style:--h={hue(t.app)} aria-hidden="true">{initial(t)}</span>
                 <span class="head">
                   <strong class={{ mail: t.app === 'Mail' }}>{t.name}</strong>
@@ -285,7 +391,7 @@
 
     <details class="card">
       <summary class="icon"><Mail size={16} />Mail {#if inbox?.mail}<span class="badge good">{inbox.mail.user}</span>{/if}</summary>
-      <form class="sheet" onsubmit={saveMail}>
+      <form class="sheet" onsubmit={saveMail} oninput={(e) => { if (e.target.type !== 'password') editingMail = true; }}>
         <p class="muted">Read over IMAP; letters stay unread. For Gmail use an app password (Google account → Security → App passwords), with server imap.gmail.com.</p>
         <div class="mail-fields">
           <label class="field">Server<input bind:value={mail.host} placeholder="imap.gmail.com" autocapitalize="off" required /></label>
@@ -324,18 +430,24 @@
     </details>
   </div>
 
-  <div class="pane">
-    {#if current}
-      {#key current.id}
+  {#if current}
+    {#key current.id}
+      <div class="pane">
         <Thread thread={current} {hue} {initial} onread={() => load()} onremoved={(left) => (left ? load() : (location.hash = 'inbox'))} />
-      {/key}
-    {:else}
-      <p class="muted pick">Pick a conversation to read it.</p>
-    {/if}
-  </div>
+      </div>
+    {/key}
+  {/if}
 </div>
 
 <style>
+  .jump:not(:focus) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
   .span {
     width: auto;
   }
@@ -353,6 +465,9 @@
   }
   details.digest[open] summary {
     margin-bottom: 0.75rem;
+  }
+  details.digest {
+    scroll-margin-top: var(--gap);
   }
   .needs {
     border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
@@ -379,20 +494,22 @@
   .offer > :first-child {
     min-width: 0;
     max-width: 100%;
-  }
-  .offer button[title="Change this lesson"] {
+    min-height: 2.1rem;
+    padding-block: 0.25rem;
     height: auto;
     white-space: normal;
     text-align: left;
-    flex-wrap: wrap;
     overflow-wrap: anywhere;
   }
-  .offer .clip {
-    width: auto;
-    color: var(--fg);
+  .offer :global(svg), .offer > :last-child {
+    flex: none;
   }
   .offer .muted {
-    flex: none;
+    display: inline-block;
+    max-width: 100%;
+  }
+  .inbox :is(a, button, summary) {
+    scroll-margin-bottom: calc(var(--nav) + env(safe-area-inset-bottom));
   }
   .other {
     display: grid;
@@ -525,32 +642,33 @@
     gap: 0.6rem;
   }
   .pane {
-    display: none;
     min-width: 0;
   }
-  .reading .column {
+  .reading .column, .inbox .pane[hidden] {
     display: none;
   }
-  .reading .pane {
-    display: block;
-  }
   /* A conversation takes the page, so its own name is the heading. */
-  @media (max-width: 69.99rem) {
+  @media not all and (min-width: 1050px) and (min-width: 70rem) {
     :global(main.page-inbox:has(.reading) > h1) {
       display: none;
     }
     :global(main.page-inbox:has(.reading)) {
       padding-top: 0;
     }
+    :global(main.page-inbox:has(.reading) > .why-dot) {
+      margin: 0.75rem 0 0;
+    }
   }
   /* Room for both: the list on the left, the conversation beside it, each
      scrolling on its own. */
-  @media (min-width: 70rem) {
+  @media (min-width: 1050px) and (min-width: 70rem) {
     .inbox {
+      --list: max(25rem, 42%);
+      position: relative;
       flex: 1;
       min-height: 0;
       display: grid;
-      grid-template-columns: 25rem minmax(0, 1fr);
+      grid-template-columns: var(--list) minmax(0, 1fr);
       grid-template-rows: minmax(0, 1fr);
       gap: var(--gap);
     }
@@ -560,12 +678,21 @@
       min-height: 0;
       overflow: hidden auto;
     }
-    .pane {
+    /* Keep a single overview in reading order, including across resizes.
+       On wide screens it scrolls independently beside the list. */
+    .overview {
+      position: absolute;
+      inset: 0 0 0 calc(var(--list) + var(--gap));
+    }
+    .pane:not(.overview) {
       padding: 0 1rem;
       border: 1px solid var(--line);
       border-radius: 14px;
     }
     .pick {
+      text-align: center;
+    }
+    .pick:only-child {
       display: grid;
       place-items: center;
       height: 100%;

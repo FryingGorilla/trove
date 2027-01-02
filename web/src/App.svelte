@@ -5,6 +5,7 @@
   import { cache, loadAttention, prefetch } from './lib/cache.svelte.js';
   import { inUse as chatting } from './lib/chat.svelte.js';
   import { iso } from './lib/dates.js';
+  import { keepVisible } from './lib/visible.js';
   import { hidden, keep, wall } from './lib/zone.js';
   import TimeZone from './views/TimeZone.svelte';
   import Calendar from './views/Calendar.svelte';
@@ -142,7 +143,7 @@
 {#if session.signedIn === false}
   <Login />
 {:else if session.signedIn}
-  <main class="page-{tab}">
+  <main class="page-{tab}" use:keepVisible>
     {#if status.error}
       <p class="error" role="alert">{status.error}</p>
     {/if}

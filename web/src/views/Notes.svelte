@@ -283,15 +283,17 @@
     </div>
   </div>
 {:else}
-  <div class="row finding">
-    <input bind:value={search} type="search" placeholder="Search notes" aria-label="Search notes" />
-    <button aria-pressed={box === 'archive'} onclick={() => (box = box === 'archive' ? 'notes' : 'archive')} aria-label="Archive" title="Archive"><Archive size={16} /></button>
-    <button aria-pressed={box === 'trash'} onclick={() => (box = box === 'trash' ? 'notes' : 'trash')} aria-label="Trash" title="Trash"><Trash2 size={16} /></button>
-  </div>
-  <div class="row">
-    <button onclick={() => create()}><Plus size={16} />Note</button>
-    <button onclick={() => create({ body: '- [ ] ' })}><CheckSquare size={16} />List</button>
-    <button onclick={() => (create(), (drawing = true))}><Brush size={16} />Drawing</button>
+  <div class="note-actions">
+    <div class="row finding">
+      <input bind:value={search} type="search" placeholder="Search notes" aria-label="Search notes" />
+      <button aria-pressed={box === 'archive'} onclick={() => (box = box === 'archive' ? 'notes' : 'archive')} aria-label="Archive" title="Archive"><Archive size={16} /></button>
+      <button aria-pressed={box === 'trash'} onclick={() => (box = box === 'trash' ? 'notes' : 'trash')} aria-label="Trash" title="Trash"><Trash2 size={16} /></button>
+    </div>
+    <div class="row">
+      <button onclick={() => create()}><Plus size={16} />Note</button>
+      <button onclick={() => create({ body: '- [ ] ' })}><CheckSquare size={16} />List</button>
+      <button onclick={() => (create(), (drawing = true))}><Brush size={16} />Drawing</button>
+    </div>
   </div>
   {#if allTags.length && box !== 'trash'}
     <div class="row tags">

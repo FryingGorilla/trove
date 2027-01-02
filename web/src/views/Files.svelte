@@ -163,7 +163,7 @@
     </div>
   {/each}
 
-  <ul>
+  <ul class="entries">
     {#each entries ?? [] as entry (entry.name)}
       {@const Icon = entry.folder ? Folder : icon(entry.name)}
       <li>
