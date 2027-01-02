@@ -6,7 +6,7 @@
 
   let { refresh } = $props();
   const server = $derived(cache.status);
-  let hours = $state(24);
+  let hours = $state(cache.status?.hours ?? 24);
 
   $effect(() => {
     refresh;

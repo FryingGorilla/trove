@@ -1,7 +1,7 @@
 <script>
   import { Bell, BellOff, Send } from '@lucide/svelte';
   import { api } from '../lib/api.svelte.js';
-  import { cache } from '../lib/cache.svelte.js';
+  import { cache, loadSubscription } from '../lib/cache.svelte.js';
 
   // Push needs a secure page: https, or this computer itself.
   const able = 'serviceWorker' in navigator && 'PushManager' in window && isSecureContext;
@@ -10,14 +10,14 @@
   // A copy to type into; the cache holds what the server last said.
   let settings = $state(cache.notify && { ...cache.notify.settings });
   // This browser's subscription, if it has one.
-  let mine = $state(null);
+  const mine = $derived(cache.subscription);
   let busy = $state(false);
   let said = $state('');
 
   async function load() {
     cache.notify = await api('GET', 'notify');
     settings = { ...cache.notify.settings };
-    mine = able ? await (await navigator.serviceWorker.getRegistration())?.pushManager.getSubscription() : null;
+    await loadSubscription();
   }
 
   $effect(() => {
@@ -58,6 +58,8 @@
   const test = () =>
     attempt(async () => {
       const { sent } = await api('POST', 'notify/test');
+      // A test also drops expired subscriptions from the server.
+      await load();
       said = sent ? `Sent to ${sent} ${sent === 1 ? 'device' : 'devices'}.` : 'No device has notifications on.';
     });
 
@@ -75,7 +77,7 @@
     <p class="muted">This browser cannot receive them here. Open Trove by its https address, in Chrome, Firefox or an installed app.</p>
   {:else if server}
     <div class="row">
-      {#if mine}
+      {#if mine && server.browsers}
         <button onclick={turnOff} disabled={busy}><BellOff size={16} />Turn off on this device</button>
       {:else}
         <button class="primary" onclick={turnOn} disabled={busy}><Bell size={16} />Turn on on this device</button>

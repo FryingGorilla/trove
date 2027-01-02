@@ -6,7 +6,14 @@ import { follow } from './theme.svelte.js';
 
 // What was last loaded, so that changing tabs shows it at once instead of an
 // empty page. null means not loaded yet, which is not the same as empty.
-export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, pairing: null, brief: null, attention: {}, hosts: null, approvals: null, devices: null, vault: null, backup: null, version: null });
+export const cache = $state({ todos: null, habits: null, calendar: null, notes: null, status: null, accounts: null, errors: null, planner: null, memory: null, feeds: null, google: null, notify: null, subscription: null, weather: null, news: null, inbox: null, school: null, agenda: null, chats: null, files: {}, pending: null, pairing: null, brief: null, attention: {}, hosts: null, approvals: null, devices: null, vault: null, backup: null, version: null });
+
+// Keep the right on/off button in view while the server is asked again.
+export async function loadSubscription() {
+  if (!navigator.serviceWorker || !window.PushManager) return;
+  const registration = await navigator.serviceWorker.getRegistration();
+  cache.subscription = await registration?.pushManager.getSubscription();
+}
 
 export async function loadGoogle() {
   await api('GET', 'google').then((g) => (cache.google = g), () => {});
@@ -86,6 +93,7 @@ export function prefetch() {
   );
   get('planner', 'planner');
   get('notify', 'notify');
+  loadSubscription().catch(() => {});
   get('memory', 'memory');
   get('feeds', 'feeds');
   get('accounts', 'ai/accounts');
